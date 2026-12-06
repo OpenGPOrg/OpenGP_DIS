@@ -13,10 +13,13 @@ namespace opengp {
 namespace responder {
 
 struct RespondingOptions {
-    LmHeadDevice  lm_head_device = LmHeadDevice::AUTO;
-    int           gpu_device_id  = -1;
-    int           n_threads      = 0;
-    SamplerConfig sampler;
+    LmHeadDevice   lm_head_device     = LmHeadDevice::AUTO;
+    int            gpu_device_id      = -1;
+    int            n_threads          = 0;
+    ggml_backend_t shared_gpu_backend = nullptr;
+    std::string    shared_gpu_label;
+    bool           shared_is_igpu     = false;
+    SamplerConfig  sampler;
 };
 
 // Phase 3 Orchestrator: Final H_n vector -> Logits -> Sampler -> Stop check -> Streaming UTF-8 text

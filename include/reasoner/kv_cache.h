@@ -28,6 +28,10 @@ public:
     // Pre-allocates fixed KV cache capacity [d_head * n_kv_heads, capacity] for each Attention layer
     bool allocate(size_t capacity);
 
+    // Raw fixed-base KV tensors [d_head * n_kv_heads, capacity] for ggml_set_rows (graph-invariant writes)
+    struct ggml_tensor * raw_k(int local_layer_idx) const { return k_layers_[local_layer_idx]; }
+    struct ggml_tensor * raw_v(int local_layer_idx) const { return v_layers_[local_layer_idx]; }
+
     // Graph views for writing current token slice [n_past .. n_past + n_tokens - 1]
     struct ggml_tensor * write_view_k(struct ggml_context * ctx, int local_layer_idx, size_t n_past, size_t n_tokens) const;
     struct ggml_tensor * write_view_v(struct ggml_context * ctx, int local_layer_idx, size_t n_past, size_t n_tokens) const;

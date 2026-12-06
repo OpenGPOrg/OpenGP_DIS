@@ -4,6 +4,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-alloc.h"
+#include "reasoner/layer_graph.h"
 #include "reasoner/backend_selector.h"
 #include "reasoner/model_config.h"
 #include "reasoner/weight_store.h"
@@ -98,6 +99,8 @@ public:
     }
     bool               is_flash_attn_active() const { return gpu_use_flash_attn_; }
     bool               is_swiglu_fused_active() const { return gpu_use_swiglu_; }
+    bool               is_set_rows_active() const { return gpu_use_set_rows_; }
+    ggml_backend_t     get_gpu_backend() const { return is_gpu_ ? backend_ : nullptr; }
     GpuBackendKind     get_backend_kind() const { return backend_kind_; }
     const std::string & get_backend_name() const { return backend_name_; }
     int                get_active_threads() const { return active_threads_; }
@@ -106,6 +109,8 @@ public:
 
 private:
     void cleanup();
+    void invalidate_decode_cache();
+    void reserve_fused_scratch();
 
     bool initialize_impl(const std::string &      gguf_filepath,
                          const ReasoningOptions & options,
@@ -142,8 +147,24 @@ private:
     bool           all_standard_attn_     = true;
     bool           gpu_use_flash_attn_    = false;
     bool           gpu_use_swiglu_        = false;
+    bool           gpu_use_set_rows_      = false;
     int            active_threads_        = 1;
     std::string    backend_name_;
+
+    // Cached 1-token decode graph (reused across 256-token KV buckets for CUDA Graph replay)
+    struct CachedDecodeGraph {
+        struct ggml_context * gctx             = nullptr;
+        LayerGraphIO          io;
+        int                   n_fused          = 0;
+        bool                  apply_final_norm = false;
+        int                   n_kv_read        = 0;
+        bool                  allocated        = false;
+    } decode_cache_;
+
+    // Reusable host staging buffers for async input uploads (alive until backend sync)
+    std::vector<int64_t>     kv_row_idx_buf_;
+    std::vector<ggml_fp16_t> mask_f16_buf_;
+    std::vector<float>       mask_f32_buf_;
 
     WeightStore         weights_;
     KVCache             kv_cache_;

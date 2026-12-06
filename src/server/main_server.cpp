@@ -292,6 +292,9 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    p3_opts.shared_gpu_backend = reasoning.get_gpu_backend();
+    p3_opts.shared_gpu_label   = reasoning.get_backend_name();
+    p3_opts.shared_is_igpu     = reasoning.is_igpu_active();
     RespondingEngine responding;
     if (!responding.initialize(model_path, perception, p3_opts)) {
         std::cerr << "[-] Phase 3 (Responding) initialization failed\n";

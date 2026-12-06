@@ -312,6 +312,12 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
     ggml_set_name(io.pos_ids, "pos_ids");
     ggml_set_input(io.pos_ids);
 
+    if (opts.use_set_rows) {
+        io.kv_row_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+        ggml_set_name(io.kv_row_idx, "kv_row_idx");
+        ggml_set_input(io.kv_row_idx);
+    }
+
     // Mask is needed for prefill (n_tokens > 1) or when padding KV slots beyond n_total
     if (n_tokens > 1 || need_padded_mask) {
         const enum ggml_type mask_type = opts.use_flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -359,10 +365,17 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
         // 5. Append K and V into persistent KV Cache (expanded strictly before attention reads)
         struct ggml_tensor * K_flat = ggml_reshape_2d(
             ctx, K, static_cast<int64_t>(cfg.d_head_k) * cfg.n_kv_heads, n_tokens);
-        ggml_build_forward_expand(
-            io.graph, ggml_cpy(ctx, K_flat, kv.write_view_k(ctx, layer_idx, n_past, n_tokens)));
-        ggml_build_forward_expand(
-            io.graph, ggml_cpy(ctx, V, kv.write_view_v(ctx, layer_idx, n_past, n_tokens)));
+        if (opts.use_set_rows && io.kv_row_idx) {
+            ggml_build_forward_expand(
+                io.graph, ggml_set_rows(ctx, kv.raw_k(layer_idx), K_flat, io.kv_row_idx));
+            ggml_build_forward_expand(
+                io.graph, ggml_set_rows(ctx, kv.raw_v(layer_idx), V, io.kv_row_idx));
+        } else {
+            ggml_build_forward_expand(
+                io.graph, ggml_cpy(ctx, K_flat, kv.write_view_k(ctx, layer_idx, n_past, n_tokens)));
+            ggml_build_forward_expand(
+                io.graph, ggml_cpy(ctx, V, kv.write_view_v(ctx, layer_idx, n_past, n_tokens)));
+        }
 
         // 6. Scaled Dot-Product Causal Attention
         struct ggml_tensor * Q_perm = ggml_permute(ctx, Q, 0, 2, 1, 3); // [d_head_k, n_tokens, n_heads]

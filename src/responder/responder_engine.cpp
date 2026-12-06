@@ -11,7 +11,9 @@ bool RespondingEngine::initialize(const std::string &                    gguf_fi
     is_initialized_ = false;
 
     if (!lm_head_.init(gguf_filepath, options.lm_head_device,
-                       options.gpu_device_id, options.n_threads)) {
+                       options.gpu_device_id, options.n_threads,
+                       options.shared_gpu_backend, options.shared_gpu_label,
+                       options.shared_is_igpu)) {
         return false;
     }
 
@@ -27,6 +29,13 @@ bool RespondingEngine::initialize(const std::string &                    gguf_fi
 int32_t RespondingEngine::sample_next(const float *                hidden_vec,
                                       const std::vector<int32_t> & recent_tokens) {
     if (!is_initialized_ || !hidden_vec) return -1;
+
+    // Fast path: on-device greedy argmax (4-byte readback instead of full FP32 vocab logits)
+    const SamplerConfig & scfg = sampler_.get_config();
+    if (scfg.temperature <= 0.0f && scfg.repeat_penalty <= 1.0f && lm_head_.supports_argmax()) {
+        int32_t tid = lm_head_.project_argmax(hidden_vec);
+        if (tid >= 0) return tid;
+    }
 
     if (!lm_head_.project(hidden_vec, logits_buf_)) {
         return -1;

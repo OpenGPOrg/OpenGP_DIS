@@ -258,7 +258,11 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // Phase 3 (initialized after Reasoning so AUTO lm_head checks actual remaining free VRAM)
+    // Phase 3 (initialized after Reasoning so AUTO lm_head checks actual remaining free VRAM
+    // and can borrow ReasoningEngine's GPU backend without creating a duplicate CUDA/Vulkan context)
+    p3_opts.shared_gpu_backend = reasoning.get_gpu_backend();
+    p3_opts.shared_gpu_label   = reasoning.get_backend_name();
+    p3_opts.shared_is_igpu     = reasoning.is_igpu_active();
     RespondingEngine responding;
     if (!responding.initialize(model_path, perception, p3_opts)) {
         std::cerr << "[-] Phase 3 (Responding) initialization failed\n";
@@ -285,6 +289,7 @@ int main(int argc, char ** argv) {
             std::cout << " [fused";
             if (reasoning.is_flash_attn_active()) std::cout << "+FA";
             if (reasoning.is_swiglu_fused_active()) std::cout << "+SwiGLU";
+            if (reasoning.is_set_rows_active()) std::cout << "+SetRows";
             std::cout << "]";
         }
     } else {

@@ -107,6 +107,8 @@ if (OPENGP_CUDA AND CUDAToolkit_FOUND)
         ${SRCS_MMQ}
         ${SRCS_MMF}
         src/ggml-cuda/template-instances/fattn-vec-instance-f16-f16.cu
+        src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-q8_0.cu
+        src/ggml-cuda/template-instances/fattn-vec-instance-q4_0-q4_0.cu
     )
 
     add_library(ggml-cuda STATIC ${GGML_SOURCES_CUDA})
@@ -117,12 +119,17 @@ if (OPENGP_CUDA AND CUDAToolkit_FOUND)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ggml-cuda
     )
 
-    # Configure FlashAttention KV combinations (default f16-f16; defines required by fattn.cu)
+    # Enable CUDA Graph capture/replay for invariant decode graphs (overridable via GGML_CUDA_DISABLE_GRAPHS=1)
+    target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_USE_GRAPHS)
+
+    # Configure FlashAttention KV combinations (f16, q8_0, q4_0; defines required by fattn.cu)
     set(FA_TYPES q4_0 q4_1 q5_0 q5_1 q8_0 bf16 f16 f8_e4m3)
-    target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_FA_QUANTS="f16-f16")
+    target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_FA_QUANTS="f16-f16,q8_0-q8_0,q4_0-q4_0")
     foreach (TYPE_V IN LISTS FA_TYPES)
         foreach (TYPE_K IN LISTS FA_TYPES)
-            if ("${TYPE_K}-${TYPE_V}" STREQUAL "f16-f16")
+            if ("${TYPE_K}-${TYPE_V}" STREQUAL "f16-f16" OR
+                "${TYPE_K}-${TYPE_V}" STREQUAL "q8_0-q8_0" OR
+                "${TYPE_K}-${TYPE_V}" STREQUAL "q4_0-q4_0")
                 set(COMPILED 1)
             else()
                 set(COMPILED 0)
