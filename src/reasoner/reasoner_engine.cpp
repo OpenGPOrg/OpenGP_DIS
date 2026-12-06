@@ -166,18 +166,36 @@ void ReasoningEngine::probe_gpu_fused_ops() {
     gpu_use_swiglu_     = false;
     gpu_use_set_rows_   = false;
     const int n_fused_candidates = is_gpu_ ? weights_.get_n_resident_layers() : layer_range_.count();
-    if (!backend_ || !all_standard_attn_ || layer_range_.count() <= 0 || n_fused_candidates <= 0) {
+    if (!backend_ || layer_range_.count() <= 0 || n_fused_candidates <= 0) {
         return;
     }
 
-    const int                          max_probe_tokens = (active_ctx_size_ >= 2) ? 2 : 1;
-    const LayerWeights &               lw0              = weights_.prepare_layer(0);
-    std::vector<const LayerWeights *>  probe_layers     = { &lw0 };
+    const int max_probe_tokens = (active_ctx_size_ >= 2) ? 2 : 1;
+
+    // Include prefix up to first attention layer (if any) so both SSM and attention ops are probed
+    // with accurate local layer indices for KV/recurrent caches.
+    int probe_count = 1;
+    for (int l = 0; l < n_fused_candidates; ++l) {
+        if (weights_.prepare_layer(l).kind != LayerKind::GATED_DELTANET_SSM) {
+            probe_count = l + 1;
+            break;
+        }
+    }
+    std::vector<const LayerWeights *> probe_layers;
+    probe_layers.reserve(static_cast<size_t>(probe_count));
+    for (int l = 0; l < probe_count; ++l) {
+        probe_layers.push_back(&weights_.prepare_layer(l));
+    }
+
+    const size_t probe_graph_cap =
+        std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, static_cast<size_t>(probe_count) * 96 + 64);
+    const size_t probe_ctx_bytes =
+        ggml_tensor_overhead() * (static_cast<size_t>(probe_count) * 112 + 64) +
+        ggml_graph_overhead_custom(probe_graph_cap, /*grads=*/false);
 
     auto probe_fused_variant = [&](bool try_fa, bool try_swiglu, bool try_set_rows) -> bool {
         for (int n_tok = 1; n_tok <= max_probe_tokens; ++n_tok) {
-            const size_t          ctx_bytes = ggml_tensor_overhead() * 128 + ggml_graph_overhead();
-            struct ggml_context * gctx      = ggml_init({ ctx_bytes, nullptr, true });
+            struct ggml_context * gctx = ggml_init({ probe_ctx_bytes, nullptr, true });
             if (!gctx) return false;
             FusedGraphOptions fopts;
             fopts.use_flash_attn   = try_fa;
@@ -187,7 +205,7 @@ void ReasoningEngine::probe_gpu_fused_ops() {
             fopts.pad_kv_stride    = (backend_kind_ == GpuBackendKind::CUDA && try_fa) ? 256 : 0;
             LayerGraphIO io = build_fused_layers_graph(
                 gctx, config_, probe_layers, weights_.get_rope_freqs(), nullptr, kv_cache_,
-                n_tok, 0, fopts);
+                &recurrent_cache_, n_tok, 0, fopts);
             const bool ok = graph_ops_supported(backend_, io.graph, "gpu fused probe", nullptr);
             ggml_free(gctx);
             if (!ok) return false;
@@ -274,12 +292,8 @@ void ReasoningEngine::warmup_gpu_backend() {
     const int32_t      pos0  = 0;
     const float        mask0 = 0.0f;
 
-    if (all_standard_attn_) {
-        forward_gpu_fused_prefix(1, /*apply_final_norm=*/false, zero_h.data(), &pos0, &mask0,
-                                 1, 0, dummy_out.data());
-    } else {
-        forward_layer(0, zero_h.data(), &pos0, &mask0, 1, 0, dummy_out.data());
-    }
+    forward_gpu_fused_prefix(1, /*apply_final_norm=*/false, zero_h.data(), &pos0, &mask0,
+                             1, 0, dummy_out.data());
 
     reset_kv_cache();
     peak_scratch_bytes_ = 0;
@@ -461,7 +475,7 @@ bool ReasoningEngine::initialize_impl(const std::string &      gguf_filepath,
 }
 
 void ReasoningEngine::reserve_fused_scratch() {
-    if (!gallocr_ || !backend_ || !all_standard_attn_) return;
+    if (!gallocr_ || !backend_) return;
     const int n_fused = is_gpu_ ? weights_.get_n_resident_layers() : layer_range_.count();
     if (n_fused <= 0) return;
 
@@ -473,8 +487,8 @@ void ReasoningEngine::reserve_fused_scratch() {
 
     const bool apply_final_norm =
         (n_fused == layer_range_.count()) && layer_range_.should_apply_final_norm(config_.n_layers);
-    const size_t graph_cap = std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, static_cast<size_t>(n_fused) * 64 + 64);
-    const size_t ctx_bytes = ggml_tensor_overhead() * (static_cast<size_t>(n_fused) * 64 + 64) +
+    const size_t graph_cap = std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, static_cast<size_t>(n_fused) * 96 + 64);
+    const size_t ctx_bytes = ggml_tensor_overhead() * (static_cast<size_t>(n_fused) * 112 + 128) +
                              ggml_graph_overhead_custom(graph_cap, /*grads=*/false);
 
     // Try reserving worst-case chunked prefill scratchpad first; fall back to decode-only if tight
@@ -494,7 +508,7 @@ void ReasoningEngine::reserve_fused_scratch() {
         LayerGraphIO io = build_fused_layers_graph(
             gctx, config_, resident_layers, weights_.get_rope_freqs(),
             apply_final_norm ? weights_.get_output_norm() : nullptr,
-            kv_cache_, static_cast<int>(n_tok), 0, fopts);
+            kv_cache_, &recurrent_cache_, static_cast<int>(n_tok), 0, fopts);
 
         const bool ok = ggml_gallocr_reserve(gallocr_, io.graph);
         if (ok) {
@@ -625,8 +639,8 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
         return resident_layers;
     };
 
-    const size_t graph_cap = std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, static_cast<size_t>(n_fused) * 64 + 64);
-    const size_t ctx_bytes = ggml_tensor_overhead() * (static_cast<size_t>(n_fused) * 64 + 64) +
+    const size_t graph_cap = std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, static_cast<size_t>(n_fused) * 96 + 64);
+    const size_t ctx_bytes = ggml_tensor_overhead() * (static_cast<size_t>(n_fused) * 112 + 128) +
                              ggml_graph_overhead_custom(graph_cap, /*grads=*/false);
 
     if (can_cache_decode) {
@@ -645,7 +659,7 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
             decode_cache_.io = build_fused_layers_graph(
                 decode_cache_.gctx, config_, resident_layers, weights_.get_rope_freqs(),
                 apply_final_norm ? weights_.get_output_norm() : nullptr,
-                kv_cache_, 1, static_cast<int>(n_past), fopts);
+                kv_cache_, &recurrent_cache_, 1, static_cast<int>(n_past), fopts);
             decode_cache_.n_fused          = n_fused;
             decode_cache_.apply_final_norm = apply_final_norm;
             decode_cache_.n_kv_read        = desired_n_kv_read;
@@ -674,7 +688,7 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
         temp_io = build_fused_layers_graph(
             temp_gctx, config_, resident_layers, weights_.get_rope_freqs(),
             apply_final_norm ? weights_.get_output_norm() : nullptr,
-            kv_cache_, static_cast<int>(n_tokens), static_cast<int>(n_past), fopts);
+            kv_cache_, &recurrent_cache_, static_cast<int>(n_tokens), static_cast<int>(n_past), fopts);
 
         if (!ggml_gallocr_alloc_graph(gallocr_, temp_io.graph)) {
             std::fprintf(stderr, "[-] ReasoningEngine: ggml_gallocr_alloc_graph failed for fused graph (%d layers)\n",
@@ -691,8 +705,10 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
     LayerGraphIO & io = *io_ptr;
 
     try {
-        ggml_backend_tensor_set_async(backend_, io.H_in,    H_in,    0, n_tokens * d_model * sizeof(float));
-        ggml_backend_tensor_set_async(backend_, io.pos_ids, pos_ids, 0, n_tokens * sizeof(int32_t));
+        ggml_backend_tensor_set_async(backend_, io.H_in, H_in, 0, n_tokens * d_model * sizeof(float));
+        if (io.pos_ids) {
+            ggml_backend_tensor_set_async(backend_, io.pos_ids, pos_ids, 0, n_tokens * sizeof(int32_t));
+        }
 
         if (io.kv_row_idx) {
             kv_row_idx_buf_.resize(n_tokens);
@@ -819,12 +835,10 @@ bool ReasoningEngine::forward_batch(const float *     H_0,
     const bool need_final_norm = layer_range_.should_apply_final_norm(config_.n_layers);
 
     // Unified fused fast path (CUDA / Vulkan / Metal / CPU): fuse all consecutive resident
-    // standard-Attention layers (+ final norm if all owned layers are fused) into a single
-    // graph compute to eliminate per-layer fence waits, graph rebuilds, and ping-pong copies.
-    // Hybrid SSM / Gated Attention models and streamed GPU tail layers use forward_layer() below.
-    const int n_gpu_fused = all_standard_attn_
-                                ? (is_gpu_ ? weights_.get_n_resident_layers() : n_local)
-                                : 0;
+    // layers (Standard Attention, Gated Attention, and/or Gated DeltaNet SSM + final norm)
+    // into a single graph compute to eliminate per-layer fence waits, graph rebuilds, and
+    // ping-pong copies. Streamed GPU tail layers use forward_layer() below.
+    const int n_gpu_fused = is_gpu_ ? weights_.get_n_resident_layers() : n_local;
     if (n_gpu_fused > 0 && n_gpu_fused == n_local) {
         output.H_L.resize(n_tokens * d_model);
         output.layer_l2_norms.clear();

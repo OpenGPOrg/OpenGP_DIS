@@ -52,18 +52,20 @@ struct FusedGraphOptions {
     int  pad_kv_stride    = 0;     // Pad FlashAttention KV read length to multiple (e.g. 256 for CUDA fast path)
 };
 
-// Build a single computation graph chaining consecutive GPU-resident layers [0 .. layers.size()-1]
-// (+ optional final RMSNorm). When n_tokens == 1 and unpadded, io.kq_mask is nullptr.
+// Build a single computation graph chaining consecutive layers [0 .. layers.size()-1]
+// (Standard Attention, Gated Attention, and/or Gated DeltaNet SSM + optional final RMSNorm).
+// When n_tokens == 1 and unpadded, io.kq_mask is nullptr.
 // Otherwise io.kq_mask has width n_kv_read and type GGML_TYPE_F16 (if use_flash_attn) or F32.
-LayerGraphIO build_fused_layers_graph(struct ggml_context *              ctx,
-                                      const ModelConfig &                cfg,
+LayerGraphIO build_fused_layers_graph(struct ggml_context *                     ctx,
+                                      const ModelConfig &                       cfg,
                                       const std::vector<const LayerWeights *> & layers,
-                                      const struct ggml_tensor *         rope_freqs,
-                                      const struct ggml_tensor *         output_norm,
-                                      KVCache &                          kv,
-                                      int                                n_tokens,
-                                      int                                n_past,
-                                      const FusedGraphOptions &          opts);
+                                      const struct ggml_tensor *                rope_freqs,
+                                      const struct ggml_tensor *                output_norm,
+                                      KVCache &                                 kv,
+                                      RecurrentStateCache *                     recurrent_cache,
+                                      int                                       n_tokens,
+                                      int                                       n_past,
+                                      const FusedGraphOptions &                 opts);
 
 } // namespace reasoner
 } // namespace opengp

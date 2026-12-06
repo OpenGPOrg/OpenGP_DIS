@@ -94,8 +94,7 @@ public:
     bool               is_gpu_active() const { return is_gpu_; }
     bool               is_igpu_active() const { return is_igpu_; }
     bool               is_fused_graph_active() const {
-        return all_standard_attn_ &&
-               (is_gpu_ ? (weights_.get_n_resident_layers() > 0) : (layer_range_.count() > 0));
+        return is_gpu_ ? (weights_.get_n_resident_layers() > 0) : (layer_range_.count() > 0);
     }
     bool               is_flash_attn_active() const { return gpu_use_flash_attn_; }
     bool               is_swiglu_fused_active() const { return gpu_use_swiglu_; }

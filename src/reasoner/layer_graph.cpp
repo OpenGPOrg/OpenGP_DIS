@@ -287,6 +287,7 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
                                       const struct ggml_tensor *                rope_freqs,
                                       const struct ggml_tensor *                output_norm,
                                       KVCache &                                 kv,
+                                      RecurrentStateCache *                     recurrent_cache,
                                       int                                       n_tokens,
                                       int                                       n_past,
                                       const FusedGraphOptions &                 opts) {
@@ -294,39 +295,49 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
     const int    n_total = n_past + n_tokens;
     const size_t n_fused = layers.size();
 
+    bool has_attn = false;
+    for (size_t l = 0; l < n_fused; ++l) {
+        if (layers[l]->kind != LayerKind::GATED_DELTANET_SSM) {
+            has_attn = true;
+            break;
+        }
+    }
+
     int n_kv_read = n_total;
-    if (opts.use_flash_attn && opts.pad_kv_stride > 0) {
+    if (has_attn && opts.use_flash_attn && opts.pad_kv_stride > 0) {
         const int padded = ((n_total + opts.pad_kv_stride - 1) / opts.pad_kv_stride) * opts.pad_kv_stride;
         if (static_cast<size_t>(padded) <= kv.get_capacity()) {
             n_kv_read = padded;
         }
     }
     const bool need_padded_mask =
-        (opts.use_flash_attn && opts.pad_kv_stride > 0 && (n_kv_read % opts.pad_kv_stride == 0));
+        (has_attn && opts.use_flash_attn && opts.pad_kv_stride > 0 && (n_kv_read % opts.pad_kv_stride == 0));
 
     io.H_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cfg.d_model, n_tokens);
     ggml_set_name(io.H_in, "H_in");
     ggml_set_input(io.H_in);
 
-    io.pos_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
-    ggml_set_name(io.pos_ids, "pos_ids");
-    ggml_set_input(io.pos_ids);
+    if (has_attn) {
+        io.pos_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+        ggml_set_name(io.pos_ids, "pos_ids");
+        ggml_set_input(io.pos_ids);
 
-    if (opts.use_set_rows) {
-        io.kv_row_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
-        ggml_set_name(io.kv_row_idx, "kv_row_idx");
-        ggml_set_input(io.kv_row_idx);
+        if (opts.use_set_rows) {
+            io.kv_row_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+            ggml_set_name(io.kv_row_idx, "kv_row_idx");
+            ggml_set_input(io.kv_row_idx);
+        }
+
+        // Mask is needed for prefill (n_tokens > 1) or when padding KV slots beyond n_total
+        if (n_tokens > 1 || need_padded_mask) {
+            const enum ggml_type mask_type = opts.use_flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+            io.kq_mask = ggml_new_tensor_2d(ctx, mask_type, n_kv_read, n_tokens);
+            ggml_set_name(io.kq_mask, "kq_mask");
+            ggml_set_input(io.kq_mask);
+        }
     }
 
-    // Mask is needed for prefill (n_tokens > 1) or when padding KV slots beyond n_total
-    if (n_tokens > 1 || need_padded_mask) {
-        const enum ggml_type mask_type = opts.use_flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        io.kq_mask = ggml_new_tensor_2d(ctx, mask_type, n_kv_read, n_tokens);
-        ggml_set_name(io.kq_mask, "kq_mask");
-        ggml_set_input(io.kq_mask);
-    }
-
-    const size_t graph_cap = std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, n_fused * 64 + 64);
+    const size_t graph_cap = std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, n_fused * 96 + 64);
     io.graph = ggml_new_graph_custom(ctx, graph_cap, /*grads=*/false);
 
     struct ggml_tensor * rf    = const_cast<struct ggml_tensor *>(rope_freqs);
@@ -336,87 +347,112 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
     for (size_t l = 0; l < n_fused; ++l) {
         const LayerWeights & w         = *layers[l];
         const int            layer_idx = static_cast<int>(l);
+        struct ggml_tensor * H_mid     = nullptr;
 
-        // 1. Pre-Attention RMSNorm
-        struct ggml_tensor * cur = rms_norm_weighted(ctx, H_cur, w.attn_norm, cfg.rms_norm_eps);
-
-        // 2. Q, K, V linear projections
-        struct ggml_tensor * Q = linear_proj(ctx, cur, w.wq, w.bq);
-        struct ggml_tensor * K = linear_proj(ctx, cur, w.wk, w.bk);
-        struct ggml_tensor * V = linear_proj(ctx, cur, w.wv, w.bv);
-
-        // 3. Head slicing + optional per-head QK-Norm
-        Q = ggml_reshape_3d(ctx, Q, cfg.d_head_k, cfg.n_heads, n_tokens);
-        K = ggml_reshape_3d(ctx, K, cfg.d_head_k, cfg.n_kv_heads, n_tokens);
-
-        if (w.attn_q_norm) {
-            Q = rms_norm_weighted(ctx, Q, w.attn_q_norm, cfg.rms_norm_eps);
-        }
-        if (w.attn_k_norm) {
-            K = rms_norm_weighted(ctx, K, w.attn_k_norm, cfg.rms_norm_eps);
-        }
-
-        // 4. Rotary Position Embedding on Q and K
-        Q = ggml_rope_ext(ctx, Q, io.pos_ids, rf, cfg.rope_dim, cfg.rope_mode, 0,
-                          cfg.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        K = ggml_rope_ext(ctx, K, io.pos_ids, rf, cfg.rope_dim, cfg.rope_mode, 0,
-                          cfg.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-
-        // 5. Append K and V into persistent KV Cache (expanded strictly before attention reads)
-        struct ggml_tensor * K_flat = ggml_reshape_2d(
-            ctx, K, static_cast<int64_t>(cfg.d_head_k) * cfg.n_kv_heads, n_tokens);
-        if (opts.use_set_rows && io.kv_row_idx) {
-            ggml_build_forward_expand(
-                io.graph, ggml_set_rows(ctx, kv.raw_k(layer_idx), K_flat, io.kv_row_idx));
-            ggml_build_forward_expand(
-                io.graph, ggml_set_rows(ctx, kv.raw_v(layer_idx), V, io.kv_row_idx));
+        if (w.kind == LayerKind::GATED_DELTANET_SSM) {
+            H_mid = build_gated_deltanet_block(
+                ctx, io.graph, cfg, w, recurrent_cache, H_cur, layer_idx, n_tokens);
         } else {
-            ggml_build_forward_expand(
-                io.graph, ggml_cpy(ctx, K_flat, kv.write_view_k(ctx, layer_idx, n_past, n_tokens)));
-            ggml_build_forward_expand(
-                io.graph, ggml_cpy(ctx, V, kv.write_view_v(ctx, layer_idx, n_past, n_tokens)));
+            // 1. Pre-Attention RMSNorm
+            struct ggml_tensor * cur = rms_norm_weighted(ctx, H_cur, w.attn_norm, cfg.rms_norm_eps);
+
+            // 2. Q (plus optional fused output gate), K, V linear projections
+            struct ggml_tensor * Q    = nullptr;
+            struct ggml_tensor * gate = nullptr;
+
+            if (w.kind == LayerKind::GATED_ATTENTION) {
+                struct ggml_tensor * Q_full = linear_proj(ctx, cur, w.wq, w.bq);
+                struct ggml_tensor * Q_3d   = ggml_reshape_3d(ctx, Q_full, 2 * cfg.d_head_k, cfg.n_heads, n_tokens);
+                Q = ggml_cont(ctx, ggml_view_3d(ctx, Q_3d, cfg.d_head_k, cfg.n_heads, n_tokens,
+                                                Q_3d->nb[1], Q_3d->nb[2], 0));
+                struct ggml_tensor * G_3d = ggml_cont(
+                    ctx, ggml_view_3d(ctx, Q_3d, cfg.d_head_k, cfg.n_heads, n_tokens,
+                                      Q_3d->nb[1], Q_3d->nb[2],
+                                      static_cast<size_t>(cfg.d_head_k) * sizeof(float)));
+                gate = ggml_reshape_2d(ctx, G_3d, static_cast<int64_t>(cfg.d_head_k) * cfg.n_heads, n_tokens);
+            } else {
+                Q = ggml_reshape_3d(ctx, linear_proj(ctx, cur, w.wq, w.bq), cfg.d_head_k, cfg.n_heads, n_tokens);
+            }
+
+            struct ggml_tensor * K = ggml_reshape_3d(
+                ctx, linear_proj(ctx, cur, w.wk, w.bk), cfg.d_head_k, cfg.n_kv_heads, n_tokens);
+            struct ggml_tensor * V = linear_proj(ctx, cur, w.wv, w.bv);
+
+            // 3. Optional per-head QK-Norm
+            if (w.attn_q_norm) {
+                Q = rms_norm_weighted(ctx, Q, w.attn_q_norm, cfg.rms_norm_eps);
+            }
+            if (w.attn_k_norm) {
+                K = rms_norm_weighted(ctx, K, w.attn_k_norm, cfg.rms_norm_eps);
+            }
+
+            // 4. Rotary Position Embedding on Q and K
+            Q = ggml_rope_ext(ctx, Q, io.pos_ids, rf, cfg.rope_dim, cfg.rope_mode, 0,
+                              cfg.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            K = ggml_rope_ext(ctx, K, io.pos_ids, rf, cfg.rope_dim, cfg.rope_mode, 0,
+                              cfg.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            // 5. Append K and V into persistent KV Cache (expanded strictly before attention reads)
+            struct ggml_tensor * K_flat = ggml_reshape_2d(
+                ctx, K, static_cast<int64_t>(cfg.d_head_k) * cfg.n_kv_heads, n_tokens);
+            if (opts.use_set_rows && io.kv_row_idx) {
+                ggml_build_forward_expand(
+                    io.graph, ggml_set_rows(ctx, kv.raw_k(layer_idx), K_flat, io.kv_row_idx));
+                ggml_build_forward_expand(
+                    io.graph, ggml_set_rows(ctx, kv.raw_v(layer_idx), V, io.kv_row_idx));
+            } else {
+                ggml_build_forward_expand(
+                    io.graph, ggml_cpy(ctx, K_flat, kv.write_view_k(ctx, layer_idx, n_past, n_tokens)));
+                ggml_build_forward_expand(
+                    io.graph, ggml_cpy(ctx, V, kv.write_view_v(ctx, layer_idx, n_past, n_tokens)));
+            }
+
+            // 6. Scaled Dot-Product Causal Attention
+            struct ggml_tensor * Q_perm = ggml_permute(ctx, Q, 0, 2, 1, 3); // [d_head_k, n_tokens, n_heads]
+
+            struct ggml_tensor * KQV_merged = nullptr;
+            if (opts.use_flash_attn) {
+                struct ggml_tensor * K_all = ggml_permute(
+                    ctx, kv.read_view_k(ctx, layer_idx, n_kv_read), 0, 2, 1, 3); // [d_head_k, n_kv_read, n_kv_heads]
+                struct ggml_tensor * V_all = ggml_permute(
+                    ctx, kv.read_view_v(ctx, layer_idx, n_kv_read), 0, 2, 1, 3); // [d_head_v, n_kv_read, n_kv_heads]
+                struct ggml_tensor * KQV = ggml_flash_attn_ext(
+                    ctx, Q_perm, K_all, V_all, io.kq_mask, scale, 0.0f, 0.0f); // [d_head_v, n_heads, n_tokens]
+                KQV_merged = ggml_reshape_2d(
+                    ctx, KQV, static_cast<int64_t>(cfg.d_head_v) * cfg.n_heads, n_tokens);
+            } else {
+                struct ggml_tensor * K_raw = kv.read_view_k(ctx, layer_idx, n_total);
+                if (ggml_is_quantized(K_raw->type)) {
+                    K_raw = ggml_cast(ctx, K_raw, GGML_TYPE_F32);
+                }
+                struct ggml_tensor * K_all = ggml_permute(ctx, K_raw, 0, 2, 1, 3); // [d_head_k, n_total, n_kv_heads]
+                struct ggml_tensor * KQ      = ggml_mul_mat(ctx, K_all, Q_perm);
+                struct ggml_tensor * KQ_soft = ggml_soft_max_ext(ctx, KQ, io.kq_mask, scale, 0.0f);
+                struct ggml_tensor * V_raw = kv.read_view_v(ctx, layer_idx, n_total);
+                if (ggml_is_quantized(V_raw->type)) {
+                    V_raw = ggml_cast(ctx, V_raw, GGML_TYPE_F32);
+                }
+                struct ggml_tensor * V_all = ggml_cont(
+                    ctx, ggml_permute(ctx, V_raw, 1, 2, 0, 3));
+                struct ggml_tensor * KQV = ggml_mul_mat(ctx, V_all, KQ_soft);
+                KQV_merged = ggml_cont_2d(
+                    ctx,
+                    ggml_permute(ctx, KQV, 0, 2, 1, 3),
+                    static_cast<int64_t>(cfg.d_head_v) * cfg.n_heads,
+                    n_tokens);
+            }
+
+            // 7. Optional Attention Output Gate (sigmoid(gate) * attn_out before Wo)
+            if (gate) {
+                KQV_merged = ggml_mul(ctx, KQV_merged, ggml_sigmoid(ctx, gate));
+            }
+
+            // 8. Output projection + Residual 1
+            struct ggml_tensor * attn_out = linear_proj(ctx, KQV_merged, w.wo, w.bo);
+            H_mid = ggml_add(ctx, H_cur, attn_out);
         }
 
-        // 6. Scaled Dot-Product Causal Attention
-        struct ggml_tensor * Q_perm = ggml_permute(ctx, Q, 0, 2, 1, 3); // [d_head_k, n_tokens, n_heads]
-
-        struct ggml_tensor * KQV_merged = nullptr;
-        if (opts.use_flash_attn) {
-            struct ggml_tensor * K_all = ggml_permute(
-                ctx, kv.read_view_k(ctx, layer_idx, n_kv_read), 0, 2, 1, 3); // [d_head_k, n_kv_read, n_kv_heads]
-            struct ggml_tensor * V_all = ggml_permute(
-                ctx, kv.read_view_v(ctx, layer_idx, n_kv_read), 0, 2, 1, 3); // [d_head_v, n_kv_read, n_kv_heads]
-            struct ggml_tensor * KQV = ggml_flash_attn_ext(
-                ctx, Q_perm, K_all, V_all, io.kq_mask, scale, 0.0f, 0.0f); // [d_head_v, n_heads, n_tokens]
-            KQV_merged = ggml_reshape_2d(
-                ctx, KQV, static_cast<int64_t>(cfg.d_head_v) * cfg.n_heads, n_tokens);
-        } else {
-            struct ggml_tensor * K_raw = kv.read_view_k(ctx, layer_idx, n_total);
-            if (ggml_is_quantized(K_raw->type)) {
-                K_raw = ggml_cast(ctx, K_raw, GGML_TYPE_F32);
-            }
-            struct ggml_tensor * K_all = ggml_permute(ctx, K_raw, 0, 2, 1, 3); // [d_head_k, n_total, n_kv_heads]
-            struct ggml_tensor * KQ      = ggml_mul_mat(ctx, K_all, Q_perm);
-            struct ggml_tensor * KQ_soft = ggml_soft_max_ext(ctx, KQ, io.kq_mask, scale, 0.0f);
-            struct ggml_tensor * V_raw = kv.read_view_v(ctx, layer_idx, n_total);
-            if (ggml_is_quantized(V_raw->type)) {
-                V_raw = ggml_cast(ctx, V_raw, GGML_TYPE_F32);
-            }
-            struct ggml_tensor * V_all = ggml_cont(
-                ctx, ggml_permute(ctx, V_raw, 1, 2, 0, 3));
-            struct ggml_tensor * KQV = ggml_mul_mat(ctx, V_all, KQ_soft);
-            KQV_merged = ggml_cont_2d(
-                ctx,
-                ggml_permute(ctx, KQV, 0, 2, 1, 3),
-                static_cast<int64_t>(cfg.d_head_v) * cfg.n_heads,
-                n_tokens);
-        }
-
-        // 7. Output projection + Residual 1
-        struct ggml_tensor * attn_out = linear_proj(ctx, KQV_merged, w.wo, w.bo);
-        struct ggml_tensor * H_mid    = ggml_add(ctx, H_cur, attn_out);
-
-        // 8. Post-Attention RMSNorm + SwiGLU FFN
+        // 9. Post-Attention / Post-SSM RMSNorm + SwiGLU FFN
         struct ggml_tensor * ffn_in    = rms_norm_weighted(ctx, H_mid, w.ffn_norm, cfg.rms_norm_eps);
         struct ggml_tensor * gate_proj = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_gate), ffn_in);
         struct ggml_tensor * up_proj   = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_up), ffn_in);
@@ -425,7 +461,7 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
                                              : ggml_mul(ctx, ggml_silu(ctx, gate_proj), up_proj);
         struct ggml_tensor * ffn_out   = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_down), ffn_act);
 
-        // 9. Residual 2 (expand per layer to keep topological ordering strict across KV writes)
+        // 10. Residual 2 (expand per layer to keep topological ordering strict across state writes)
         H_cur = ggml_add(ctx, H_mid, ffn_out);
         ggml_build_forward_expand(io.graph, H_cur);
     }
