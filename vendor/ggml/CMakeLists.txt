@@ -33,6 +33,7 @@ set(GGML_CPU_BACKEND_SOURCES
     src/ggml-cpu/unary-ops.cpp
     src/ggml-cpu/vec.cpp
     src/ggml-cpu/ops.cpp
+    src/ggml-cpu/llamafile/sgemm.cpp
 )
 
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i.86)$")
@@ -63,6 +64,9 @@ add_library(ggml STATIC
 if (NOT MSVC)
     set_source_files_properties(${GGML_CPU_BACKEND_SOURCES} PROPERTIES COMPILE_FLAGS "-march=native")
 endif()
+
+# Enable cache-tiled multi-column CPU GEMM (llamafile sgemm) for zero-copy mmap prefill acceleration
+target_compile_definitions(ggml PRIVATE GGML_USE_LLAMAFILE)
 
 target_include_directories(ggml PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
