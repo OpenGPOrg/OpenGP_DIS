@@ -51,6 +51,10 @@
 #include "llamafile/sgemm.h"
 #endif
 
+#ifdef OPENGP_IQK_KQUANTS
+#include "iqk/opengp_iqk_gemm.h"
+#endif
+
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
 #    include "spacemit/ime.h"
 #endif
@@ -1273,6 +1277,12 @@ void ggml_compute_forward_mul_mat(
         ggml_compute_forward_fwht(params, dst);
         return;
     }
+
+#ifdef OPENGP_IQK_KQUANTS
+    if (opengp_iqk_mul_mat(params, dst)) {
+        return;
+    }
+#endif
 
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
