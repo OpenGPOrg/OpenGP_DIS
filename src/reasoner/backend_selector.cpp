@@ -23,11 +23,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <vector>
 
 namespace opengp {
@@ -378,8 +384,7 @@ bool vulkan_igpu_beats_cpu_cached(int                 vk_dev_idx,
                                   ggml_backend_t      vk_backend,
                                   int                 cpu_threads,
                                   std::string &       reject_reason) {
-    const int hw_threads = static_cast<int>(std::thread::hardware_concurrency());
-    const int threads    = (cpu_threads > 0) ? cpu_threads : std::max(1, hw_threads);
+    const int threads    = (cpu_threads > 0) ? cpu_threads : detect_optimal_cpu_threads();
     const int64_t key    = (static_cast<int64_t>(vk_dev_idx) << 16) | (threads & 0xFFFF);
 
     static std::mutex mu;
@@ -624,6 +629,53 @@ GpuBackendSelection select_gpu_backend(int gpu_device_id, int cpu_threads, bool 
 #endif
 
     return result;
+}
+
+int detect_optimal_cpu_threads() {
+    const int logical = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+#if defined(__linux__)
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    if (cpuinfo.is_open()) {
+        std::set<std::pair<int, int>> physical_cores;
+        int phys_id = -1;
+        int core_id = -1;
+        std::string line;
+        auto flush_core = [&]() {
+            if (phys_id >= 0 && core_id >= 0) {
+                physical_cores.insert({ phys_id, core_id });
+            }
+            phys_id = -1;
+            core_id = -1;
+        };
+        while (std::getline(cpuinfo, line)) {
+            if (line.empty()) {
+                flush_core();
+                continue;
+            }
+            const size_t colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            if (line.compare(0, 11, "physical id") == 0) {
+                phys_id = std::atoi(line.c_str() + colon + 1);
+            } else if (line.compare(0, 7, "core id") == 0) {
+                core_id = std::atoi(line.c_str() + colon + 1);
+            }
+        }
+        flush_core();
+        if (!physical_cores.empty()) {
+            return std::min(logical, static_cast<int>(physical_cores.size()));
+        }
+    }
+#elif defined(__APPLE__)
+    int pcores = 0;
+    size_t sz  = sizeof(pcores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz, nullptr, 0) == 0 && pcores > 0) {
+        return pcores;
+    }
+    if (sysctlbyname("hw.physicalcpu", &pcores, &sz, nullptr, 0) == 0 && pcores > 0) {
+        return pcores;
+    }
+#endif
+    return logical;
 }
 
 } // namespace reasoner

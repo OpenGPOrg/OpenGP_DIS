@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "ggml-alloc.h"
 
 #include <cstddef>
@@ -52,8 +53,9 @@ private:
     struct ggml_context * host_ctx_ = nullptr;
     struct ggml_tensor *  host_w_   = nullptr;
 
-    ggml_backend_t        backend_  = nullptr;
-    struct ggml_context * gpu_ctx_  = nullptr;
+    ggml_backend_t           backend_        = nullptr;
+    struct ggml_threadpool * cpu_threadpool_ = nullptr;
+    struct ggml_context *    gpu_ctx_        = nullptr;
     ggml_backend_buffer_t gpu_buf_  = nullptr;
     struct ggml_tensor *  active_w_ = nullptr;
 

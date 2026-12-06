@@ -74,6 +74,10 @@ void ReasoningEngine::cleanup() {
         ggml_backend_free(backend_);
         backend_ = nullptr;
     }
+    if (cpu_threadpool_) {
+        ggml_threadpool_free(cpu_threadpool_);
+        cpu_threadpool_ = nullptr;
+    }
     if (gctx_) {
         gguf_free(gctx_);
         gctx_ = nullptr;
@@ -125,9 +129,16 @@ bool ReasoningEngine::init_backend() {
         std::fprintf(stderr, "[-] ReasoningEngine: ggml_backend_cpu_init failed\n");
         return false;
     }
-    int hw_threads  = static_cast<int>(std::thread::hardware_concurrency());
-    active_threads_ = (options_.n_threads > 0) ? options_.n_threads : std::max(1, hw_threads);
+    active_threads_ = (options_.n_threads > 0) ? options_.n_threads : detect_optimal_cpu_threads();
     ggml_backend_cpu_set_n_threads(backend_, active_threads_);
+    {
+        struct ggml_threadpool_params tp_params = ggml_threadpool_params_default(active_threads_);
+        tp_params.poll                          = 0; // Sleep on condvar between graph computes (no cross-pool spin contention)
+        cpu_threadpool_                         = ggml_threadpool_new(&tp_params);
+        if (cpu_threadpool_) {
+            ggml_backend_cpu_set_threadpool(backend_, cpu_threadpool_);
+        }
+    }
 
     backend_kind_ = GpuBackendKind::NONE;
     backend_name_ = "CPU (" + std::to_string(active_threads_) + " threads)";
@@ -139,8 +150,8 @@ bool ReasoningEngine::init_backend() {
 void ReasoningEngine::probe_gpu_fused_ops() {
     gpu_use_flash_attn_ = false;
     gpu_use_swiglu_     = false;
-    if (!is_gpu_ || !backend_ || !all_standard_attn_ ||
-        layer_range_.count() <= 0 || weights_.get_n_resident_layers() <= 0) {
+    const int n_fused_candidates = is_gpu_ ? weights_.get_n_resident_layers() : layer_range_.count();
+    if (!backend_ || !all_standard_attn_ || layer_range_.count() <= 0 || n_fused_candidates <= 0) {
         return;
     }
 
@@ -666,32 +677,19 @@ bool ReasoningEngine::forward_batch(const float *     H_0,
 
     const bool need_final_norm = layer_range_.should_apply_final_norm(config_.n_layers);
 
-    // Unified GPU fast path (CUDA / Vulkan / Metal): fuse all consecutive GPU-resident
-    // standard-Attention layers (+ final norm if all resident) into a single graph submit to
-    // eliminate per-layer fence waits and CPU<->GPU round-trips. Hybrid SSM / Gated Attention
-    // models and CPU execution use forward_layer() below.
-    const int n_gpu_fused = (is_gpu_ && all_standard_attn_)
-                                ? weights_.get_n_resident_layers()
+    // Unified fused fast path (CUDA / Vulkan / Metal / CPU): fuse all consecutive resident
+    // standard-Attention layers (+ final norm if all owned layers are fused) into a single
+    // graph compute to eliminate per-layer fence waits, graph rebuilds, and ping-pong copies.
+    // Hybrid SSM / Gated Attention models and streamed GPU tail layers use forward_layer() below.
+    const int n_gpu_fused = all_standard_attn_
+                                ? (is_gpu_ ? weights_.get_n_resident_layers() : n_local)
                                 : 0;
     if (n_gpu_fused > 0 && n_gpu_fused == n_local) {
-        std::vector<float> kq_mask;
-        if (n_tokens > 1) {
-            kq_mask.assign(n_total * n_tokens, 0.0f);
-            for (size_t i = 0; i < n_tokens; ++i) {
-                const size_t limit = n_past + i;
-                float * row = kq_mask.data() + i * n_total;
-                for (size_t j = limit + 1; j < n_total; ++j) {
-                    row[j] = -std::numeric_limits<float>::infinity();
-                }
-            }
-        }
-
         output.H_L.resize(n_tokens * d_model);
         output.layer_l2_norms.clear();
 
         if (!forward_gpu_fused_prefix(n_gpu_fused, need_final_norm, H_0, pos_ids,
-                                      kq_mask.empty() ? nullptr : kq_mask.data(),
-                                      n_tokens, n_past, output.H_L.data())) {
+                                      nullptr, n_tokens, n_past, output.H_L.data())) {
             return false;
         }
 

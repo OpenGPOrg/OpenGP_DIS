@@ -42,6 +42,10 @@ void LmHead::cleanup() {
         ggml_backend_free(backend_);
         backend_ = nullptr;
     }
+    if (cpu_threadpool_) {
+        ggml_threadpool_free(cpu_threadpool_);
+        cpu_threadpool_ = nullptr;
+    }
     if (host_ctx_) {
         ggml_free(host_ctx_);
         host_ctx_ = nullptr;
@@ -246,9 +250,16 @@ bool LmHead::init(const std::string & gguf_filepath,
             cleanup();
             return false;
         }
-        int hw_threads = static_cast<int>(std::thread::hardware_concurrency());
-        int threads    = (n_threads > 0) ? n_threads : std::max(1, hw_threads);
+        int threads = (n_threads > 0) ? n_threads : reasoner::detect_optimal_cpu_threads();
         ggml_backend_cpu_set_n_threads(backend_, threads);
+        {
+            struct ggml_threadpool_params tp_params = ggml_threadpool_params_default(threads);
+            tp_params.poll                          = 0; // Sleep on condvar between graph computes (no cross-pool spin contention)
+            cpu_threadpool_                         = ggml_threadpool_new(&tp_params);
+            if (cpu_threadpool_) {
+                ggml_backend_cpu_set_threadpool(backend_, cpu_threadpool_);
+            }
+        }
 
         active_w_     = host_w_;
         is_gpu_       = false;

@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "ggml-alloc.h"
 #include "reasoner/backend_selector.h"
 #include "reasoner/model_config.h"
@@ -92,7 +93,8 @@ public:
     bool               is_gpu_active() const { return is_gpu_; }
     bool               is_igpu_active() const { return is_igpu_; }
     bool               is_fused_graph_active() const {
-        return is_gpu_ && all_standard_attn_ && weights_.get_n_resident_layers() > 0;
+        return all_standard_attn_ &&
+               (is_gpu_ ? (weights_.get_n_resident_layers() > 0) : (layer_range_.count() > 0));
     }
     bool               is_flash_attn_active() const { return gpu_use_flash_attn_; }
     bool               is_swiglu_fused_active() const { return gpu_use_swiglu_; }
@@ -131,8 +133,9 @@ private:
 
     struct gguf_context * gctx_ = nullptr;
 
-    ggml_backend_t backend_               = nullptr;
-    ggml_gallocr_t gallocr_               = nullptr;
+    ggml_backend_t           backend_        = nullptr;
+    struct ggml_threadpool * cpu_threadpool_ = nullptr;
+    ggml_gallocr_t           gallocr_        = nullptr;
     GpuBackendKind backend_kind_          = GpuBackendKind::NONE;
     bool           is_gpu_                = false;
     bool           is_igpu_               = false;
