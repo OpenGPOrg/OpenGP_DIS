@@ -435,8 +435,12 @@ bool ReasoningEngine::initialize_impl(const std::string &      gguf_filepath,
                                            : 0;
                 usable_vram = std::min(usable_vram, remaining_cap);
             }
-            size_t scratch_reserve = 256ULL * 1024ULL * 1024ULL;
-            weight_vram_budget     = (usable_vram > scratch_reserve) ? (usable_vram - scratch_reserve) : (usable_vram / 2);
+            // Reserve scratch headroom (128 MB on Vulkan iGPU where fused FA scratch is ~64-70 MB
+            // and the 50% UMA cap already protects host RAM; 256 MB on discrete GPUs).
+            const size_t scratch_reserve = is_vulkan_igpu
+                                               ? (128ULL * 1024ULL * 1024ULL)
+                                               : (256ULL * 1024ULL * 1024ULL);
+            weight_vram_budget           = (usable_vram > scratch_reserve) ? (usable_vram - scratch_reserve) : (usable_vram / 2);
         }
 
         if (!weights_.init(gguf_filepath, gctx_, config_, layer_range_, backend_, is_gpu_, weight_vram_budget)) {
