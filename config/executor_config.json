@@ -1,0 +1,34 @@
+{
+  "coordinator": {
+    "ws_url": "ws://127.0.0.1:8765",
+    "heartbeat_interval_sec": 5.0,
+    "reconnect_backoff_ms": 2000
+  },
+  "node": {
+    "models_dir": "./models",
+    "device": "auto",
+    "gpu_id": -1,
+    "threads": 0,
+    "vram_contribution_pct": 0.85,
+    "kv_precision": "f16",
+    "lm_head_device": "auto"
+  },
+  "communicator": {
+    "transport": "ipv4_tcp",
+    "activation_dtype": "fp16",
+    "final_hidden_dtype": "fp32",
+    "listen_host": "0.0.0.0",
+    "listen_port": 9001,
+    "advertise_host": "127.0.0.1",
+    "connect_timeout_ms": 5000,
+    "io_timeout_ms": 120000,
+    "tcp_nodelay": true,
+    "max_message_mb": 64,
+    "vsi_p2p": {
+      "signaling_ws_url": "ws://127.0.0.1:8766",
+      "cc_profile": "wan",
+      "config_path": "p2p_config.json",
+      "auto_accept": true
+    }
+  }
+}
