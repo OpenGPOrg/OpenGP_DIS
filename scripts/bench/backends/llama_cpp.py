@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from ..types import BackendSummary, BenchmarkConfig, RunResult
-from ..utils import cooldown_sleep, prompt_for_iteration, read_cpu_temp_c, summarize_runs
+from ..utils import cooldown_sleep, get_iteration_prompt, read_cpu_temp_c, summarize_runs
 from .base import BenchmarkBackend
 
 _PREFILL_RE = re.compile(
@@ -74,10 +74,13 @@ class LlamaCppBackend(BenchmarkBackend):
             if i > 1 and config.iter_cooldown > 0:
                 cooldown_sleep(config.iter_cooldown, f"{self.name} iter {i}", max_cpu_temp=config.max_cpu_temp)
             print(f"  [Run {i}/{config.iterations}] ", end="", flush=True)
-            iter_prompt = prompt_for_iteration(config.prompt, i, not config.allow_prefix_cache)
+            iter_prompt = get_iteration_prompt(config, i)
             cmd = base_cmd + ["-p", iter_prompt, "-n", str(config.max_tokens)]
             t0 = time.perf_counter()
-            proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            proc = subprocess.run(
+                cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+            )
             wall_ms = (time.perf_counter() - t0) * 1000.0
             output = proc.stdout or ""
             temp_c = read_cpu_temp_c()

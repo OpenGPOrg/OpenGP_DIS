@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..types import BackendSummary, BenchmarkConfig, RunResult
-from ..utils import cooldown_sleep, prompt_for_iteration, read_cpu_temp_c, resolve_mesh_flavor, summarize_runs
+from ..utils import cooldown_sleep, get_iteration_prompt, read_cpu_temp_c, resolve_mesh_flavor, summarize_runs
 from .base import BenchmarkBackend
 
 
@@ -222,7 +222,7 @@ class MeshLlmBackend(BenchmarkBackend):
                 if i > 1 and config.iter_cooldown > 0:
                     cooldown_sleep(config.iter_cooldown, f"{self.name} iter {i}", max_cpu_temp=config.max_cpu_temp)
                 print(f"  [Run {i}/{config.iterations}] ", end="", flush=True)
-                iter_prompt = prompt_for_iteration(config.prompt, i, not config.allow_prefix_cache)
+                iter_prompt = get_iteration_prompt(config, i)
                 try:
                     res = _stream_chat_completion(
                         "127.0.0.1", config.mesh_port, model_id, iter_prompt, config.max_tokens

@@ -99,6 +99,11 @@ make
 | `--max-cpu-temp` | `0.0` | Thermal guard in °C: polls CPU sensor and waits until temp drops below threshold (`0` = off) |
 | `--ik-rtr` | off | Pass `-rtr` (runtime weight repacking) to `ik_llama.cpp` on CPU *(disables `mmap`, higher RAM)* |
 | `--allow-prefix-cache` | off | Reuse identical prompt across runs (default **busts KV prefix cache** with unique per-iteration tags so persistent servers like `mesh-llm` cannot cheat prefill) |
+| `--dataset` | none | Path to a real prompt dataset (`.json`, `.jsonl`, `.txt`: ShareGPT, OpenAI/HF `messages`, Alpaca/instruction, or line-delimited text) |
+| `--dataset-format` | `auto` | Schema selector: `auto`, `sharegpt`, `messages`, `alpaca`, `txt` |
+| `--dataset-seed` | `42` | Deterministic shuffle seed so every backend receives the exact same sampled prompts in the exact same order |
+| `--min-prompt-chars` | `64` | Drop trivial/empty prompts shorter than this character count |
+| `--max-prompt-chars` | `0` | Cap prompt length (`0` = auto-cap safely to `ctx_size - max_tokens` at ~3 chars/token so no backend overflows context) |
 | `--json-out` | none | Write full per-iteration metrics + summary to JSON |
 | `-v, --verbose` | off | Print backend failure logs and preserve server logs |
 
@@ -139,6 +144,21 @@ python3 Inference-System/scripts/benchmark_backends.py \
   -t 200 -n 100 --warmup 2 \
   --iter-cooldown 0 --backend-cooldown 5 \
   --json-out results_cuda.json
+```
+
+### C2. Unbiased Real-Data CUDA Benchmark (ShareGPT Dataset, vLLM Methodology)
+Samples `N` realistic prompts deterministically (`--dataset-seed 42`) and feeds the exact same prompt sequence to all 4 backends, reporting **Aggregate Token-Weighted Throughput** (`sum(tokens) / sum(time)`) alongside per-request mean/median:
+```bash
+python3 Inference-System/scripts/benchmark_backends.py \
+  -m /disk2/cse_g4_mesh/models/magnum-12b-v2-Q4_K_S.gguf \
+  -b opengp,llama_cpp,ik_llama_cpp,mesh_llm \
+  --device gpu --gpu-flavor cuda --gpu-id 0 \
+  --dataset /disk2/cse_g4_mesh/datasets/ShareGPT_V3_unfiltered_cleaned_split_no_imsorry.json \
+  --dataset-seed 42 --min-prompt-chars 64 \
+  --ctx-size 2048 --kv-precision f16 \
+  -t 200 -n 100 --warmup 2 \
+  --iter-cooldown 0 --backend-cooldown 5 \
+  --json-out results_cuda_sharegpt_12b.json
 ```
 
 ### D. Quantized KV Cache Sweep (`f16` vs `q8_0` vs `q4_0`)

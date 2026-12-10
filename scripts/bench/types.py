@@ -36,6 +36,10 @@ class BackendSummary:
     avg_decode_ms: float = 0.0
     avg_total_infer_ms: float = 0.0
     avg_wall_ms: float = 0.0
+    total_prefill_tps: float = 0.0
+    total_decode_tps: float = 0.0
+    total_prompt_tokens: int = 0
+    total_generated_tokens: int = 0
     prompt_tokens: int = 0
     generated_tokens: int = 0
 
@@ -55,6 +59,12 @@ class BenchmarkConfig:
     ctx_size: int = 512
     threads: int = 0
     prompt: str = ""
+    dataset: Path | None = None
+    dataset_format: str = "auto"
+    dataset_seed: int = 42
+    min_prompt_chars: int = 64
+    max_prompt_chars: int = 0
+    prompts: list[str] = field(default_factory=list)
     allow_prefix_cache: bool = False
     iter_cooldown: float = 2.0
     backend_cooldown: float = 15.0

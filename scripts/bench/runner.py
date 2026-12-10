@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .backends import DEFAULT_BACKEND_ORDER, get_backend
+from .dataset import load_dataset_prompts
 from .types import BackendSummary, BenchmarkConfig
 from .utils import cooldown_sleep, detect_gpu_flavor, detect_hardware_info
 
@@ -39,6 +40,7 @@ def print_summary(
     summaries: list[BackendSummary],
     config: BenchmarkConfig,
     hw_info: dict[str, Any],
+    dataset_info: dict[str, Any] | None = None,
 ) -> None:
     width = 104
     print("\n" + "=" * width)
@@ -48,6 +50,13 @@ def print_summary(
     if hw_info.get("gpus"):
         print(f"GPU(s)      : {'; '.join(hw_info['gpus'])}")
     print(f"Model       : {config.model}")
+    if dataset_info:
+        print(
+            f"Dataset     : {dataset_info['path']} (fmt={dataset_info['format']}, "
+            f"n={dataset_info['selected']}, seed={dataset_info['seed']}, "
+            f"chars={dataset_info['min_prompt_chars']}..{dataset_info['max_prompt_chars']} "
+            f"avg={dataset_info['avg_prompt_chars']})"
+        )
     device_desc = config.device
     if config.device != "cpu":
         flavor = detect_gpu_flavor() if config.gpu_flavor == "auto" else config.gpu_flavor
@@ -103,6 +112,16 @@ def print_summary(
                 f"  {s.backend:<13} / opengp : Prefill {p_ratio:5.2f}x | "
                 f"Decode {d_ratio:5.2f}x | Total-Infer Speedup {t_ratio:5.2f}x"
             )
+    if dataset_info:
+        print("-" * width)
+        print("Aggregate Token-Weighted Throughput (total_tokens / total_time; unbiased for variable-length datasets):")
+        for s in summaries:
+            if s.status != "ok":
+                continue
+            print(
+                f"  {s.backend:<14} : Prefill {s.total_prefill_tps:8.2f} tok/s ({s.total_prompt_tokens:>7} tok) | "
+                f"Decode {s.total_decode_tps:7.2f} tok/s ({s.total_generated_tokens:>7} tok)"
+            )
     print("=" * width)
 
 
@@ -141,7 +160,37 @@ def parse_args(argv: list[str] | None = None) -> BenchmarkConfig:
     parser.add_argument("-t", "--max-tokens", type=int, default=32, help="Tokens to generate per iteration")
     parser.add_argument("-c", "--ctx-size", type=int, default=512, help="Context window size")
     parser.add_argument("--threads", type=int, default=0, help="CPU threads (0 = backend auto-detect)")
-    parser.add_argument("-p", "--prompt", default=DEFAULT_PROMPT, help="Prompt text")
+    parser.add_argument("-p", "--prompt", default=DEFAULT_PROMPT, help="Prompt text (used when --dataset is not set)")
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=None,
+        help="Path to prompt dataset (.json/.jsonl/.txt: ShareGPT, OpenAI messages, Alpaca, or plain text)",
+    )
+    parser.add_argument(
+        "--dataset-format",
+        default="auto",
+        choices=["auto", "sharegpt", "messages", "alpaca", "txt"],
+        help="Dataset schema format (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--dataset-seed",
+        type=int,
+        default=42,
+        help="Deterministic shuffle seed for sampling --iterations prompts from --dataset (default: 42)",
+    )
+    parser.add_argument(
+        "--min-prompt-chars",
+        type=int,
+        default=64,
+        help="Minimum prompt character length when filtering --dataset (default: 64)",
+    )
+    parser.add_argument(
+        "--max-prompt-chars",
+        type=int,
+        default=0,
+        help="Maximum prompt character length when filtering --dataset (0 = auto-cap safely to ctx-size)",
+    )
     parser.add_argument(
         "--iter-cooldown",
         type=float,
@@ -193,6 +242,11 @@ def parse_args(argv: list[str] | None = None) -> BenchmarkConfig:
         ctx_size=ns.ctx_size,
         threads=ns.threads,
         prompt=ns.prompt,
+        dataset=ns.dataset,
+        dataset_format=ns.dataset_format,
+        dataset_seed=ns.dataset_seed,
+        min_prompt_chars=ns.min_prompt_chars,
+        max_prompt_chars=ns.max_prompt_chars,
         allow_prefix_cache=ns.allow_prefix_cache,
         iter_cooldown=ns.iter_cooldown,
         backend_cooldown=ns.backend_cooldown,
@@ -213,6 +267,33 @@ def main(argv: list[str] | None = None) -> int:
     if not config.model.is_file():
         print(f"[-] Error: Model file not found: {config.model}", file=sys.stderr)
         return 1
+
+    dataset_info: dict[str, Any] | None = None
+    if config.dataset is not None:
+        max_chars = config.max_prompt_chars
+        if max_chars <= 0:
+            # Conservative 3 chars/token cap leaving room for max_tokens + chat template overhead
+            avail_tokens = max(64, config.ctx_size - config.max_tokens - 96)
+            max_chars = max(256, int(avail_tokens * 3))
+        try:
+            prompts, dataset_info = load_dataset_prompts(
+                config.dataset,
+                config.iterations,
+                seed=config.dataset_seed,
+                min_chars=config.min_prompt_chars,
+                max_chars=max_chars,
+                fmt=config.dataset_format,
+            )
+        except Exception as exc:
+            print(f"[-] Error loading dataset '{config.dataset}': {exc}", file=sys.stderr)
+            return 1
+        config.prompts = prompts
+        print(
+            f"[*] Loaded {dataset_info['selected']} prompts from {config.dataset} "
+            f"(format={dataset_info['format']}, pool={dataset_info['filtered_pool']}/{dataset_info['raw_records']}, "
+            f"seed={dataset_info['seed']}, chars={dataset_info['min_prompt_chars']}..{dataset_info['max_prompt_chars']} "
+            f"avg={dataset_info['avg_prompt_chars']})"
+        )
 
     hw_info = detect_hardware_info()
     summaries: list[BackendSummary] = []
@@ -245,12 +326,13 @@ def main(argv: list[str] | None = None) -> int:
         if summary.status == "ok":
             ran_any = True
 
-    print_summary(summaries, config, hw_info)
+    print_summary(summaries, config, hw_info, dataset_info=dataset_info)
 
     if config.json_out:
         payload = {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "hardware_info": hw_info,
+            "dataset_info": dataset_info,
             "config": {
                 "model": str(config.model),
                 "backends": config.backends,
@@ -269,7 +351,10 @@ def main(argv: list[str] | None = None) -> int:
                 "max_tokens": config.max_tokens,
                 "ctx_size": config.ctx_size,
                 "threads": config.threads,
-                "prompt": config.prompt,
+                "prompt": config.prompt if not dataset_info else f"<dataset:{config.dataset}>",
+                "dataset": str(config.dataset) if config.dataset else None,
+                "dataset_format": config.dataset_format,
+                "dataset_seed": config.dataset_seed,
             },
             "results": [asdict(s) for s in summaries],
         }

@@ -38,6 +38,18 @@ def prompt_for_iteration(prompt: str, iteration: int, bust_prefix_cache: bool) -
     return f"[bench-run-{iteration:04d}] {prompt}"
 
 
+def get_iteration_prompt(config: BenchmarkConfig, iteration: int) -> str:
+    """Return the exact prompt for 1-based `iteration` (from dataset or single prompt)."""
+    if config.prompts:
+        idx = iteration - 1
+        text = config.prompts[idx % len(config.prompts)]
+        # Dataset prompts are naturally unique; only tag if wrapping around a small dataset
+        if idx >= len(config.prompts) and not config.allow_prefix_cache:
+            return f"[bench-run-{iteration:04d}] {text}"
+        return text
+    return prompt_for_iteration(config.prompt, iteration, not config.allow_prefix_cache)
+
+
 def read_cpu_temp_c() -> float | None:
     """Return peak CPU/package thermal zone temperature in Celsius (Linux), or None."""
     thermal_root = Path("/sys/class/thermal")
@@ -132,8 +144,12 @@ def summarize_runs(backend: str, runs: list[RunResult]) -> BackendSummary:
 
     prefill_tps = [r.prefill_tps for r in runs]
     decode_tps = [r.decode_tps for r in runs]
-    avg_p_ms = statistics.mean(r.prefill_ms for r in runs)
-    avg_d_ms = statistics.mean(r.decode_ms for r in runs)
+    total_p_ms = sum(r.prefill_ms for r in runs)
+    total_d_ms = sum(r.decode_ms for r in runs)
+    total_p_toks = sum(r.prompt_tokens for r in runs)
+    total_d_toks = sum(r.generated_tokens for r in runs)
+    avg_p_ms = total_p_ms / len(runs)
+    avg_d_ms = total_d_ms / len(runs)
     return BackendSummary(
         backend=backend,
         status="ok",
@@ -148,6 +164,10 @@ def summarize_runs(backend: str, runs: list[RunResult]) -> BackendSummary:
         avg_decode_ms=avg_d_ms,
         avg_total_infer_ms=avg_p_ms + avg_d_ms,
         avg_wall_ms=statistics.mean(r.wall_ms for r in runs),
+        total_prefill_tps=(total_p_toks / (total_p_ms / 1000.0)) if total_p_ms > 0 else 0.0,
+        total_decode_tps=(total_d_toks / (total_d_ms / 1000.0)) if total_d_ms > 0 else 0.0,
+        total_prompt_tokens=total_p_toks,
+        total_generated_tokens=total_d_toks,
         prompt_tokens=runs[-1].prompt_tokens,
         generated_tokens=runs[-1].generated_tokens,
     )
