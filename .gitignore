@@ -1,5 +1,6 @@
 # Build Artifacts
 build/
+build-*/
 *.o
 *.a
 *.so

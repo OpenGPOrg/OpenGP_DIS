@@ -22,7 +22,7 @@ OpenGP requires only CMake ($\ge$ 3.18) and a C++17 compiler. Hardware backends 
 #### Prerequisites for Non-NVIDIA GPUs (Intel Arc / UHD / Iris & AMD Radeon):
 To run or build on machines with Intel or AMD graphics:
 - **Ubuntu / Debian:** `sudo apt install -y libvulkan1 mesa-vulkan-drivers` (for building from source, also add `libvulkan-dev glslc`)
-- **Arch / Manjaro:** `sudo pacman -S vulkan-icd-loader vulkan-intel` (or `vulkan-radeon` for AMD; add `shaderc` to build)
+- **Arch / Manjaro:** `sudo pacman -S vulkan-icd-loader vulkan-intel` (or `vulkan-radeon` for AMD; add `vulkan-headers shaderc` to build from source)
 - **Fedora:** `sudo dnf install -y vulkan-loader mesa-vulkan-drivers` (add `vulkan-headers glslc` to build)
 - **Windows:** Installed automatically with official Intel or AMD driver packages (`vulkan-1.dll`).
 - **Quick verify:** Run `vulkaninfo --summary` to confirm your GPU is recognized.
@@ -54,7 +54,46 @@ Place any supported Transformer GGUF model (e.g., LLaMA-3.1, Qwen3, Mistral, Sto
 ./build/opengp_infer --model models/your_model.gguf --prompt "Once upon a time" --device cpu --lm-head cpu
 ```
 
-### 3. Diagnostic Phase Tools
+### 3. Run Distributed P2P Inference (`opengp_executor`)
+
+Build the distributed executor:
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target opengp_executor -j$(nproc)
+```
+
+Start the Coordinator on a reachable host/VM:
+
+```bash
+pip install -r coordinator/requirements.txt
+python3 coordinator/coordinator.py --host 0.0.0.0 --port 8765
+```
+
+Configure `config/executor_config.json` on each node:
+- Set `"transport"` to `"vsi_p2p"` (WAN IPv6/IPv4 UDP via `VSI_P2P` signaling) or `"ipv4_tcp"` (direct LAN TCP).
+- Set `coordinator.ws_url` (`ws://<COORDINATOR_IP>:8765`), and for `"vsi_p2p"` set `communicator.vsi_p2p.signaling_ws_url` (`ws://<SIGNALING_IP>:8766`).
+- Place the same `.gguf` file inside `models/` on every participating node.
+
+Start volunteer worker(s) and Head:
+
+```bash
+# On volunteer worker node(s):
+./build/opengp_executor --config config/executor_config.json --role worker
+
+# On Head node (runs Perception, Stage 0, LmHead & Sampler):
+./build/opengp_executor --config config/executor_config.json \
+  --role head \
+  --model your_model.gguf \
+  --ctx-size 4096 \
+  --max-tokens 256 \
+  --min-nodes 2 \
+  --prompt "Explain how pipeline-parallel LLM inference works."
+```
+
+See [`docs/DISTRIBUTED_PHASE1_SETUP_GUIDE.md`](docs/DISTRIBUTED_PHASE1_SETUP_GUIDE.md) for the full LAN + WAN setup walkthrough.
+
+### 4. Diagnostic Phase Tools
 ```bash
 # Phase 1 only: inspect regex chunks, BPE token IDs, pos_ids, and H_0
 ./build/opengp_perception models/your_model.gguf "Hello world"
@@ -81,14 +120,23 @@ Place any supported Transformer GGUF model (e.g., LLaMA-3.1, Qwen3, Mistral, Sto
 opengp/
 ├── CMakeLists.txt
 ├── Makefile
-├── docs/architecture/OPENGP_DEVELOPER_GUIDE.md
-├── vendor/ggml/          # Self-contained GGML, GGUF, CPU SIMD, CUDA, Metal & Vulkan backends
+├── config/                   # Executor JSON configs & VSI_P2P congestion profiles
+├── coordinator/              # Python WebSocket Coordinator & hardware-aware LayerPlanner
+├── docs/
+│   ├── architecture/OPENGP_DEVELOPER_GUIDE.md
+│   └── DISTRIBUTED_PHASE1_SETUP_GUIDE.md
+├── vendor/
+│   ├── ggml/                 # Self-contained GGML, GGUF, CPU SIMD, CUDA, Metal & Vulkan backends
+│   └── vsi_p2p/              # Vendored VSI_P2P NAT traversal & reliable UDP transfer core
 ├── include/
-│   ├── perception/       # Phase 1 headers (TokenizerConfig, BpeEngine, EmbedTable, PerceptionPipeline)
-│   ├── reasoner/         # Phase 2 headers (BackendSelector, ModelConfig, WeightStore, KVCache, LayerGraph, ReasoningEngine)
-│   └── responder/        # Phase 3 headers (LmHead, Sampler, Detokenizer, RespondingEngine)
+│   ├── perception/           # Phase 1 headers (TokenizerConfig, BpeEngine, EmbedTable, PerceptionPipeline)
+│   ├── reasoner/             # Phase 2 headers (BackendSelector, ModelConfig, WeightStore, KVCache, LayerGraph, ReasoningEngine)
+│   ├── responder/            # Phase 3 headers (LmHead, Sampler, Detokenizer, RespondingEngine)
+│   └── distributed/          # Distributed ICommunicator, TCP/VSI_P2P transports, SystemProbe & Executor
 └── src/
-    ├── perception/       # Phase 1 implementation + opengp_perception CLI
-    ├── reasoner/         # Phase 2 implementation + opengp_reasoner CLI
-    └── responder/        # Phase 3 implementation + opengp_infer CLI
+    ├── perception/           # Phase 1 implementation + opengp_perception CLI
+    ├── reasoner/             # Phase 2 implementation + opengp_reasoner CLI
+    ├── responder/            # Phase 3 implementation + opengp_infer CLI
+    ├── server/               # Standalone OpenAI-compatible HTTP server (opengp_server)
+    └── distributed/          # Distributed node executor (opengp_executor)
 ```
