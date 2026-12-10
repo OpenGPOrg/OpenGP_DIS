@@ -1,0 +1,114 @@
+#include "distributed/config.h"
+#include "distributed/executor.h"
+
+#include <csignal>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+
+namespace {
+opengp::distributed::DistributedExecutor * g_exec = nullptr;
+void handle_sig(int) {
+    if (g_exec) g_exec->request_stop();
+}
+
+void print_usage(const char * prog) {
+    std::cout << "Usage: " << prog << " [options]\n\n"
+              << "OpenGP Distributed Stateless Executor (Head + Volunteer Worker)\n\n"
+              << "General / Config:\n"
+              << "  --config <path>          Path to executor_config.json (optional)\n"
+              << "  --role worker|head       Execution role (default: worker)\n"
+              << "  --coordinator <ws_url>   Coordinator WebSocket URL (default: ws://127.0.0.1:8765)\n"
+              << "  --models-dir <dir>       Directory containing *.gguf models (default: ./models)\n"
+              << "  --listen-port <N>        P2P TCP listen port (default: 9001)\n"
+              << "  --advertise-host <ip>    Reachable IP/host advertised to peers (default: 127.0.0.1)\n"
+              << "  --wire-dtype fp16|fp32   Intermediate activation wire dtype (default: fp16)\n\n"
+              << "Hardware / Memory:\n"
+              << "  --device auto|gpu|cpu    Compute backend preference\n"
+              << "  --gpu-id <id>            GPU device index (-1 = auto)\n"
+              << "  --vram-pct <0.1-0.95>    Max fraction of free VRAM to contribute\n"
+              << "  --kv-precision <type>    f16 | f32 | q8_0 | q4_0\n\n"
+              << "Head Prompt Options (--role head):\n"
+              << "  --model <model_id>       Model filename to run (required in head role)\n"
+              << "  --prompt <text>          Prompt text (required in head role)\n"
+              << "  --system <text>          Optional system prompt\n"
+              << "  --ctx-size <N>           Requested context window (default: 512)\n"
+              << "  --max-tokens <N>         Max tokens to generate (default: 128)\n"
+              << "  --min-nodes <N>          Minimum nodes required before planning (default: 1)\n"
+              << "  --wait-sec <f>           Seconds to wait for workers to join (default: 30.0)\n"
+              << "  --temp <f>               Sampling temperature (default: 0.7)\n"
+              << "  --seed <N>               PRNG seed (default: 0)\n";
+}
+} // namespace
+
+int main(int argc, char ** argv) {
+    opengp::distributed::ExecutorConfig    cfg;
+    opengp::distributed::HeadPromptOptions popts;
+    std::string role = "worker";
+
+    // Pre-scan --config so CLI flags override JSON values cleanly
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--config") {
+            std::string err;
+            if (!opengp::distributed::ExecutorConfig::load_from_file(argv[i + 1], cfg, err)) {
+                std::cerr << "[-] " << err << "\n";
+                return 1;
+            }
+        }
+    }
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        auto need = [&](const char * flag) -> std::string {
+            if (i + 1 >= argc) {
+                std::cerr << "[-] Missing value for " << flag << "\n";
+                std::exit(1);
+            }
+            return argv[++i];
+        };
+        if      (arg == "--help" || arg == "-h") { print_usage(argv[0]); return 0; }
+        else if (arg == "--config")         { (void)need("--config"); }
+        else if (arg == "--role")           { role = need("--role"); }
+        else if (arg == "--coordinator")    { cfg.coordinator.ws_url = need("--coordinator"); }
+        else if (arg == "--models-dir")     { cfg.node.models_dir = need("--models-dir"); }
+        else if (arg == "--listen-port")    { cfg.communicator.listen_port = std::atoi(need("--listen-port").c_str()); }
+        else if (arg == "--advertise-host") { cfg.communicator.advertise_host = need("--advertise-host"); }
+        else if (arg == "--wire-dtype")     { cfg.communicator.activation_dtype = need("--wire-dtype"); }
+        else if (arg == "--device")         { cfg.node.device = need("--device"); }
+        else if (arg == "--gpu-id")         { cfg.node.gpu_id = std::atoi(need("--gpu-id").c_str()); }
+        else if (arg == "--vram-pct")       { cfg.node.vram_contribution_pct = std::strtof(need("--vram-pct").c_str(), nullptr); }
+        else if (arg == "--kv-precision")   { cfg.node.kv_precision = need("--kv-precision"); }
+        else if (arg == "--model")          { popts.model_id = need("--model"); }
+        else if (arg == "--prompt")         { popts.prompt = need("--prompt"); }
+        else if (arg == "--system")         { popts.system_prompt = need("--system"); }
+        else if (arg == "--ctx-size")       { popts.ctx_size = static_cast<size_t>(std::atol(need("--ctx-size").c_str())); }
+        else if (arg == "--max-tokens")     { popts.max_tokens = static_cast<size_t>(std::atol(need("--max-tokens").c_str())); }
+        else if (arg == "--min-nodes")      { popts.min_nodes = std::atoi(need("--min-nodes").c_str()); }
+        else if (arg == "--wait-sec")       { popts.wait_sec = std::strtod(need("--wait-sec").c_str(), nullptr); }
+        else if (arg == "--temp")           { popts.temp = std::strtof(need("--temp").c_str(), nullptr); }
+        else if (arg == "--seed")           { popts.seed = static_cast<uint32_t>(std::strtoul(need("--seed").c_str(), nullptr, 10)); }
+        else {
+            std::cerr << "[-] Unknown argument: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    opengp::distributed::DistributedExecutor exec;
+    g_exec = &exec;
+    std::signal(SIGINT, handle_sig);
+    std::signal(SIGTERM, handle_sig);
+
+    if (role == "head") {
+        if (popts.model_id.empty() || popts.prompt.empty()) {
+            std::cerr << "[-] --model and --prompt are required when --role head\n";
+            return 1;
+        }
+        return exec.run_head_prompt(cfg, popts);
+    }
+    if (role == "worker") {
+        return exec.run_worker(cfg);
+    }
+
+    std::cerr << "[-] Invalid --role '" << role << "' (expected worker or head)\n";
+    return 1;
+}

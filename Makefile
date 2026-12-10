@@ -20,7 +20,9 @@ clean:
 	      $(BUILD_DIR)/opengp_perception \
 	      $(BUILD_DIR)/opengp_reasoner \
 	      $(BUILD_DIR)/opengp_reasoning \
-	      $(BUILD_DIR)/opengp_infer
+	      $(BUILD_DIR)/opengp_infer \
+	      $(BUILD_DIR)/opengp_server \
+	      $(BUILD_DIR)/opengp_executor
 
 # Full wipe including compiled vendor GGML/CUDA/Vulkan libraries
 distclean:
