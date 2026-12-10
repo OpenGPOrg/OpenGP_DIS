@@ -1,0 +1,89 @@
+#pragma once
+
+#include "distributed/config.h"
+#include "reasoner/reasoner_engine.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace opengp {
+namespace distributed {
+
+enum class WireMsgType : uint8_t {
+    ACT_INTERMEDIATE = 1, // Layer boundary ActivationPacket -> next peer
+    ACT_FINAL_HIDDEN = 2  // Tail -> Head [1 x d_model] last-token hidden state
+};
+
+enum class WireDtype : uint8_t {
+    FP32 = 0,
+    FP16 = 1
+};
+
+struct WireActivationMsg {
+    WireMsgType          msg_type           = WireMsgType::ACT_INTERMEDIATE;
+    WireDtype            dtype              = WireDtype::FP16;
+    bool                 final_norm_applied = false;
+    uint64_t             session_id         = 0;
+    uint32_t             step_id            = 0;
+    uint32_t             n_tokens           = 0;
+    uint32_t             d_model            = 0;
+    uint32_t             next_layer         = 0;
+    std::vector<int32_t> pos_ids;
+    std::vector<uint8_t> payload; // Contiguous [n_tokens * d_model] in FP32 or FP16
+};
+
+WireDtype parse_wire_dtype(const std::string & s);
+const char * wire_dtype_name(WireDtype dt);
+
+uint64_t hash_session_id(const std::string & session_str);
+
+// Convert ActivationPacket <-> WireActivationMsg (handles FP32 <-> FP16 via GGML)
+WireActivationMsg encode_activation_packet(const reasoner::ActivationPacket & pkt,
+                                           uint64_t                           session_id,
+                                           uint32_t                           step_id,
+                                           WireDtype                          dtype);
+
+WireActivationMsg encode_final_hidden(const std::vector<float> & last_hidden_vec,
+                                      uint64_t                   session_id,
+                                      uint32_t                   step_id,
+                                      uint32_t                   next_layer,
+                                      WireDtype                  dtype);
+
+bool decode_activation_packet(const WireActivationMsg &  msg,
+                              reasoner::ActivationPacket & out_pkt);
+
+bool decode_final_hidden(const WireActivationMsg & msg,
+                         std::vector<float> &      out_hidden_vec);
+
+// Abstract node_id-addressed peer communicator (Phase 1: IPv4 TCP, Phase 2: VSI_P2P)
+class ICommunicator {
+public:
+    virtual ~ICommunicator() = default;
+
+    virtual bool init(const CommunicatorConfig & cfg, const std::string & self_node_id) = 0;
+
+    virtual void update_peer_directory(const std::unordered_map<std::string, std::string> & id_to_endpoint) = 0;
+
+    // Called during ASSIGN_STAGE -> STAGE_READY window.
+    // Phase 1 ensures TCP listener is bound; Phase 2 triggers VSI_P2P discovery + hole punch.
+    virtual bool prepare_links(const std::string & prev_node_id,
+                               const std::string & next_node_id,
+                               const std::string & head_node_id) = 0;
+
+    virtual bool send_packet(const std::string & peer_node_id, const WireActivationMsg & msg) = 0;
+
+    virtual bool recv_packet(const std::string & expected_peer_id,
+                             WireActivationMsg & out_msg,
+                             int                 timeout_ms) = 0;
+
+    virtual void reset_links() = 0;
+    virtual void close_all() = 0;
+};
+
+std::unique_ptr<ICommunicator> create_communicator(const CommunicatorConfig & cfg, std::string & err);
+
+} // namespace distributed
+} // namespace opengp
