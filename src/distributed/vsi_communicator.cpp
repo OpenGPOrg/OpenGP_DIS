@@ -75,39 +75,57 @@ bool VsiP2pCommunicator::ensure_signaling_connected() {
     if (sig_ws_.is_connected()) {
         return true;
     }
-    if (!sig_ws_.connect(cfg_.vsi_p2p.signaling_ws_url, cfg_.connect_timeout_ms)) {
-        std::fprintf(stderr, "[-] VsiP2pCommunicator: failed to connect to signaling server at '%s'\n",
-                     cfg_.vsi_p2p.signaling_ws_url.c_str());
-        sig_ws_.close();
-        return false;
-    }
 
-    JsonValue payload = JsonValue::object();
-    payload.set("node_id", JsonValue::from_string(self_node_id_));
-    JsonValue reg = JsonValue::object();
-    reg.set("type", JsonValue::from_string("REGISTER"));
-    reg.set("payload", std::move(payload));
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (!sig_ws_.connect(cfg_.vsi_p2p.signaling_ws_url, cfg_.connect_timeout_ms)) {
+            std::fprintf(stderr, "[-] VsiP2pCommunicator: failed to connect to signaling server at '%s'\n",
+                         cfg_.vsi_p2p.signaling_ws_url.c_str());
+            sig_ws_.close();
+            return false;
+        }
 
-    if (!sig_ws_.send_text(reg.dump())) {
-        std::fprintf(stderr, "[-] VsiP2pCommunicator: failed to send REGISTER to signaling server\n");
-        sig_ws_.close();
-        return false;
-    }
+        JsonValue payload = JsonValue::object();
+        payload.set("node_id", JsonValue::from_string(self_node_id_));
+        JsonValue reg = JsonValue::object();
+        reg.set("type", JsonValue::from_string("REGISTER"));
+        reg.set("payload", std::move(payload));
 
-    std::string raw;
-    if (sig_ws_.recv_text(raw, 10000) <= 0) {
-        std::fprintf(stderr, "[-] VsiP2pCommunicator: timed out waiting for signaling REGISTER_OK\n");
-        sig_ws_.close();
-        return false;
-    }
-    JsonValue resp;
-    std::string jerr;
-    if (!JsonValue::parse(raw, resp, jerr) || jstr(&resp, "type") != "REGISTER_OK") {
+        if (!sig_ws_.send_text(reg.dump())) {
+            std::fprintf(stderr, "[-] VsiP2pCommunicator: failed to send REGISTER to signaling server\n");
+            sig_ws_.close();
+            return false;
+        }
+
+        std::string raw;
+        if (sig_ws_.recv_text(raw, 10000) <= 0) {
+            std::fprintf(stderr, "[-] VsiP2pCommunicator: timed out waiting for signaling REGISTER_OK\n");
+            sig_ws_.close();
+            return false;
+        }
+
+        JsonValue resp;
+        std::string jerr;
+        if (JsonValue::parse(raw, resp, jerr)) {
+            if (jstr(&resp, "type") == "REGISTER_OK") {
+                return true;
+            }
+            const JsonValue * err_pl = resp.find("payload");
+            if (jstr(&resp, "type") == "REGISTER_ERR" &&
+                jstr(err_pl, "code") == "CODE_ID_IN_USE" &&
+                attempt + 1 < 8) {
+                sig_ws_.close();
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                continue;
+            }
+        }
+
         std::fprintf(stderr, "[-] VsiP2pCommunicator: signaling registration failed: %s\n", raw.c_str());
         sig_ws_.close();
         return false;
     }
-    return true;
+
+    sig_ws_.close();
+    return false;
 }
 
 bool VsiP2pCommunicator::init(const CommunicatorConfig & cfg, const std::string & self_node_id) {

@@ -209,7 +209,13 @@ bool WsControlClient::connect(const std::string & ws_url, int timeout_ms) {
 }
 
 void WsControlClient::close() {
+    std::lock_guard<std::mutex> lk(send_mu_);
     if (fd_ >= 0) {
+        // Best-effort RFC 6455 CLOSE frame (FIN=1, opcode=0x8, MASK=1, len=0)
+        uint32_t mask_word = xorshift32(rng_state_);
+        uint8_t close_frame[6] = { 0x88, 0x80, 0, 0, 0, 0 };
+        std::memcpy(close_frame + 2, &mask_word, 4);
+        ::send(fd_, close_frame, sizeof(close_frame), MSG_NOSIGNAL | MSG_DONTWAIT);
         ::close(fd_);
         fd_ = -1;
     }
@@ -246,7 +252,8 @@ bool WsControlClient::send_frame(uint8_t opcode, const uint8_t * data, size_t le
     }
 
     if (!send_raw(fd_, frame.data(), frame.size())) {
-        close();
+        ::close(fd_);
+        fd_ = -1;
         return false;
     }
     return true;
