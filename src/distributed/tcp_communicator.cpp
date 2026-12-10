@@ -44,33 +44,34 @@ bool send_all(int fd, const void * data, size_t len) {
     return true;
 }
 
-bool recv_all(int fd, void * data, size_t len, int timeout_ms) {
+// Returns: 1 = all len bytes read, 0 = clean timeout with got==0, -1 = EOF/error/mid-frame timeout
+int recv_all(int fd, void * data, size_t len, int timeout_ms) {
     uint8_t * p = static_cast<uint8_t *>(data);
     size_t got = 0;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (got < len) {
         if (timeout_ms >= 0) {
             auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return false;
+            if (now >= deadline) return (got == 0) ? 0 : -1;
             int rem_ms = static_cast<int>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
             struct pollfd pfd { fd, POLLIN, 0 };
             int pr = ::poll(&pfd, 1, rem_ms);
             if (pr < 0) {
                 if (errno == EINTR) continue;
-                return false;
+                return -1;
             }
-            if (pr == 0) return false;
+            if (pr == 0) return (got == 0) ? 0 : -1;
         }
         ssize_t n = ::recv(fd, p + got, len - got, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
-            return false;
+            return -1;
         }
-        if (n == 0) return false;
+        if (n == 0) return -1;
         got += static_cast<size_t>(n);
     }
-    return true;
+    return 1;
 }
 
 void write_u16(uint8_t * dst, uint16_t v) { std::memcpy(dst, &v, 2); }
@@ -99,12 +100,12 @@ bool send_peer_hello(int fd, const std::string & self_node_id) {
 
 bool recv_peer_hello(int fd, std::string & peer_id, int timeout_ms) {
     uint8_t hdr[6];
-    if (!recv_all(fd, hdr, sizeof(hdr), timeout_ms)) return false;
+    if (recv_all(fd, hdr, sizeof(hdr), timeout_ms) != 1) return false;
     if (read_u32(hdr + 0) != kHelloMagic) return false;
     uint16_t id_len = read_u16(hdr + 4);
     if (id_len == 0 || id_len > 1024) return false;
     peer_id.resize(id_len);
-    return recv_all(fd, &peer_id[0], id_len, timeout_ms);
+    return recv_all(fd, &peer_id[0], id_len, timeout_ms) == 1;
 }
 
 } // namespace
@@ -357,17 +358,25 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
     if (fd < 0) return false;
 
     uint8_t hdr[40];
-    if (!recv_all(fd, hdr, sizeof(hdr), eff_timeout)) {
+    int hdr_rc = recv_all(fd, hdr, sizeof(hdr), eff_timeout);
+    if (hdr_rc == 0) {
+        return false; // Clean poll timeout — keep live peer socket open!
+    }
+    auto drop_inbound = [&]() {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = inbound_fds_.find(expected_peer_id);
         if (it != inbound_fds_.end() && it->second == fd) {
             ::close(fd);
             inbound_fds_.erase(it);
         }
+    };
+    if (hdr_rc < 0) {
+        drop_inbound();
         return false;
     }
 
     if (read_u32(hdr + 0) != kFrameMagic || hdr[4] != kFrameVersion) {
+        drop_inbound();
         return false;
     }
 
@@ -384,16 +393,20 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
 
     const size_t max_bytes = static_cast<size_t>(cfg_.max_message_mb) * 1024ULL * 1024ULL;
     if (payload_bytes > max_bytes || n_pos > 1048576) {
+        drop_inbound();
         return false;
     }
 
+    const int body_timeout = (cfg_.io_timeout_ms > 0) ? cfg_.io_timeout_ms : 120000;
     out_msg.pos_ids.resize(n_pos);
-    if (n_pos > 0 && !recv_all(fd, out_msg.pos_ids.data(), n_pos * sizeof(int32_t), eff_timeout)) {
+    if (n_pos > 0 && recv_all(fd, out_msg.pos_ids.data(), n_pos * sizeof(int32_t), body_timeout) != 1) {
+        drop_inbound();
         return false;
     }
 
     out_msg.payload.resize(payload_bytes);
-    if (payload_bytes > 0 && !recv_all(fd, out_msg.payload.data(), payload_bytes, eff_timeout)) {
+    if (payload_bytes > 0 && recv_all(fd, out_msg.payload.data(), payload_bytes, body_timeout) != 1) {
+        drop_inbound();
         return false;
     }
     const uint64_t total_frame =

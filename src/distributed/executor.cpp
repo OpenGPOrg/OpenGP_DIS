@@ -567,12 +567,21 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
     scfg.seed           = popts.seed;
     responding_.set_sampler_config(scfg);
 
-    // Keep Coordinator heartbeats alive during long distributed generation (send-only thread)
+    // Keep Coordinator heartbeats & WS PING/PONG alive during long distributed generation
     std::atomic<bool> hb_stop{false};
     std::thread hb_thread([&]() {
+        auto last_hb = std::chrono::steady_clock::now();
         while (!hb_stop) {
-            for (int i = 0; i < 20 && !hb_stop; ++i) ::poll(nullptr, 0, 200);
-            if (!hb_stop) send_heartbeat("BUSY", stage_.session_id);
+            std::string dummy;
+            if (ws_.recv_text(dummy, 200) < 0) {
+                break;
+            }
+            auto now = std::chrono::steady_clock::now();
+            double elapsed = std::chrono::duration<double>(now - last_hb).count();
+            if (elapsed >= cfg_.coordinator.heartbeat_interval_sec) {
+                send_heartbeat("BUSY", stage_.session_id);
+                last_hb = now;
+            }
         }
     });
 
