@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <set>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -70,6 +71,45 @@ VsiP2pCommunicator::~VsiP2pCommunicator() {
     close_all();
 }
 
+bool VsiP2pCommunicator::ensure_signaling_connected() {
+    if (sig_ws_.is_connected()) {
+        return true;
+    }
+    if (!sig_ws_.connect(cfg_.vsi_p2p.signaling_ws_url, cfg_.connect_timeout_ms)) {
+        std::fprintf(stderr, "[-] VsiP2pCommunicator: failed to connect to signaling server at '%s'\n",
+                     cfg_.vsi_p2p.signaling_ws_url.c_str());
+        sig_ws_.close();
+        return false;
+    }
+
+    JsonValue payload = JsonValue::object();
+    payload.set("node_id", JsonValue::from_string(self_node_id_));
+    JsonValue reg = JsonValue::object();
+    reg.set("type", JsonValue::from_string("REGISTER"));
+    reg.set("payload", std::move(payload));
+
+    if (!sig_ws_.send_text(reg.dump())) {
+        std::fprintf(stderr, "[-] VsiP2pCommunicator: failed to send REGISTER to signaling server\n");
+        sig_ws_.close();
+        return false;
+    }
+
+    std::string raw;
+    if (sig_ws_.recv_text(raw, 10000) <= 0) {
+        std::fprintf(stderr, "[-] VsiP2pCommunicator: timed out waiting for signaling REGISTER_OK\n");
+        sig_ws_.close();
+        return false;
+    }
+    JsonValue resp;
+    std::string jerr;
+    if (!JsonValue::parse(raw, resp, jerr) || jstr(&resp, "type") != "REGISTER_OK") {
+        std::fprintf(stderr, "[-] VsiP2pCommunicator: signaling registration failed: %s\n", raw.c_str());
+        sig_ws_.close();
+        return false;
+    }
+    return true;
+}
+
 bool VsiP2pCommunicator::init(const CommunicatorConfig & cfg, const std::string & self_node_id) {
     close_all();
     cfg_          = cfg;
@@ -85,40 +125,16 @@ bool VsiP2pCommunicator::init(const CommunicatorConfig & cfg, const std::string 
     std::memset(cached_ipv6_, 0, sizeof(cached_ipv6_));
     p2p_net_init_ipv6_cache(cached_ipv6_, sizeof(cached_ipv6_), false);
 
-    if (!sig_ws_.connect(cfg_.vsi_p2p.signaling_ws_url, cfg_.connect_timeout_ms)) {
-        std::fprintf(stderr, "[-] VsiP2pCommunicator: failed to connect to signaling server at '%s'\n",
-                     cfg_.vsi_p2p.signaling_ws_url.c_str());
+    if (!ensure_signaling_connected()) {
         return false;
     }
 
-    JsonValue payload = JsonValue::object();
-    payload.set("node_id", JsonValue::from_string(self_node_id_));
-    JsonValue reg = JsonValue::object();
-    reg.set("type", JsonValue::from_string("REGISTER"));
-    reg.set("payload", std::move(payload));
-
-    if (!sig_ws_.send_text(reg.dump())) {
-        std::fprintf(stderr, "[-] VsiP2pCommunicator: failed to send REGISTER to signaling server\n");
-        return false;
-    }
-
-    std::string raw;
-    if (sig_ws_.recv_text(raw, 10000) <= 0) {
-        std::fprintf(stderr, "[-] VsiP2pCommunicator: timed out waiting for signaling REGISTER_OK\n");
-        return false;
-    }
-    JsonValue resp;
-    std::string jerr;
-    if (!JsonValue::parse(raw, resp, jerr) || jstr(&resp, "type") != "REGISTER_OK") {
-        std::fprintf(stderr, "[-] VsiP2pCommunicator: signaling registration failed: %s\n", raw.c_str());
-        return false;
-    }
-
-    std::printf("[VSI_P2P] Registered '%s' on signaling server '%s' (profile=%s, ipv6=%s)\n",
-                self_node_id_.c_str(),
+    std::printf("[VSI_P2P] Verified signaling server '%s' for '%s' (profile=%s, ipv6=%s)\n",
                 cfg_.vsi_p2p.signaling_ws_url.c_str(),
+                self_node_id_.c_str(),
                 cc_cfg_.profile_name,
                 cached_ipv6_[0] ? cached_ipv6_ : "none");
+    sig_ws_.close();
     return true;
 }
 
@@ -272,33 +288,49 @@ bool VsiP2pCommunicator::establish_with_peer(const std::string & peer_id, bool i
 bool VsiP2pCommunicator::prepare_links(const std::string & prev_node_id,
                                        const std::string & next_node_id,
                                        const std::string & head_node_id) {
-    std::set<std::string> peers;
+    std::set<std::string> peers_needed;
     for (const auto & p : { prev_node_id, next_node_id, head_node_id }) {
         if (!p.empty() && p != self_node_id_) {
-            peers.insert(p);
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = links_.find(p);
+            if (it == links_.end() || it->second.udp_sockfd < 0) {
+                peers_needed.insert(p);
+            }
         }
     }
 
-    for (const std::string & peer_id : peers) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = links_.find(peer_id);
-            if (it != links_.end() && it->second.udp_sockfd >= 0) {
-                continue;
-            }
-        }
+    if (peers_needed.empty()) {
+        return true;
+    }
+
+    if (!ensure_signaling_connected()) {
+        return false;
+    }
+
+    bool all_ok = true;
+    for (const std::string & peer_id : peers_needed) {
         // Deterministic role split avoids race conditions: lexicographically smaller node initiates
         bool initiate = (self_node_id_ < peer_id);
         bool ok = false;
-        for (int attempt = 0; attempt < 5 && !ok; ++attempt) {
+        for (int attempt = 0; attempt < 15 && !ok; ++attempt) {
+            if (!ensure_signaling_connected()) {
+                break;
+            }
             ok = establish_with_peer(peer_id, initiate);
-            if (!ok && attempt + 1 < 5) {
+            if (!ok && attempt + 1 < 15) {
                 std::fprintf(stderr, "[!] Retrying VSI_P2P link setup with '%s'...\n", peer_id.c_str());
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
             }
         }
-        if (!ok) return false;
+        if (!ok) {
+            all_ok = false;
+            break;
+        }
     }
-    return true;
+
+    sig_ws_.close();
+    pending_invites_.clear();
+    return all_ok;
 }
 
 bool VsiP2pCommunicator::send_packet(const std::string & peer_node_id, const WireActivationMsg & msg) {

@@ -34,6 +34,7 @@ public:
     void close_all() override;
 
 private:
+    bool ensure_signaling_connected();
     bool establish_with_peer(const std::string & peer_id, bool initiate);
 
     CommunicatorConfig cfg_;

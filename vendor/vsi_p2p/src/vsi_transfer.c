@@ -69,9 +69,13 @@ static void configure_sockbufs(int sockfd, uint32_t kb) {
     if (getsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &actual_snd, &optlen) == 0 &&
         getsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &actual_rcv, &optlen) == 0) {
         if (actual_snd < buf_sz || actual_rcv < buf_sz) {
-            p2p_log("Transfer",
-                    "Warning: socket buffer clamped (requested=%d B, snd=%d B, rcv=%d B; check net.core.rmem_max/wmem_max)",
-                    buf_sz, actual_snd, actual_rcv);
+            static bool warned_clamp = false;
+            if (!warned_clamp) {
+                warned_clamp = true;
+                p2p_log("Transfer",
+                        "Warning: socket buffer clamped (requested=%d B, snd=%d B, rcv=%d B; check net.core.rmem_max/wmem_max)",
+                        buf_sz, actual_snd, actual_rcv);
+            }
         }
     }
 }
