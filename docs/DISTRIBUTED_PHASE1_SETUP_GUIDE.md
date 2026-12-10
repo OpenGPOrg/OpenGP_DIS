@@ -227,3 +227,45 @@ Matchmaking session=sess-... model=Qwen3-4B-Q5_K_M.gguf (L=36, ctx=4096, kv=f16)
 | `Only 1 node(s) have ..., min_nodes=2` | Ensure `Qwen3-4B-Q5_K_M.gguf` exists inside `models/` on both `192.168.8.161` and `192.168.8.128`. |
 | `connect(... -> ...)` fails or times out | Confirm `ufw allow 9001/tcp` on `192.168.8.161` and `ufw allow 9002/tcp` on `192.168.8.128`, and check `advertise_host` matches each machine's `192.168.8.x` IP. |
 | Worker hangs in `recv_packet` | Ensure `"activation_dtype"` (`"fp16"` or `"fp32"`) matches in both `pc1_head.json` and `pc2_worker.json`. |
+
+---
+
+## Phase 2: Switching to `VSI_P2P` (WAN IPv6 / NAT Traversal)
+
+Phase 2 is built directly into `opengp_executor` (`vendor/vsi_p2p/` + `VsiP2pCommunicator`). Switching from LAN TCP to WAN IPv6 P2P requires **zero code changes** — only running the independent `VSI_P2P` signaling server and updating `config.json`.
+
+### 1. Start the Independent `VSI_P2P` Signaling Server
+Can run on any cloud VM or on `192.168.8.132` (different port from Coordinator, e.g. `8766`):
+```bash
+# On signaling server machine:
+python3 signaling_server.py --host 0.0.0.0 --port 8766
+```
+
+### 2. Rebuild `opengp_executor` on Node 2 (`192.168.8.128`) & Verify `config/vsi_cc_config.json`
+After copying the updated `vendor/`, `include/`, `src/`, `config/`, and `CMakeLists.txt` via `scp -r`:
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target opengp_executor -j4
+```
+*(Run from inside the `opengp/` directory so `"config_path": "config/vsi_cc_config.json"` resolves cleanly.)*
+
+### 3. Switch `config.json` to `"transport": "vsi_p2p"`
+```json
+  "communicator": {
+    "transport": "vsi_p2p",
+    "activation_dtype": "fp16",
+    "final_hidden_dtype": "fp32",
+    "max_message_mb": 64,
+    "vsi_p2p": {
+      "signaling_ws_url": "ws://<VSI_SIGNALING_SERVER_IP>:8766",
+      "cc_profile": "wan",
+      "config_path": "config/vsi_cc_config.json",
+      "auto_accept": true,
+      "allow_loopback": false,
+      "enable_ipv4": false,
+      "probe_timeout_ms": 10000
+    }
+  }
+```
+> **Tip:** On WAN IPv6, set `"enable_ipv4": false` so both peers negotiate exclusively over IPv6 GUA UDP (preventing mixed IPv4/IPv6 race mismatches). On local 1-machine loopback tests, pass `--vsi-allow-loopback`. Set `"cc_profile": "low_latency"` on fast links or `"wan"` / `"wifi"` over Internet links.
+

@@ -92,6 +92,12 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
                 read_str(vp, "config_path", out.communicator.vsi_p2p.config_path);
             out.communicator.vsi_p2p.auto_accept =
                 read_bool(vp, "auto_accept", out.communicator.vsi_p2p.auto_accept);
+            out.communicator.vsi_p2p.allow_loopback =
+                read_bool(vp, "allow_loopback", out.communicator.vsi_p2p.allow_loopback);
+            out.communicator.vsi_p2p.enable_ipv4 =
+                read_bool(vp, "enable_ipv4", out.communicator.vsi_p2p.enable_ipv4);
+            out.communicator.vsi_p2p.probe_timeout_ms =
+                read_int(vp, "probe_timeout_ms", out.communicator.vsi_p2p.probe_timeout_ms);
         }
     }
 

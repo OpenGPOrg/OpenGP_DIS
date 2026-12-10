@@ -1,5 +1,6 @@
 #include "distributed/communicator.h"
 #include "distributed/tcp_communicator.h"
+#include "distributed/vsi_communicator.h"
 #include "ggml.h"
 
 #include <cstring>
@@ -135,13 +136,83 @@ bool decode_final_hidden(const WireActivationMsg & msg,
     return true;
 }
 
+bool serialize_wire_msg(const WireActivationMsg & msg,
+                        size_t                    max_payload_bytes,
+                        std::vector<uint8_t> &    out_bytes) {
+    if (msg.payload.size() > max_payload_bytes || msg.pos_ids.size() > 1048576) {
+        return false;
+    }
+    const size_t pos_bytes = msg.pos_ids.size() * sizeof(int32_t);
+    out_bytes.resize(40 + pos_bytes + msg.payload.size());
+    uint8_t * h = out_bytes.data();
+
+    const uint32_t magic      = 0x4150474FU;
+    const uint32_t n_pos      = static_cast<uint32_t>(msg.pos_ids.size());
+    const uint32_t pay_bytes  = static_cast<uint32_t>(msg.payload.size());
+    std::memcpy(h + 0, &magic, 4);
+    h[4] = 1;
+    h[5] = static_cast<uint8_t>(msg.msg_type);
+    h[6] = static_cast<uint8_t>(msg.dtype);
+    h[7] = msg.final_norm_applied ? 1 : 0;
+    std::memcpy(h + 8,  &msg.session_id, 8);
+    std::memcpy(h + 16, &msg.step_id,    4);
+    std::memcpy(h + 20, &msg.n_tokens,   4);
+    std::memcpy(h + 24, &msg.d_model,    4);
+    std::memcpy(h + 28, &msg.next_layer, 4);
+    std::memcpy(h + 32, &n_pos,          4);
+    std::memcpy(h + 36, &pay_bytes,      4);
+
+    if (pos_bytes > 0) {
+        std::memcpy(h + 40, msg.pos_ids.data(), pos_bytes);
+    }
+    if (pay_bytes > 0) {
+        std::memcpy(h + 40 + pos_bytes, msg.payload.data(), pay_bytes);
+    }
+    return true;
+}
+
+bool deserialize_wire_msg(const uint8_t *     data,
+                          size_t              len,
+                          size_t              max_payload_bytes,
+                          WireActivationMsg & out_msg) {
+    if (!data || len < 40) return false;
+    uint32_t magic = 0;
+    std::memcpy(&magic, data + 0, 4);
+    if (magic != 0x4150474FU || data[4] != 1) return false;
+
+    out_msg.msg_type           = static_cast<WireMsgType>(data[5]);
+    out_msg.dtype              = static_cast<WireDtype>(data[6]);
+    out_msg.final_norm_applied = (data[7] & 1) != 0;
+    std::memcpy(&out_msg.session_id, data + 8,  8);
+    std::memcpy(&out_msg.step_id,    data + 16, 4);
+    std::memcpy(&out_msg.n_tokens,   data + 20, 4);
+    std::memcpy(&out_msg.d_model,    data + 24, 4);
+    std::memcpy(&out_msg.next_layer, data + 28, 4);
+    uint32_t n_pos = 0, pay_bytes = 0;
+    std::memcpy(&n_pos,     data + 32, 4);
+    std::memcpy(&pay_bytes, data + 36, 4);
+
+    if (n_pos > 1048576 || pay_bytes > max_payload_bytes) return false;
+    const size_t expected = 40 + static_cast<size_t>(n_pos) * sizeof(int32_t) + pay_bytes;
+    if (len != expected) return false;
+
+    out_msg.pos_ids.resize(n_pos);
+    if (n_pos > 0) {
+        std::memcpy(out_msg.pos_ids.data(), data + 40, n_pos * sizeof(int32_t));
+    }
+    out_msg.payload.resize(pay_bytes);
+    if (pay_bytes > 0) {
+        std::memcpy(out_msg.payload.data(), data + 40 + n_pos * sizeof(int32_t), pay_bytes);
+    }
+    return true;
+}
+
 std::unique_ptr<ICommunicator> create_communicator(const CommunicatorConfig & cfg, std::string & err) {
     if (cfg.transport == "ipv4_tcp" || cfg.transport.empty()) {
         return std::make_unique<Ipv4TcpCommunicator>();
     }
     if (cfg.transport == "vsi_p2p") {
-        err = "Transport 'vsi_p2p' is reserved for Phase 2 WAN integration (use 'ipv4_tcp' in Phase 1).";
-        return nullptr;
+        return std::make_unique<VsiP2pCommunicator>();
     }
     err = "Unknown communicator transport: " + cfg.transport;
     return nullptr;

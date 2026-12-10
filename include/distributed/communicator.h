@@ -58,6 +58,15 @@ bool decode_activation_packet(const WireActivationMsg &  msg,
 bool decode_final_hidden(const WireActivationMsg & msg,
                          std::vector<float> &      out_hidden_vec);
 
+// Pure buffer framing helpers shared across datagram/stream transports (OGPA v1)
+bool serialize_wire_msg(const WireActivationMsg & msg,
+                        size_t                    max_payload_bytes,
+                        std::vector<uint8_t> &    out_bytes);
+bool deserialize_wire_msg(const uint8_t *     data,
+                          size_t              len,
+                          size_t              max_payload_bytes,
+                          WireActivationMsg & out_msg);
+
 // Abstract node_id-addressed peer communicator (Phase 1: IPv4 TCP, Phase 2: VSI_P2P)
 class ICommunicator {
 public:

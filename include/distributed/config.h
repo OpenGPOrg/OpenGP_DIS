@@ -25,8 +25,11 @@ struct NodeConfig {
 struct VsiP2pConfig {
     std::string signaling_ws_url = "ws://127.0.0.1:8766"; // Independent VSI_P2P signaling server
     std::string cc_profile       = "wan";
-    std::string config_path      = "p2p_config.json";
+    std::string config_path      = "config/vsi_cc_config.json";
     bool        auto_accept      = true;
+    bool        allow_loopback   = false;
+    bool        enable_ipv4      = true;
+    int         probe_timeout_ms = 10000;
 };
 
 struct CommunicatorConfig {

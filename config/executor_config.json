@@ -27,8 +27,11 @@
     "vsi_p2p": {
       "signaling_ws_url": "ws://127.0.0.1:8766",
       "cc_profile": "wan",
-      "config_path": "p2p_config.json",
-      "auto_accept": true
+      "config_path": "config/vsi_cc_config.json",
+      "auto_accept": true,
+      "allow_loopback": false,
+      "enable_ipv4": true,
+      "probe_timeout_ms": 10000
     }
   }
 }

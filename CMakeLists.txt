@@ -87,19 +87,23 @@ add_executable(opengp_server
 target_link_libraries(opengp_server PRIVATE opengp_responder_core Threads::Threads)
 
 # -----------------------------------------------------------------------------
-# 9. Distributed Executor Core & CLI Executable (Phase 1 LAN P2P)
+# 9. Vendored VSI_P2P Core & Distributed Executor CLI (Phase 1 LAN + Phase 2 WAN)
 # -----------------------------------------------------------------------------
+add_subdirectory(vendor/vsi_p2p)
+
+find_package(Threads REQUIRED)
 add_library(opengp_distributed_core STATIC
     src/server/mini_json.cpp
     src/distributed/config.cpp
     src/distributed/system_probe.cpp
     src/distributed/communicator.cpp
     src/distributed/tcp_communicator.cpp
+    src/distributed/vsi_communicator.cpp
     src/distributed/control_client.cpp
     src/distributed/executor.cpp
 )
 
-target_link_libraries(opengp_distributed_core PUBLIC opengp_responder_core Threads::Threads)
+target_link_libraries(opengp_distributed_core PUBLIC opengp_responder_core vsi_p2p_core Threads::Threads)
 
 add_executable(opengp_executor src/distributed/main_executor.cpp)
 target_link_libraries(opengp_executor PRIVATE opengp_distributed_core)
