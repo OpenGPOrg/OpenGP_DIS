@@ -24,6 +24,8 @@ public:
     bool recv_packet(const std::string & expected_peer_id,
                      WireActivationMsg & out_msg,
                      int                 timeout_ms) override;
+    CommTrafficStats get_traffic_stats() const override;
+    void reset_traffic_stats() override;
     void reset_links() override;
     void close_all() override;
 
@@ -40,6 +42,11 @@ private:
     std::unordered_map<std::string, std::string> peer_directory_;
     std::unordered_map<std::string, int>         outbound_fds_;
     std::unordered_map<std::string, int>         inbound_fds_;
+
+    std::atomic<uint64_t> tx_bytes_{0};
+    std::atomic<uint64_t> rx_bytes_{0};
+    std::atomic<uint64_t> tx_packets_{0};
+    std::atomic<uint64_t> rx_packets_{0};
 };
 
 } // namespace distributed

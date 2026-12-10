@@ -279,7 +279,13 @@ bool Ipv4TcpCommunicator::send_packet(const std::string & peer_node_id, const Wi
         if (ok && !msg.payload.empty()) {
             ok = send_all(fd, msg.payload.data(), msg.payload.size());
         }
-        if (ok) return true;
+        if (ok) {
+            const uint64_t total_frame =
+                sizeof(hdr) + msg.pos_ids.size() * sizeof(int32_t) + msg.payload.size();
+            tx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);
+            tx_packets_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
 
         std::lock_guard<std::mutex> lk(mu_);
         auto it = outbound_fds_.find(peer_node_id);
@@ -390,7 +396,27 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
     if (payload_bytes > 0 && !recv_all(fd, out_msg.payload.data(), payload_bytes, eff_timeout)) {
         return false;
     }
+    const uint64_t total_frame =
+        40ULL + static_cast<uint64_t>(n_pos) * sizeof(int32_t) + static_cast<uint64_t>(payload_bytes);
+    rx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);
+    rx_packets_.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+CommTrafficStats Ipv4TcpCommunicator::get_traffic_stats() const {
+    CommTrafficStats st;
+    st.tx_bytes   = tx_bytes_.load(std::memory_order_relaxed);
+    st.rx_bytes   = rx_bytes_.load(std::memory_order_relaxed);
+    st.tx_packets = tx_packets_.load(std::memory_order_relaxed);
+    st.rx_packets = rx_packets_.load(std::memory_order_relaxed);
+    return st;
+}
+
+void Ipv4TcpCommunicator::reset_traffic_stats() {
+    tx_bytes_.store(0, std::memory_order_relaxed);
+    rx_bytes_.store(0, std::memory_order_relaxed);
+    tx_packets_.store(0, std::memory_order_relaxed);
+    rx_packets_.store(0, std::memory_order_relaxed);
 }
 
 void Ipv4TcpCommunicator::reset_links() {

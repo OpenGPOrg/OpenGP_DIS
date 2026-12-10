@@ -28,6 +28,8 @@ public:
     bool recv_packet(const std::string & expected_peer_id,
                      WireActivationMsg & out_msg,
                      int                 timeout_ms) override;
+    CommTrafficStats get_traffic_stats() const override;
+    void reset_traffic_stats() override;
     void reset_links() override;
     void close_all() override;
 
@@ -44,6 +46,11 @@ private:
     std::mutex                                          mu_;
     std::unordered_map<std::string, P2PEstablishedLink> links_;
     std::unordered_map<std::string, std::string>        pending_invites_; // from_id -> attempt_id
+
+    std::atomic<uint64_t> tx_bytes_{0};
+    std::atomic<uint64_t> rx_bytes_{0};
+    std::atomic<uint64_t> tx_packets_{0};
+    std::atomic<uint64_t> rx_packets_{0};
 };
 
 } // namespace distributed

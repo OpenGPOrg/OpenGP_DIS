@@ -3,6 +3,7 @@
 #include "distributed/config.h"
 #include "reasoner/reasoner_engine.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -67,6 +68,13 @@ bool deserialize_wire_msg(const uint8_t *     data,
                           size_t              max_payload_bytes,
                           WireActivationMsg & out_msg);
 
+struct CommTrafficStats {
+    uint64_t tx_bytes   = 0;
+    uint64_t rx_bytes   = 0;
+    uint64_t tx_packets = 0;
+    uint64_t rx_packets = 0;
+};
+
 // Abstract node_id-addressed peer communicator (Phase 1: IPv4 TCP, Phase 2: VSI_P2P)
 class ICommunicator {
 public:
@@ -87,6 +95,9 @@ public:
     virtual bool recv_packet(const std::string & expected_peer_id,
                              WireActivationMsg & out_msg,
                              int                 timeout_ms) = 0;
+
+    virtual CommTrafficStats get_traffic_stats() const = 0;
+    virtual void reset_traffic_stats() = 0;
 
     virtual void reset_links() = 0;
     virtual void close_all() = 0;

@@ -320,7 +320,12 @@ bool VsiP2pCommunicator::send_packet(const std::string & peer_node_id, const Wir
         return false;
     }
 
-    return vsi_transfer_send_buf(&link, framed.data(), framed.size(), &cc_cfg_, nullptr) == 0;
+    if (vsi_transfer_send_buf(&link, framed.data(), framed.size(), &cc_cfg_, nullptr) != 0) {
+        return false;
+    }
+    tx_bytes_.fetch_add(framed.size(), std::memory_order_relaxed);
+    tx_packets_.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 bool VsiP2pCommunicator::recv_packet(const std::string & expected_peer_id,
@@ -348,7 +353,27 @@ bool VsiP2pCommunicator::recv_packet(const std::string & expected_peer_id,
 
     bool ok = deserialize_wire_msg(raw_buf, raw_len, max_bytes, out_msg);
     std::free(raw_buf);
+    if (ok) {
+        rx_bytes_.fetch_add(raw_len, std::memory_order_relaxed);
+        rx_packets_.fetch_add(1, std::memory_order_relaxed);
+    }
     return ok;
+}
+
+CommTrafficStats VsiP2pCommunicator::get_traffic_stats() const {
+    CommTrafficStats st;
+    st.tx_bytes   = tx_bytes_.load(std::memory_order_relaxed);
+    st.rx_bytes   = rx_bytes_.load(std::memory_order_relaxed);
+    st.tx_packets = tx_packets_.load(std::memory_order_relaxed);
+    st.rx_packets = rx_packets_.load(std::memory_order_relaxed);
+    return st;
+}
+
+void VsiP2pCommunicator::reset_traffic_stats() {
+    tx_bytes_.store(0, std::memory_order_relaxed);
+    rx_bytes_.store(0, std::memory_order_relaxed);
+    tx_packets_.store(0, std::memory_order_relaxed);
+    rx_packets_.store(0, std::memory_order_relaxed);
 }
 
 void VsiP2pCommunicator::reset_links() {

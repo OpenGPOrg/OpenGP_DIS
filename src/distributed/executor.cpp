@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <iostream>
 #include <poll.h>
+#include <sstream>
 #include <unordered_map>
 
 namespace opengp {
@@ -12,6 +13,18 @@ namespace distributed {
 
 namespace {
 using opengp::server::JsonValue;
+
+std::string format_bytes(uint64_t bytes) {
+    std::ostringstream oss;
+    if (bytes < 1024ULL) {
+        oss << bytes << " B";
+    } else if (bytes < 1024ULL * 1024ULL) {
+        oss << std::fixed << std::setprecision(2) << (static_cast<double>(bytes) / 1024.0) << " KB";
+    } else {
+        oss << std::fixed << std::setprecision(2) << (static_cast<double>(bytes) / (1024.0 * 1024.0)) << " MB";
+    }
+    return oss.str();
+}
 
 reasoner::DevicePreference parse_device_pref(const std::string & s) {
     if (s == "gpu" || s == "GPU") return reasoner::DevicePreference::GPU;
@@ -319,6 +332,16 @@ void DistributedExecutor::handle_reset_session(const JsonValue & msg) {
     {
         std::lock_guard<std::mutex> lk(engine_mu_);
         if (stage_loaded_ && stage_.session_id == session_id) {
+            if (!stage_.is_head && comm_) {
+                const CommTrafficStats ns = comm_->get_traffic_stats();
+                if (ns.tx_packets > 0 || ns.rx_packets > 0) {
+                    std::cout << "[Worker Stats] Network : TX=" << format_bytes(ns.tx_bytes)
+                              << " (" << ns.tx_packets << " pkts) | RX=" << format_bytes(ns.rx_bytes)
+                              << " (" << ns.rx_packets << " pkts) | Combined="
+                              << format_bytes(ns.tx_bytes + ns.rx_bytes) << "\n";
+                }
+                comm_->reset_traffic_stats();
+            }
             reasoning_.reset_kv_cache();
             if (stage_.is_head) responding_.reset();
         }
@@ -335,6 +358,16 @@ void DistributedExecutor::handle_unload_stage(const JsonValue & msg) {
     stop_worker_data_thread();
     {
         std::lock_guard<std::mutex> lk(engine_mu_);
+        if (!stage_.is_head && comm_) {
+            const CommTrafficStats ns = comm_->get_traffic_stats();
+            if (ns.tx_packets > 0 || ns.rx_packets > 0) {
+                std::cout << "[Worker Stats] Network : TX=" << format_bytes(ns.tx_bytes)
+                          << " (" << ns.tx_packets << " pkts) | RX=" << format_bytes(ns.rx_bytes)
+                          << " (" << ns.rx_packets << " pkts) | Combined="
+                          << format_bytes(ns.tx_bytes + ns.rx_bytes) << "\n";
+            }
+            comm_->reset_traffic_stats();
+        }
         stage_loaded_ = false;
         if (comm_) comm_->reset_links();
     }
@@ -602,6 +635,8 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
               << " | Wire=" << cfg_.communicator.activation_dtype << "\n"
               << "Prompt: \"" << popts.prompt << "\"\n\n" << std::flush;
 
+    if (comm_) comm_->reset_traffic_stats();
+
     auto t_pp_start = std::chrono::high_resolution_clock::now();
     std::vector<float> h_last;
     if (!run_distributed_step(p_out.H_0, p_out.pos_ids, p_out.n_tokens, 0, h_last)) {
@@ -611,6 +646,7 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
     }
     auto t_pp_end = std::chrono::high_resolution_clock::now();
     double pp_ms = std::chrono::duration<double, std::milli>(t_pp_end - t_pp_start).count();
+    const CommTrafficStats pp_net = comm_ ? comm_->get_traffic_stats() : CommTrafficStats{};
 
     std::vector<int32_t> recent_tokens = p_out.token_ids;
     const size_t         d_model       = static_cast<size_t>(reasoning_.get_config().d_model);
@@ -657,13 +693,25 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
     auto t_tg_end = std::chrono::high_resolution_clock::now();
     double tg_ms = std::chrono::duration<double, std::milli>(t_tg_end - t_tg_start).count();
 
+    const CommTrafficStats tot_net = comm_ ? comm_->get_traffic_stats() : CommTrafficStats{};
+    const uint64_t tg_tx_bytes = (tot_net.tx_bytes >= pp_net.tx_bytes) ? (tot_net.tx_bytes - pp_net.tx_bytes) : 0;
+    const uint64_t tg_rx_bytes = (tot_net.rx_bytes >= pp_net.rx_bytes) ? (tot_net.rx_bytes - pp_net.rx_bytes) : 0;
+
     double pp_tps = (pp_ms > 0.0) ? (p_out.n_tokens * 1000.0 / pp_ms) : 0.0;
     double tg_tps = (tg_ms > 0.0) ? (generated_tokens * 1000.0 / tg_ms) : 0.0;
     std::cout << "[Stats] Prefill : " << p_out.n_tokens << " tokens in "
-              << std::fixed << std::setprecision(1) << pp_ms << " ms (" << pp_tps << " tok/s)\n"
+              << std::fixed << std::setprecision(1) << pp_ms << " ms (" << pp_tps << " tok/s)"
+              << " | Net TX: " << format_bytes(pp_net.tx_bytes)
+              << ", RX: " << format_bytes(pp_net.rx_bytes) << "\n"
               << "[Stats] Decode  : " << generated_tokens << " tokens in "
               << tg_ms << " ms (" << std::setprecision(2) << tg_tps << " tok/s) | Stop: "
-              << stop_reason << "\n";
+              << stop_reason
+              << " | Net TX: " << format_bytes(tg_tx_bytes)
+              << ", RX: " << format_bytes(tg_rx_bytes) << "\n"
+              << "[Stats] Network : Total TX: " << format_bytes(tot_net.tx_bytes)
+              << " (" << tot_net.tx_packets << " pkts) | Total RX: "
+              << format_bytes(tot_net.rx_bytes) << " (" << tot_net.rx_packets
+              << " pkts) | Combined: " << format_bytes(tot_net.tx_bytes + tot_net.rx_bytes) << "\n";
 
     hb_stop = true;
     hb_thread.join();
