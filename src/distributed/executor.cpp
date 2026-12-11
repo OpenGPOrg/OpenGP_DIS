@@ -469,34 +469,6 @@ void DistributedExecutor::handle_reset_session(const JsonValue & msg) {
     ws_.send_text(resp.dump());
 }
 
-void DistributedExecutor::handle_truncate_session(const JsonValue & msg) {
-    const std::string req_id     = jstr(msg, "request_id");
-    const std::string session_id = jstr(msg, "session_id");
-    const size_t      n_past     = static_cast<size_t>(std::max(0, jint(msg, "n_past", 0)));
-    {
-        std::lock_guard<std::mutex> lk(engine_mu_);
-        if (stage_loaded_ && stage_.session_id == session_id) {
-            if (!stage_.is_head && comm_) {
-                const CommTrafficStats ns = comm_->get_traffic_stats();
-                if (ns.tx_packets > 0 || ns.rx_packets > 0) {
-                    std::cout << "[Worker Stats] Network : TX=" << format_bytes(ns.tx_bytes)
-                              << " (" << ns.tx_packets << " pkts) | RX=" << format_bytes(ns.rx_bytes)
-                              << " (" << ns.rx_packets << " pkts) | Combined="
-                              << format_bytes(ns.tx_bytes + ns.rx_bytes) << "\n";
-                }
-                comm_->reset_traffic_stats();
-            }
-            reasoning_.truncate_kv_cache(n_past);
-            if (stage_.is_head) responding_.reset();
-        }
-    }
-    JsonValue resp = JsonValue::object();
-    resp.set("type", JsonValue::from_string("TRUNCATE_SESSION_ACK"));
-    resp.set("request_id", JsonValue::from_string(req_id));
-    resp.set("ok", JsonValue::from_bool(true));
-    ws_.send_text(resp.dump());
-}
-
 void DistributedExecutor::handle_unload_stage(const JsonValue & msg) {
     const std::string req_id = jstr(msg, "request_id");
     stop_worker_data_thread();
@@ -533,8 +505,6 @@ bool DistributedExecutor::handle_control_message(const JsonValue & msg,
         handle_assign_stage(msg);
     } else if (mtype == "RESET_SESSION") {
         handle_reset_session(msg);
-    } else if (mtype == "TRUNCATE_SESSION") {
-        handle_truncate_session(msg);
     } else if (mtype == "UNLOAD_STAGE") {
         handle_unload_stage(msg);
     } else if (mtype == "PIPELINE_READY") {
@@ -967,7 +937,7 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
                 std::string jerr;
                 if (JsonValue::parse(raw, msg, jerr)) {
                     std::string mtype = jstr(msg, "type");
-                    if (mtype == "RESET_SESSION_ACK" || mtype == "TRUNCATE_SESSION_ACK") {
+                    if (mtype == "RESET_SESSION_ACK") {
                         std::string rid = jstr(msg, "request_id");
                         bool notify = false;
                         {
@@ -997,8 +967,8 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
         }
     });
 
-    auto sync_session_kv = [&](size_t n_reuse) -> bool {
-        std::string rid = "srv-sync-" + std::to_string(++reset_seq);
+    auto reset_all_stages = [&]() -> bool {
+        std::string rid = "srv-reset-" + std::to_string(++reset_seq);
         {
             std::lock_guard<std::mutex> lk(reset_mu);
             pending_reset_id = rid;
@@ -1006,12 +976,7 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             reset_ok         = false;
         }
         JsonValue rmsg = JsonValue::object();
-        if (n_reuse > 0) {
-            rmsg.set("type", JsonValue::from_string("TRUNCATE_SESSION"));
-            rmsg.set("n_past", JsonValue::from_int(static_cast<int64_t>(n_reuse)));
-        } else {
-            rmsg.set("type", JsonValue::from_string("RESET_SESSION"));
-        }
+        rmsg.set("type", JsonValue::from_string("RESET_SESSION"));
         rmsg.set("request_id", JsonValue::from_string(rid));
         rmsg.set("session_id", JsonValue::from_string(stage_.session_id));
         if (!ws_.send_text(rmsg.dump())) {
@@ -1088,7 +1053,6 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
               << "=================================================================\n" << std::flush;
 
     uint64_t req_seq = 0;
-    std::vector<int32_t> cached_tokens;
 
     auto handle_request = [&](const opengp::server::HttpRequest & hreq, opengp::server::HttpConnection & conn) {
         if (hreq.method == "OPTIONS") {
@@ -1191,23 +1155,10 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             return;
         }
 
-        size_t n_reuse = 0;
-        if (!reasoning_.get_config().is_hybrid_ssm()) {
-            const size_t kv_past = reasoning_.get_kv_cache().get_n_past();
-            const size_t limit   = std::min({ cached_tokens.size(), p_out.token_ids.size(), kv_past });
-            while (n_reuse < limit && cached_tokens[n_reuse] == p_out.token_ids[n_reuse]) {
-                ++n_reuse;
-            }
-            if (n_reuse == p_out.n_tokens && n_reuse > 0) {
-                --n_reuse; // Forward at least 1 token to produce h_last
-            }
-        }
-
-        cached_tokens.clear();
         if (req_seq > 0 || reasoning_.get_kv_cache().get_n_past() > 0) {
-            if (!sync_session_kv(n_reuse)) {
+            if (!reset_all_stages()) {
                 conn.send_json(500, "Internal Server Error",
-                               make_error_json("Failed to sync distributed KV cache across stages", "server_error"));
+                               make_error_json("Failed to reset distributed KV cache across stages", "server_error"));
                 return;
             }
         } else {
@@ -1215,22 +1166,13 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             if (comm_) comm_->reset_traffic_stats();
         }
 
-        const size_t suffix_len = p_out.n_tokens - n_reuse;
-        std::vector<float> h0_suffix(
-            p_out.H_0.begin() + static_cast<std::ptrdiff_t>(n_reuse * p_out.d_model),
-            p_out.H_0.end());
-        std::vector<int32_t> pos_suffix(
-            p_out.pos_ids.begin() + static_cast<std::ptrdiff_t>(n_reuse),
-            p_out.pos_ids.end());
-
         auto t_pp_start = std::chrono::high_resolution_clock::now();
         std::vector<float> h_last;
-        if (!run_distributed_step(h0_suffix, pos_suffix, suffix_len, 0, h_last)) {
+        if (!run_distributed_step(p_out.H_0, p_out.pos_ids, p_out.n_tokens, 0, h_last)) {
             conn.send_json(500, "Internal Server Error",
                            make_error_json("Distributed prefill failed", "server_error"));
             return;
         }
-        cached_tokens.assign(p_out.token_ids.begin(), p_out.token_ids.end());
         auto t_pp_end = std::chrono::high_resolution_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp_end - t_pp_start).count();
         const CommTrafficStats pp_net = comm_ ? comm_->get_traffic_stats() : CommTrafficStats{};
@@ -1322,7 +1264,6 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
                 finish_reason = "network_error";
                 break;
             }
-            cached_tokens.push_back(next_id);
         }
 
         std::string tail = responding_.flush();
@@ -1350,12 +1291,11 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
         auto t_dec_end = std::chrono::high_resolution_clock::now();
         double dec_ms  = std::chrono::duration<double, std::milli>(t_dec_end - t_dec_start).count();
         const CommTrafficStats tot_net = comm_ ? comm_->get_traffic_stats() : CommTrafficStats{};
-        double pp_tps  = (pp_ms > 0.0) ? (suffix_len * 1000.0 / pp_ms) : 0.0;
+        double pp_tps  = (pp_ms > 0.0) ? (p_out.n_tokens * 1000.0 / pp_ms) : 0.0;
         double dec_tps = (dec_ms > 0.0) ? (gen_tokens * 1000.0 / dec_ms) : 0.0;
 
         std::cout << "[Req #" << req_seq << "] msgs=" << messages.size()
-                  << " | prompt=" << p_out.n_tokens << " (reused=" << n_reuse
-                  << ", prefill=" << suffix_len << " @ " << std::fixed << std::setprecision(1) << pp_tps << " tok/s)"
+                  << " | prefill=" << p_out.n_tokens << " @ " << std::fixed << std::setprecision(1) << pp_tps << " tok/s"
                   << " | gen=" << gen_tokens << " @ " << std::setprecision(2) << dec_tps << " tok/s"
                   << " | stop=" << finish_reason
                   << " | Net TX=" << format_bytes(tot_net.tx_bytes)
