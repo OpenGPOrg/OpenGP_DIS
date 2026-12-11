@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <set>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -348,6 +349,9 @@ bool VsiP2pCommunicator::prepare_links(const std::string & prev_node_id,
 
     sig_ws_.close();
     pending_invites_.clear();
+    if (all_ok) {
+        start_keepalive_thread();
+    }
     return all_ok;
 }
 
@@ -426,7 +430,60 @@ void VsiP2pCommunicator::reset_traffic_stats() {
     rx_packets_.store(0, std::memory_order_relaxed);
 }
 
+void VsiP2pCommunicator::start_keepalive_thread() {
+    stop_keepalive_thread();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (links_.empty()) return;
+    }
+    ka_stop_ = false;
+    ka_thread_ = std::thread(&VsiP2pCommunicator::keepalive_loop, this);
+}
+
+void VsiP2pCommunicator::stop_keepalive_thread() {
+    {
+        std::lock_guard<std::mutex> lk(ka_mu_);
+        ka_stop_ = true;
+    }
+    ka_cv_.notify_all();
+    if (ka_thread_.joinable()) {
+        ka_thread_.join();
+    }
+}
+
+void VsiP2pCommunicator::keepalive_loop() {
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lk(ka_mu_);
+            if (ka_cv_.wait_for(lk, std::chrono::seconds(10), [&]() { return ka_stop_.load(); })) {
+                break;
+            }
+        }
+        std::vector<P2PEstablishedLink> snapshot;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            snapshot.reserve(links_.size());
+            for (const auto & kv : links_) {
+                if (kv.second.udp_sockfd >= 0) {
+                    snapshot.push_back(kv.second);
+                }
+            }
+        }
+        for (const auto & link : snapshot) {
+            uint8_t ping[P2P_KEEPALIVE_SIZE] = {};
+            ping[0] = static_cast<uint8_t>(P2P_PKT_KEEPALIVE_PING);
+            for (int i = 0; i < 8; ++i) {
+                ping[1 + i] = static_cast<uint8_t>((link.conn_id >> ((7 - i) * 8)) & 0xFFU);
+            }
+            ::sendto(link.udp_sockfd, ping, sizeof(ping), MSG_DONTWAIT,
+                     reinterpret_cast<const struct sockaddr *>(&link.peer_addr),
+                     link.peer_addr_len);
+        }
+    }
+}
+
 void VsiP2pCommunicator::reset_links() {
+    stop_keepalive_thread();
     std::lock_guard<std::mutex> lk(mu_);
     for (auto & kv : links_) {
         if (kv.second.udp_sockfd >= 0) {

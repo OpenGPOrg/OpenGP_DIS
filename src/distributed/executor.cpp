@@ -573,7 +573,7 @@ void DistributedExecutor::worker_data_loop() {
             if (!comm_->send_packet(stage_.head_node_id, out_msg)) {
                 std::fprintf(stderr, "[-] Tail: failed to send H_L[-1] to head '%s'\n",
                              stage_.head_node_id.c_str());
-                break;
+                continue;
             }
         } else {
             WireActivationMsg out_msg = encode_activation_packet(
@@ -581,7 +581,7 @@ void DistributedExecutor::worker_data_loop() {
             if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
                 std::fprintf(stderr, "[-] Worker: failed to send activation to '%s'\n",
                              stage_.next_node_id.c_str());
-                break;
+                continue;
             }
         }
     }

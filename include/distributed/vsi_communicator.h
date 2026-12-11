@@ -5,8 +5,11 @@
 #include "vsi_p2p_config.h"
 #include "vsi_p2p_types.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 namespace opengp {
@@ -36,6 +39,9 @@ public:
 private:
     bool ensure_signaling_connected();
     bool establish_with_peer(const std::string & peer_id, bool initiate);
+    void start_keepalive_thread();
+    void stop_keepalive_thread();
+    void keepalive_loop();
 
     CommunicatorConfig cfg_;
     std::string        self_node_id_;
@@ -52,6 +58,11 @@ private:
     std::atomic<uint64_t> rx_bytes_{0};
     std::atomic<uint64_t> tx_packets_{0};
     std::atomic<uint64_t> rx_packets_{0};
+
+    std::mutex              ka_mu_;
+    std::condition_variable ka_cv_;
+    std::atomic<bool>       ka_stop_{false};
+    std::thread             ka_thread_;
 };
 
 } // namespace distributed
