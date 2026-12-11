@@ -115,6 +115,8 @@ class CoordinatorServer:
                     asyncio.create_task(self._on_inference_request(msg))
                 elif mtype == "RESET_SESSION":
                     asyncio.create_task(self._on_session_broadcast(msg, "RESET_SESSION"))
+                elif mtype == "TRUNCATE_SESSION":
+                    asyncio.create_task(self._on_session_broadcast(msg, "TRUNCATE_SESSION"))
                 elif mtype == "UNLOAD_STAGE":
                     asyncio.create_task(self._on_session_broadcast(msg, "UNLOAD_STAGE"))
                 elif mtype == "LIST_NODES":
@@ -368,7 +370,10 @@ class CoordinatorServer:
             if action == "UNLOAD_STAGE":
                 node.state = "IDLE"
                 node.session_id = ""
-            return await self._rpc(node, {"type": action, "session_id": session_id}, timeout=30.0)
+            payload: Dict[str, Any] = {"type": action, "session_id": session_id}
+            if action == "TRUNCATE_SESSION":
+                payload["n_past"] = int(msg.get("n_past", 0))
+            return await self._rpc(node, payload, timeout=30.0)
 
         resps = await asyncio.gather(*(send_one(st) for st in stages), return_exceptions=True)
         head = self._nodes.get(stages[0].head_node_id)

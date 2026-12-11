@@ -82,6 +82,7 @@ private:
     void handle_inspect_model(const server::JsonValue & msg);
     void handle_assign_stage(const server::JsonValue & msg);
     void handle_reset_session(const server::JsonValue & msg);
+    void handle_truncate_session(const server::JsonValue & msg);
     void handle_unload_stage(const server::JsonValue & msg);
 
     void start_worker_data_thread();
