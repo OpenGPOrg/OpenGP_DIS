@@ -17,7 +17,7 @@ void print_usage(const char * prog) {
               << "OpenGP Distributed Stateless Executor (Head + Volunteer Worker)\n\n"
               << "General / Config:\n"
               << "  --config <path>          Path to executor_config.json (optional)\n"
-              << "  --role worker|head       Execution role (default: worker)\n"
+              << "  --role worker|head|server Execution role (default: worker)\n"
               << "  --coordinator <ws_url>   Coordinator WebSocket URL (default: ws://127.0.0.1:8765)\n"
               << "  --models-dir <dir>       Directory containing *.gguf models (default: ./models)\n"
               << "  --listen-port <N>        P2P TCP listen port (default: 9001)\n"
@@ -40,7 +40,10 @@ void print_usage(const char * prog) {
               << "  --min-nodes <N>          Minimum nodes required before planning (default: 1)\n"
               << "  --wait-sec <f>           Seconds to wait for workers to join (default: 30.0)\n"
               << "  --temp <f>               Sampling temperature (default: 0.7)\n"
-              << "  --seed <N>               PRNG seed (default: 0)\n";
+              << "  --seed <N>               PRNG seed (default: 0)\n\n"
+              << "Server Options (--role server):\n"
+              << "  --host <ip>              HTTP bind IP (default: 0.0.0.0)\n"
+              << "  --port <N>               HTTP listen port (default: 8080)\n";
 }
 } // namespace
 
@@ -93,6 +96,8 @@ int main(int argc, char ** argv) {
         else if (arg == "--wait-sec")       { popts.wait_sec = std::strtod(need("--wait-sec").c_str(), nullptr); }
         else if (arg == "--temp")           { popts.temp = std::strtof(need("--temp").c_str(), nullptr); }
         else if (arg == "--seed")           { popts.seed = static_cast<uint32_t>(std::strtoul(need("--seed").c_str(), nullptr, 10)); }
+        else if (arg == "--host")           { popts.http_host = need("--host"); }
+        else if (arg == "--port")           { popts.http_port = std::atoi(need("--port").c_str()); }
         else {
             std::cerr << "[-] Unknown argument: " << arg << "\n";
             return 1;
@@ -111,10 +116,17 @@ int main(int argc, char ** argv) {
         }
         return exec.run_head_prompt(cfg, popts);
     }
+    if (role == "server") {
+        if (popts.model_id.empty()) {
+            std::cerr << "[-] --model is required when --role server\n";
+            return 1;
+        }
+        return exec.run_head_server(cfg, popts);
+    }
     if (role == "worker") {
         return exec.run_worker(cfg);
     }
 
-    std::cerr << "[-] Invalid --role '" << role << "' (expected worker or head)\n";
+    std::cerr << "[-] Invalid --role '" << role << "' (expected worker, head, or server)\n";
     return 1;
 }

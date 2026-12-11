@@ -33,6 +33,8 @@ struct HeadPromptOptions {
     float       min_p         = 0.05f;
     float       repeat_penalty = 1.10f;
     uint32_t    seed          = 0;
+    std::string http_host     = "0.0.0.0";
+    int         http_port     = 8080;
 };
 
 struct StageAssignment {
@@ -64,6 +66,9 @@ public:
 
     // Run as Head initiator: register, request pipeline, execute distributed prompt, and exit
     int run_head_prompt(const ExecutorConfig & cfg, const HeadPromptOptions & popts);
+
+    // Run as Head OpenAI-compatible HTTP server (/health, /v1/models, /v1/chat/completions)
+    int run_head_server(const ExecutorConfig & cfg, const HeadPromptOptions & popts);
 
     void request_stop() { stop_requested_ = true; }
 

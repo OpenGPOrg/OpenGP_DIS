@@ -1,7 +1,11 @@
 #include "distributed/executor.h"
+#include "server/http_server.h"
 
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <ctime>
 #include <iomanip>
 #include <iostream>
 #include <poll.h>
@@ -58,6 +62,118 @@ int jint(const JsonValue & obj, const char * key, int def = 0) {
 bool jbool(const JsonValue & obj, const char * key, bool def = false) {
     const JsonValue * v = obj.find(key);
     return (v && v->is_bool()) ? v->as_bool(def) : def;
+}
+
+int64_t unix_now() {
+    return static_cast<int64_t>(std::time(nullptr));
+}
+
+std::string make_error_json(const std::string & message, const std::string & type = "invalid_request_error") {
+    JsonValue err = JsonValue::object();
+    err.set("message", JsonValue::from_string(message));
+    err.set("type", JsonValue::from_string(type));
+    JsonValue root = JsonValue::object();
+    root.set("error", std::move(err));
+    return root.dump();
+}
+
+std::string make_chunk_json(const std::string & id,
+                            int64_t             created,
+                            const std::string & model_id,
+                            const std::string & delta_role,
+                            const std::string & delta_content,
+                            const std::string & finish_reason) {
+    JsonValue delta = JsonValue::object();
+    if (!delta_role.empty())    delta.set("role", JsonValue::from_string(delta_role));
+    if (!delta_content.empty()) delta.set("content", JsonValue::from_string(delta_content));
+
+    JsonValue choice = JsonValue::object();
+    choice.set("index", JsonValue::from_int(0));
+    choice.set("delta", std::move(delta));
+    choice.set("finish_reason", finish_reason.empty() ? JsonValue::null() : JsonValue::from_string(finish_reason));
+
+    JsonValue choices = JsonValue::array();
+    choices.push_back(std::move(choice));
+
+    JsonValue root = JsonValue::object();
+    root.set("id", JsonValue::from_string(id));
+    root.set("object", JsonValue::from_string("chat.completion.chunk"));
+    root.set("created", JsonValue::from_int(created));
+    root.set("model", JsonValue::from_string(model_id));
+    root.set("choices", std::move(choices));
+    return root.dump();
+}
+
+std::string make_completion_json(const std::string & id,
+                                 int64_t             created,
+                                 const std::string & model_id,
+                                 const std::string & content,
+                                 const std::string & finish_reason,
+                                 int64_t             prompt_tokens,
+                                 int64_t             completion_tokens) {
+    JsonValue msg = JsonValue::object();
+    msg.set("role", JsonValue::from_string("assistant"));
+    msg.set("content", JsonValue::from_string(content));
+
+    JsonValue choice = JsonValue::object();
+    choice.set("index", JsonValue::from_int(0));
+    choice.set("message", std::move(msg));
+    choice.set("finish_reason", JsonValue::from_string(finish_reason));
+
+    JsonValue choices = JsonValue::array();
+    choices.push_back(std::move(choice));
+
+    JsonValue usage = JsonValue::object();
+    usage.set("prompt_tokens", JsonValue::from_int(prompt_tokens));
+    usage.set("completion_tokens", JsonValue::from_int(completion_tokens));
+    usage.set("total_tokens", JsonValue::from_int(prompt_tokens + completion_tokens));
+
+    JsonValue root = JsonValue::object();
+    root.set("id", JsonValue::from_string(id));
+    root.set("object", JsonValue::from_string("chat.completion"));
+    root.set("created", JsonValue::from_int(created));
+    root.set("model", JsonValue::from_string(model_id));
+    root.set("choices", std::move(choices));
+    root.set("usage", std::move(usage));
+    return root.dump();
+}
+
+bool extract_messages(const JsonValue & body, std::vector<perception::ChatMessage> & out, std::string & err) {
+    const JsonValue * msgs = body.find("messages");
+    if (!msgs || !msgs->is_array() || msgs->as_array().empty()) {
+        err = "'messages' must be a non-empty array";
+        return false;
+    }
+
+    out.clear();
+    for (const JsonValue & item : msgs->as_array()) {
+        if (!item.is_object()) {
+            err = "Each item in 'messages' must be an object";
+            return false;
+        }
+        const JsonValue * role_v = item.find("role");
+        const JsonValue * cont_v = item.find("content");
+        if (!role_v || !role_v->is_string()) {
+            err = "Each message must include string 'role'";
+            return false;
+        }
+        std::string content;
+        if (cont_v && cont_v->is_string()) {
+            content = cont_v->as_string();
+        } else if (cont_v && cont_v->is_array()) {
+            for (const JsonValue & part : cont_v->as_array()) {
+                if (part.is_object()) {
+                    const JsonValue * txt = part.find("text");
+                    if (txt && txt->is_string()) content += txt->as_string();
+                }
+            }
+        } else if (cont_v && !cont_v->is_null()) {
+            err = "Message 'content' must be a string, null, or text-part array";
+            return false;
+        }
+        out.push_back({ role_v->as_string(), std::move(content) });
+    }
+    return true;
 }
 
 } // namespace
@@ -726,6 +842,485 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
     hb_thread.join();
 
     // Cleanly unload stages on all peers
+    JsonValue unload = JsonValue::object();
+    unload.set("type", JsonValue::from_string("UNLOAD_STAGE"));
+    unload.set("request_id", JsonValue::from_string("head-unload"));
+    unload.set("session_id", JsonValue::from_string(stage_.session_id));
+    ws_.send_text(unload.dump());
+    ::poll(nullptr, 0, 100);
+    return 0;
+}
+
+int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadPromptOptions & popts) {
+    if (!init_and_register(cfg)) return 1;
+
+    if (models_map_.find(popts.model_id) == models_map_.end()) {
+        std::fprintf(stderr, "[-] Head node does not have model '%s' in '%s'\n",
+                     popts.model_id.c_str(), cfg_.node.models_dir.c_str());
+        return 1;
+    }
+
+    JsonValue req = JsonValue::object();
+    req.set("type", JsonValue::from_string("INFERENCE_REQUEST"));
+    req.set("node_id", JsonValue::from_string(self_node_id_));
+    req.set("model_id", JsonValue::from_string(popts.model_id));
+    req.set("requested_ctx_size", JsonValue::from_int(static_cast<int64_t>(popts.ctx_size)));
+    req.set("kv_precision", JsonValue::from_string(cfg_.node.kv_precision));
+    req.set("min_nodes", JsonValue::from_int(popts.min_nodes));
+    req.set("wait_timeout_sec", JsonValue::from_double(popts.wait_sec));
+
+    if (!ws_.send_text(req.dump())) {
+        std::fprintf(stderr, "[-] Failed to send INFERENCE_REQUEST\n");
+        return 1;
+    }
+
+    bool pipeline_ready = false;
+    size_t effective_ctx = popts.ctx_size;
+    std::string pipe_err;
+    while (!pipeline_ready && !stop_requested_) {
+        std::string raw;
+        int r = ws_.recv_text(raw, 1000);
+        if (r < 0) {
+            std::fprintf(stderr, "[-] Coordinator disconnected during matchmaking\n");
+            return 1;
+        }
+        if (r == 0) {
+            send_heartbeat("IDLE", "");
+            continue;
+        }
+        JsonValue msg;
+        std::string jerr;
+        if (!JsonValue::parse(raw, msg, jerr)) continue;
+        if (!handle_control_message(msg, pipeline_ready, effective_ctx, pipe_err)) {
+            std::fprintf(stderr, "[-] Pipeline setup failed: %s\n", pipe_err.c_str());
+            return 1;
+        }
+    }
+    if (!pipeline_ready) return 1;
+
+    responder::SamplerConfig default_sampler = responding_.get_sampler_config();
+    default_sampler.temperature    = popts.temp;
+    default_sampler.top_k          = popts.top_k;
+    default_sampler.top_p          = popts.top_p;
+    default_sampler.min_p          = popts.min_p;
+    default_sampler.repeat_penalty = popts.repeat_penalty;
+    default_sampler.seed           = popts.seed;
+    const size_t default_max = (popts.max_tokens > 0) ? popts.max_tokens : 512;
+
+    std::mutex              reset_mu;
+    std::condition_variable reset_cv;
+    std::string             pending_reset_id;
+    bool                    reset_done = false;
+    bool                    reset_ok   = false;
+    uint64_t                reset_seq  = 0;
+
+    std::atomic<bool> hb_stop{false};
+    std::thread hb_thread([&]() {
+        auto last_hb = std::chrono::steady_clock::now();
+        while (!hb_stop) {
+            std::string raw;
+            int r = ws_.recv_text(raw, 200);
+            if (r < 0) {
+                {
+                    std::lock_guard<std::mutex> lk(reset_mu);
+                    if (!pending_reset_id.empty()) {
+                        reset_done = true;
+                        reset_ok   = false;
+                        pending_reset_id.clear();
+                    }
+                }
+                reset_cv.notify_all();
+                break;
+            }
+            if (r > 0) {
+                JsonValue msg;
+                std::string jerr;
+                if (JsonValue::parse(raw, msg, jerr)) {
+                    std::string mtype = jstr(msg, "type");
+                    if (mtype == "RESET_SESSION_ACK") {
+                        std::string rid = jstr(msg, "request_id");
+                        bool notify = false;
+                        {
+                            std::lock_guard<std::mutex> lk(reset_mu);
+                            if (!pending_reset_id.empty() && rid == pending_reset_id) {
+                                reset_done = true;
+                                reset_ok   = jbool(msg, "ok", false);
+                                pending_reset_id.clear();
+                                notify = true;
+                            }
+                        }
+                        if (notify) reset_cv.notify_all();
+                    } else {
+                        bool dummy_ready = false;
+                        size_t dummy_ctx = 0;
+                        std::string dummy_err;
+                        handle_control_message(msg, dummy_ready, dummy_ctx, dummy_err);
+                    }
+                }
+            }
+            auto now = std::chrono::steady_clock::now();
+            double elapsed = std::chrono::duration<double>(now - last_hb).count();
+            if (elapsed >= cfg_.coordinator.heartbeat_interval_sec) {
+                send_heartbeat("BUSY", stage_.session_id);
+                last_hb = now;
+            }
+        }
+    });
+
+    auto reset_all_stages = [&]() -> bool {
+        std::string rid = "srv-reset-" + std::to_string(++reset_seq);
+        {
+            std::lock_guard<std::mutex> lk(reset_mu);
+            pending_reset_id = rid;
+            reset_done       = false;
+            reset_ok         = false;
+        }
+        JsonValue rmsg = JsonValue::object();
+        rmsg.set("type", JsonValue::from_string("RESET_SESSION"));
+        rmsg.set("request_id", JsonValue::from_string(rid));
+        rmsg.set("session_id", JsonValue::from_string(stage_.session_id));
+        if (!ws_.send_text(rmsg.dump())) {
+            std::lock_guard<std::mutex> lk(reset_mu);
+            pending_reset_id.clear();
+            return false;
+        }
+        std::unique_lock<std::mutex> lk(reset_mu);
+        bool finished = reset_cv.wait_for(lk, std::chrono::seconds(15), [&]() { return reset_done; });
+        if (!finished) {
+            pending_reset_id.clear();
+            return false;
+        }
+        bool ok = reset_ok;
+        lk.unlock();
+        responding_.reset();
+        if (comm_) comm_->reset_traffic_stats();
+        return ok;
+    };
+
+    const uint64_t  sess_hash   = hash_session_id(stage_.session_id);
+    const WireDtype inter_dtype = parse_wire_dtype(cfg_.communicator.activation_dtype);
+
+    auto run_distributed_step = [&](const std::vector<float> &   h_in,
+                                    const std::vector<int32_t> & pos_ids,
+                                    size_t                       n_tok,
+                                    uint32_t                     step_id,
+                                    std::vector<float> &         out_last_hidden) -> bool {
+        reasoner::ActivationPacket pkt0;
+        pkt0.hidden_states      = h_in;
+        pkt0.pos_ids            = pos_ids;
+        pkt0.n_tokens           = n_tok;
+        pkt0.d_model            = static_cast<size_t>(reasoning_.get_config().d_model);
+        pkt0.next_layer         = stage_.layer_start;
+        pkt0.final_norm_applied = false;
+
+        reasoner::ActivationPacket pkt_after_head;
+        if (!reasoning_.forward_packet(pkt0, pkt_after_head)) {
+            return false;
+        }
+
+        if (stage_.is_tail) {
+            const size_t dm = pkt_after_head.d_model;
+            const float * lp = pkt_after_head.hidden_states.data() + (pkt_after_head.n_tokens - 1) * dm;
+            out_last_hidden.assign(lp, lp + dm);
+            return true;
+        }
+
+        WireActivationMsg out_msg = encode_activation_packet(pkt_after_head, sess_hash, step_id, inter_dtype);
+        if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
+            std::fprintf(stderr, "[-] Head: send_packet to '%s' failed\n", stage_.next_node_id.c_str());
+            return false;
+        }
+
+        WireActivationMsg final_msg;
+        if (!comm_->recv_packet(stage_.prev_node_id, final_msg, cfg_.communicator.io_timeout_ms)) {
+            std::fprintf(stderr, "[-] Head: recv_packet from tail '%s' timed out\n",
+                         stage_.prev_node_id.c_str());
+            return false;
+        }
+        return decode_final_hidden(final_msg, out_last_hidden);
+    };
+
+    opengp::server::HttpServer http_srv(popts.http_host, popts.http_port);
+    std::cout << "=================================================================\n"
+              << "[Distributed Server] Session=" << stage_.session_id
+              << " | Model=" << popts.model_id
+              << " | Effective ctx=" << effective_ctx
+              << " | Wire=" << cfg_.communicator.activation_dtype << "\n"
+              << "[Server] Listening at http://" << popts.http_host << ":" << popts.http_port << "/v1\n"
+              << "  - GET  /health\n"
+              << "  - GET  /v1/models\n"
+              << "  - POST /v1/chat/completions\n"
+              << "=================================================================\n" << std::flush;
+
+    uint64_t req_seq = 0;
+
+    auto handle_request = [&](const opengp::server::HttpRequest & hreq, opengp::server::HttpConnection & conn) {
+        if (hreq.method == "OPTIONS") {
+            conn.send_cors_preflight();
+            return;
+        }
+
+        if (hreq.method == "GET" && hreq.path == "/health") {
+            JsonValue h = JsonValue::object();
+            h.set("status", JsonValue::from_string("ok"));
+            h.set("mode", JsonValue::from_string("distributed"));
+            h.set("model", JsonValue::from_string(popts.model_id));
+            h.set("session_id", JsonValue::from_string(stage_.session_id));
+            h.set("effective_ctx", JsonValue::from_int(static_cast<int64_t>(effective_ctx)));
+            conn.send_json(200, "OK", h.dump());
+            return;
+        }
+
+        if (hreq.method == "GET" && (hreq.path == "/v1/models" || hreq.path == "/models")) {
+            JsonValue m = JsonValue::object();
+            m.set("id", JsonValue::from_string(popts.model_id));
+            m.set("object", JsonValue::from_string("model"));
+            m.set("created", JsonValue::from_int(unix_now()));
+            m.set("owned_by", JsonValue::from_string("opengp"));
+
+            JsonValue data = JsonValue::array();
+            data.push_back(std::move(m));
+
+            JsonValue root = JsonValue::object();
+            root.set("object", JsonValue::from_string("list"));
+            root.set("data", std::move(data));
+            conn.send_json(200, "OK", root.dump());
+            return;
+        }
+
+        if (hreq.method != "POST" || (hreq.path != "/v1/chat/completions" && hreq.path != "/chat/completions")) {
+            conn.send_json(404, "Not Found", make_error_json("Unknown endpoint: " + hreq.path));
+            return;
+        }
+
+        JsonValue body;
+        std::string parse_err;
+        if (!JsonValue::parse(hreq.body, body, parse_err) || !body.is_object()) {
+            conn.send_json(400, "Bad Request", make_error_json("Invalid JSON body: " + parse_err));
+            return;
+        }
+
+        std::vector<perception::ChatMessage> messages;
+        std::string msg_err;
+        if (!extract_messages(body, messages, msg_err)) {
+            conn.send_json(400, "Bad Request", make_error_json(msg_err));
+            return;
+        }
+
+        responder::SamplerConfig sc = default_sampler;
+        if (const auto * v = body.find("temperature"); v && v->is_number())       sc.temperature    = static_cast<float>(v->as_double());
+        if (const auto * v = body.find("top_p");       v && v->is_number())       sc.top_p          = static_cast<float>(v->as_double());
+        if (const auto * v = body.find("top_k");       v && v->is_number())       sc.top_k          = static_cast<int>(v->as_int());
+        if (const auto * v = body.find("min_p");       v && v->is_number())       sc.min_p          = static_cast<float>(v->as_double());
+        if (const auto * v = body.find("repeat_penalty"); v && v->is_number())    sc.repeat_penalty = static_cast<float>(v->as_double());
+        if (const auto * v = body.find("repetition_penalty"); v && v->is_number()) sc.repeat_penalty = static_cast<float>(v->as_double());
+        if (const auto * v = body.find("seed");        v && v->is_number())       sc.seed           = static_cast<uint32_t>(v->as_int());
+        responding_.set_sampler_config(sc);
+
+        size_t max_tokens = default_max;
+        if (const auto * v = body.find("max_completion_tokens"); v && v->is_number()) {
+            max_tokens = static_cast<size_t>(std::max<int64_t>(1, v->as_int()));
+        } else if (const auto * v = body.find("max_tokens"); v && v->is_number()) {
+            max_tokens = static_cast<size_t>(std::max<int64_t>(1, v->as_int()));
+        }
+
+        bool stream = false;
+        if (const auto * v = body.find("stream"); v && v->is_bool()) {
+            stream = v->as_bool();
+        }
+
+        std::vector<std::string> stop_seqs;
+        if (const auto * v = body.find("stop")) {
+            if (v->is_string() && !v->as_string().empty()) {
+                stop_seqs.push_back(v->as_string());
+            } else if (v->is_array()) {
+                for (const auto & s : v->as_array()) {
+                    if (s.is_string() && !s.as_string().empty()) stop_seqs.push_back(s.as_string());
+                }
+            }
+        }
+        size_t max_stop_len = 0;
+        for (const auto & s : stop_seqs) max_stop_len = std::max(max_stop_len, s.size());
+
+        perception::PerceptionOutput p_out;
+        if (!perception_.process_messages(messages, p_out) || p_out.n_tokens == 0) {
+            conn.send_json(500, "Internal Server Error", make_error_json("Perception pipeline failed", "server_error"));
+            return;
+        }
+
+        if (p_out.n_tokens >= effective_ctx) {
+            conn.send_json(400, "Bad Request",
+                           make_error_json("Prompt length (" + std::to_string(p_out.n_tokens) +
+                                           ") exceeds effective context (" + std::to_string(effective_ctx) + ")"));
+            return;
+        }
+
+        if (req_seq > 0 || reasoning_.get_kv_cache().get_n_past() > 0) {
+            if (!reset_all_stages()) {
+                conn.send_json(500, "Internal Server Error",
+                               make_error_json("Failed to reset distributed KV cache across stages", "server_error"));
+                return;
+            }
+        } else {
+            responding_.reset();
+            if (comm_) comm_->reset_traffic_stats();
+        }
+
+        auto t_pp_start = std::chrono::high_resolution_clock::now();
+        std::vector<float> h_last;
+        if (!run_distributed_step(p_out.H_0, p_out.pos_ids, p_out.n_tokens, 0, h_last)) {
+            conn.send_json(500, "Internal Server Error",
+                           make_error_json("Distributed prefill failed", "server_error"));
+            return;
+        }
+        auto t_pp_end = std::chrono::high_resolution_clock::now();
+        double pp_ms = std::chrono::duration<double, std::milli>(t_pp_end - t_pp_start).count();
+        const CommTrafficStats pp_net = comm_ ? comm_->get_traffic_stats() : CommTrafficStats{};
+
+        const std::string comp_id = "chatcmpl-opengp-" + std::to_string(++req_seq);
+        const int64_t     created = unix_now();
+
+        if (stream && !conn.begin_sse()) {
+            return;
+        }
+        if (stream) {
+            if (!conn.send_sse_data(make_chunk_json(comp_id, created, popts.model_id, "assistant", "", ""))) {
+                return;
+            }
+        }
+
+        std::vector<int32_t> recent_tokens = p_out.token_ids;
+        const size_t         d_model       = static_cast<size_t>(reasoning_.get_config().d_model);
+        std::vector<float>   next_emb(d_model);
+
+        std::string full_reply;
+        std::string pending;
+        std::string finish_reason = "length";
+        size_t      gen_tokens    = 0;
+        bool        client_alive  = true;
+
+        auto emit_text = [&](const std::string & text) {
+            if (text.empty()) return;
+            full_reply += text;
+            if (stream && client_alive) {
+                if (!conn.send_sse_data(make_chunk_json(comp_id, created, popts.model_id, "", text, ""))) {
+                    client_alive = false;
+                }
+            }
+        };
+
+        auto t_dec_start = std::chrono::high_resolution_clock::now();
+
+        for (size_t step = 0; step < max_tokens && client_alive && !stop_requested_.load(); ++step) {
+            int32_t next_id = responding_.sample_next(h_last.data(), recent_tokens);
+            if (next_id < 0 || responding_.is_stop_token(next_id)) {
+                finish_reason = "stop";
+                break;
+            }
+
+            std::string piece = responding_.decode_token(next_id);
+            recent_tokens.push_back(next_id);
+            ++gen_tokens;
+
+            if (stop_seqs.empty()) {
+                emit_text(piece);
+            } else {
+                pending += piece;
+                size_t earliest = std::string::npos;
+                for (const auto & s : stop_seqs) {
+                    size_t p = pending.find(s);
+                    if (p != std::string::npos && (earliest == std::string::npos || p < earliest)) {
+                        earliest = p;
+                    }
+                }
+                if (earliest != std::string::npos) {
+                    emit_text(pending.substr(0, earliest));
+                    pending.clear();
+                    finish_reason = "stop";
+                    break;
+                }
+                if (pending.size() >= max_stop_len) {
+                    size_t safe = pending.size() - (max_stop_len - 1);
+                    emit_text(pending.substr(0, safe));
+                    pending.erase(0, safe);
+                }
+            }
+
+            if (gen_tokens >= max_tokens) {
+                finish_reason = "length";
+                break;
+            }
+            if (reasoning_.get_kv_cache().get_n_past() >= effective_ctx) {
+                finish_reason = "length";
+                break;
+            }
+
+            if (!perception_.embed_token(next_id, next_emb.data())) {
+                finish_reason = "stop";
+                break;
+            }
+            std::vector<int32_t> pos = { static_cast<int32_t>(reasoning_.get_kv_cache().get_n_past()) };
+            if (!run_distributed_step(next_emb, pos, 1, static_cast<uint32_t>(step + 1), h_last)) {
+                finish_reason = "network_error";
+                break;
+            }
+        }
+
+        std::string tail = responding_.flush();
+        if (client_alive) {
+            if (!stop_seqs.empty()) {
+                pending += tail;
+                size_t earliest = std::string::npos;
+                for (const auto & s : stop_seqs) {
+                    size_t p = pending.find(s);
+                    if (p != std::string::npos && (earliest == std::string::npos || p < earliest)) {
+                        earliest = p;
+                    }
+                }
+                if (earliest != std::string::npos) {
+                    emit_text(pending.substr(0, earliest));
+                    finish_reason = "stop";
+                } else {
+                    emit_text(pending);
+                }
+            } else {
+                emit_text(tail);
+            }
+        }
+
+        auto t_dec_end = std::chrono::high_resolution_clock::now();
+        double dec_ms  = std::chrono::duration<double, std::milli>(t_dec_end - t_dec_start).count();
+        const CommTrafficStats tot_net = comm_ ? comm_->get_traffic_stats() : CommTrafficStats{};
+        double pp_tps  = (pp_ms > 0.0) ? (p_out.n_tokens * 1000.0 / pp_ms) : 0.0;
+        double dec_tps = (dec_ms > 0.0) ? (gen_tokens * 1000.0 / dec_ms) : 0.0;
+
+        std::cout << "[Req #" << req_seq << "] msgs=" << messages.size()
+                  << " | prefill=" << p_out.n_tokens << " @ " << std::fixed << std::setprecision(1) << pp_tps << " tok/s"
+                  << " | gen=" << gen_tokens << " @ " << std::setprecision(2) << dec_tps << " tok/s"
+                  << " | stop=" << finish_reason
+                  << " | Net TX=" << format_bytes(tot_net.tx_bytes)
+                  << " (" << tot_net.tx_packets << " pkts, prefill=" << format_bytes(pp_net.tx_bytes) << ")"
+                  << ", RX=" << format_bytes(tot_net.rx_bytes) << "\n" << std::flush;
+
+        if (stream) {
+            if (client_alive) {
+                conn.send_sse_data(make_chunk_json(comp_id, created, popts.model_id, "", "", finish_reason));
+                conn.send_sse_data("[DONE]");
+            }
+        } else {
+            conn.send_json(200, "OK",
+                           make_completion_json(comp_id, created, popts.model_id, full_reply, finish_reason,
+                                                static_cast<int64_t>(p_out.n_tokens),
+                                                static_cast<int64_t>(gen_tokens)));
+        }
+    };
+
+    http_srv.listen_and_serve(handle_request, stop_requested_);
+    std::cout << "\n[Distributed Server] Shutting down cleanly...\n";
+
+    hb_stop = true;
+    hb_thread.join();
+
     JsonValue unload = JsonValue::object();
     unload.set("type", JsonValue::from_string("UNLOAD_STAGE"));
     unload.set("request_id", JsonValue::from_string("head-unload"));

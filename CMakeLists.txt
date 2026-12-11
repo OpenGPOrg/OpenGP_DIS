@@ -94,6 +94,7 @@ add_subdirectory(vendor/vsi_p2p)
 find_package(Threads REQUIRED)
 add_library(opengp_distributed_core STATIC
     src/server/mini_json.cpp
+    src/server/http_server.cpp
     src/distributed/config.cpp
     src/distributed/system_probe.cpp
     src/distributed/communicator.cpp
