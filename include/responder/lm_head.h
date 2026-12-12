@@ -43,6 +43,9 @@ public:
     // On-device greedy argmax: projects hidden_vec [d_model] and returns argmax token ID (4-byte readback)
     int32_t project_argmax(const float * hidden_vec);
 
+    // Release all GPU/CPU backend buffers, threadpool, and mmap handles (safe to call before owner backend teardown)
+    void cleanup();
+
     bool supports_argmax() const { return argmax_graph_ != nullptr; }
 
     size_t get_vocab_size() const { return vocab_size_; }
@@ -53,7 +56,6 @@ public:
     const std::string & get_backend_name() const { return backend_name_; }
 
 private:
-    void cleanup();
 
     int    fd_        = -1;
     void * mmap_addr_ = nullptr;

@@ -260,6 +260,9 @@ int main(int argc, char ** argv) {
 
     // Phase 3 (initialized after Reasoning so AUTO lm_head checks actual remaining free VRAM
     // and can borrow ReasoningEngine's GPU backend without creating a duplicate CUDA/Vulkan context)
+    if (r_opts.device == DevicePreference::CPU && p3_opts.lm_head_device == LmHeadDevice::AUTO) {
+        p3_opts.lm_head_device = LmHeadDevice::CPU;
+    }
     p3_opts.shared_gpu_backend = reasoning.get_gpu_backend();
     p3_opts.shared_gpu_label   = reasoning.get_backend_name();
     p3_opts.shared_is_igpu     = reasoning.is_igpu_active();

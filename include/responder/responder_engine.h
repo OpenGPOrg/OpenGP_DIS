@@ -41,6 +41,7 @@ public:
     std::string decode_token(int32_t token_id);
     std::string flush();
     void        reset();
+    void        cleanup();
 
     const LmHead &        get_lm_head() const { return lm_head_; }
     const SamplerConfig & get_sampler_config() const { return sampler_.get_config(); }

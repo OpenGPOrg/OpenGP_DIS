@@ -292,6 +292,9 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    if (r_opts.device == DevicePreference::CPU && p3_opts.lm_head_device == LmHeadDevice::AUTO) {
+        p3_opts.lm_head_device = LmHeadDevice::CPU;
+    }
     p3_opts.shared_gpu_backend = reasoning.get_gpu_backend();
     p3_opts.shared_gpu_label   = reasoning.get_backend_name();
     p3_opts.shared_is_igpu     = reasoning.is_igpu_active();

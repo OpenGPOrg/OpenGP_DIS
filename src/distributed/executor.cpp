@@ -389,6 +389,9 @@ void DistributedExecutor::handle_assign_stage(const JsonValue & msg) {
               << " prev=" << st.prev_node_id
               << " next=" << st.next_node_id << "\n";
 
+    // Release any previous RespondingEngine before ReasoningEngine::initialize() frees a borrowed GPU backend
+    responding_.cleanup();
+
     reasoner::ReasoningOptions r_opts;
     r_opts.device                   = parse_device_pref(cfg_.node.device);
     r_opts.gpu_device_id            = cfg_.node.gpu_id;
@@ -415,9 +418,16 @@ void DistributedExecutor::handle_assign_stage(const JsonValue & msg) {
             return;
         }
         responder::RespondingOptions p3_opts;
-        p3_opts.lm_head_device = parse_lm_head_dev(cfg_.node.lm_head_device);
-        p3_opts.gpu_device_id  = cfg_.node.gpu_id;
-        p3_opts.n_threads      = cfg_.node.threads;
+        p3_opts.lm_head_device     = parse_lm_head_dev(cfg_.node.lm_head_device);
+        if (r_opts.device == reasoner::DevicePreference::CPU &&
+            p3_opts.lm_head_device == responder::LmHeadDevice::AUTO) {
+            p3_opts.lm_head_device = responder::LmHeadDevice::CPU;
+        }
+        p3_opts.gpu_device_id      = cfg_.node.gpu_id;
+        p3_opts.n_threads          = cfg_.node.threads;
+        p3_opts.shared_gpu_backend = reasoning_.get_gpu_backend();
+        p3_opts.shared_gpu_label   = reasoning_.get_backend_name();
+        p3_opts.shared_is_igpu     = reasoning_.is_igpu_active();
         if (!responding_.initialize(st.model_path, perception_, p3_opts)) {
             resp.set("ok", JsonValue::from_bool(false));
             resp.set("error", JsonValue::from_string("RespondingEngine::initialize failed"));
@@ -484,6 +494,7 @@ void DistributedExecutor::handle_unload_stage(const JsonValue & msg) {
             }
             comm_->reset_traffic_stats();
         }
+        responding_.cleanup();
         stage_loaded_ = false;
         if (comm_) comm_->reset_links();
     }

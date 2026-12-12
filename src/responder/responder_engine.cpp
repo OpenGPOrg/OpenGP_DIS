@@ -59,5 +59,13 @@ void RespondingEngine::reset() {
     detokenizer_.reset();
 }
 
+void RespondingEngine::cleanup() {
+    lm_head_.cleanup();
+    detokenizer_.reset();
+    eot_token_ids_.clear();
+    logits_buf_.clear();
+    is_initialized_ = false;
+}
+
 } // namespace responder
 } // namespace opengp
