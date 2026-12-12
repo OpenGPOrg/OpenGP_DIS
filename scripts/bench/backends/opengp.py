@@ -35,6 +35,7 @@ class OpenGPBackend(BenchmarkBackend):
                 reason=f"Binary not found: {binary} (build with: make -C {binary.parent.parent})",
             )
 
+        lm_head_mode = "cpu" if config.device == "cpu" else "auto"
         base_cmd = [
             str(binary),
             "--model", str(config.model),
@@ -43,7 +44,7 @@ class OpenGPBackend(BenchmarkBackend):
             "--kv-precision", config.kv_precision,
             "--temp", "0",
             "--device", config.device,
-            "--lm-head", config.device,
+            "--lm-head", lm_head_mode,
         ]
         if config.threads > 0:
             base_cmd.extend(["--threads", str(config.threads)])
@@ -66,7 +67,7 @@ class OpenGPBackend(BenchmarkBackend):
                 "--kv-precision", config.kv_precision,
                 "--temp", "0",
                 "--device", config.device,
-                "--lm-head", config.device,
+                "--lm-head", lm_head_mode,
             ]
             if config.threads > 0:
                 warmup_cmd.extend(["--threads", str(config.threads)])
