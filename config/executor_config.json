@@ -32,6 +32,13 @@
       "allow_loopback": false,
       "enable_ipv4": true,
       "probe_timeout_ms": 10000
+    },
+    "libp2p": {
+      "listen_addrs": [],
+      "relay_addrs": [],
+      "enable_hole_punching": true,
+      "allow_loopback": false,
+      "enable_ipv4": true
     }
   }
 }

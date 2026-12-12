@@ -1,0 +1,237 @@
+#include "distributed/libp2p_communicator.h"
+#include "libopengp_libp2p.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <set>
+#include <vector>
+
+namespace opengp {
+namespace distributed {
+
+namespace {
+
+std::string join_csv(const std::vector<std::string> & items) {
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += items[i];
+    }
+    return out;
+}
+
+std::string take_go_cstr(char * p) {
+    if (!p) return "";
+    std::string s(p);
+    std::free(p);
+    return s;
+}
+
+} // namespace
+
+Libp2pCommunicator::~Libp2pCommunicator() {
+    close_all();
+}
+
+bool Libp2pCommunicator::ensure_host_started(const CommunicatorConfig & cfg) {
+    if (handle_ >= 0) {
+        return true;
+    }
+    cfg_ = cfg;
+
+    std::string listen_csv = join_csv(cfg_.libp2p.listen_addrs);
+    std::string relay_csv  = join_csv(cfg_.libp2p.relay_addrs);
+
+    int h = opengp_libp2p_init(
+        const_cast<char *>(listen_csv.c_str()),
+        const_cast<char *>(relay_csv.c_str()),
+        cfg_.libp2p.enable_hole_punching ? 1 : 0,
+        cfg_.libp2p.allow_loopback ? 1 : 0,
+        cfg_.libp2p.enable_ipv4 ? 1 : 0);
+    if (h < 0) {
+        std::fprintf(stderr, "[-] Libp2pCommunicator: opengp_libp2p_init failed\n");
+        return false;
+    }
+
+    handle_           = h;
+    self_peer_id_     = take_go_cstr(opengp_libp2p_get_peer_id(handle_));
+    advertised_addrs_ = take_go_cstr(opengp_libp2p_get_addrs(handle_));
+    if (advertised_addrs_.empty()) {
+        std::fprintf(stderr, "[!] Libp2pCommunicator: warning - no non-local multiaddrs gathered (check allow_loopback / relays)\n");
+    }
+    return true;
+}
+
+bool Libp2pCommunicator::pre_register_init(const CommunicatorConfig & cfg) {
+    return ensure_host_started(cfg);
+}
+
+std::string Libp2pCommunicator::advertised_endpoint() const {
+    return advertised_addrs_;
+}
+
+bool Libp2pCommunicator::init(const CommunicatorConfig & cfg, const std::string & self_node_id) {
+    self_node_id_ = self_node_id;
+    return ensure_host_started(cfg);
+}
+
+void Libp2pCommunicator::update_peer_directory(const std::unordered_map<std::string, std::string> & id_to_endpoint) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto & kv : id_to_endpoint) {
+        peer_addrs_[kv.first] = kv.second;
+    }
+}
+
+bool Libp2pCommunicator::prepare_links(const std::string & prev_node_id,
+                                         const std::string & next_node_id,
+                                         const std::string & head_node_id) {
+    if (handle_ < 0) return false;
+
+    std::set<std::string> peers;
+    for (const auto & p : { prev_node_id, next_node_id, head_node_id }) {
+        if (!p.empty() && p != self_node_id_) {
+            peers.insert(p);
+        }
+    }
+
+    for (const std::string & peer_id : peers) {
+        std::string addrs_csv;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (node_to_peer_id_.find(peer_id) != node_to_peer_id_.end()) {
+                continue;
+            }
+            auto it = peer_addrs_.find(peer_id);
+            if (it == peer_addrs_.end() || it->second.empty()) {
+                std::fprintf(stderr, "[-] Libp2pCommunicator: missing multiaddrs for '%s'\n", peer_id.c_str());
+                return false;
+            }
+            addrs_csv = it->second;
+        }
+
+        char remote_pid[256] = {};
+        int timeout_ms = std::max(cfg_.connect_timeout_ms, 10000);
+        if (opengp_libp2p_connect(handle_,
+                                  const_cast<char *>(addrs_csv.c_str()),
+                                  timeout_ms,
+                                  remote_pid,
+                                  static_cast<int>(sizeof(remote_pid))) != 0) {
+            std::fprintf(stderr, "[-] Libp2pCommunicator: failed to connect to '%s'\n", peer_id.c_str());
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        node_to_peer_id_[peer_id] = remote_pid;
+    }
+    return true;
+}
+
+bool Libp2pCommunicator::send_packet(const std::string & peer_node_id, const WireActivationMsg & msg) {
+    if (handle_ < 0) return false;
+
+    std::string remote_pid;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = node_to_peer_id_.find(peer_node_id);
+        if (it == node_to_peer_id_.end()) {
+            std::fprintf(stderr, "[-] Libp2pCommunicator: no connected peer for '%s'\n", peer_node_id.c_str());
+            return false;
+        }
+        remote_pid = it->second;
+    }
+
+    const size_t max_bytes = static_cast<size_t>(cfg_.max_message_mb) * 1024ULL * 1024ULL;
+    std::vector<uint8_t> framed;
+    if (!serialize_wire_msg(msg, max_bytes, framed)) {
+        std::fprintf(stderr, "[-] Libp2pCommunicator: failed to serialize WireActivationMsg\n");
+        return false;
+    }
+
+    int rc = opengp_libp2p_send(handle_,
+                                const_cast<char *>(remote_pid.c_str()),
+                                framed.data(),
+                                static_cast<int>(framed.size()),
+                                cfg_.io_timeout_ms);
+    if (rc != 0) {
+        return false;
+    }
+
+    tx_bytes_.fetch_add(framed.size(), std::memory_order_relaxed);
+    tx_packets_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool Libp2pCommunicator::recv_packet(const std::string & expected_peer_id,
+                                       WireActivationMsg & out_msg,
+                                       int                 timeout_ms) {
+    if (handle_ < 0) return false;
+
+    std::string remote_pid;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = node_to_peer_id_.find(expected_peer_id);
+        if (it == node_to_peer_id_.end()) {
+            return false;
+        }
+        remote_pid = it->second;
+    }
+
+    const size_t max_bytes = static_cast<size_t>(cfg_.max_message_mb) * 1024ULL * 1024ULL + (8ULL * 1024ULL * 1024ULL);
+    const int eff_timeout  = (timeout_ms >= 0) ? timeout_ms : cfg_.io_timeout_ms;
+
+    uint8_t * raw_buf = nullptr;
+    int       raw_len = 0;
+    int rc = opengp_libp2p_recv(handle_,
+                                const_cast<char *>(remote_pid.c_str()),
+                                &raw_buf,
+                                &raw_len,
+                                eff_timeout);
+    if (rc != 0) {
+        return false; // 1 = clean timeout, -1 = error
+    }
+
+    bool ok = deserialize_wire_msg(raw_buf, static_cast<size_t>(raw_len), max_bytes, out_msg);
+    if (raw_buf) std::free(raw_buf);
+    if (ok) {
+        rx_bytes_.fetch_add(static_cast<uint64_t>(raw_len), std::memory_order_relaxed);
+        rx_packets_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return ok;
+}
+
+CommTrafficStats Libp2pCommunicator::get_traffic_stats() const {
+    CommTrafficStats st;
+    st.tx_bytes   = tx_bytes_.load(std::memory_order_relaxed);
+    st.rx_bytes   = rx_bytes_.load(std::memory_order_relaxed);
+    st.tx_packets = tx_packets_.load(std::memory_order_relaxed);
+    st.rx_packets = rx_packets_.load(std::memory_order_relaxed);
+    return st;
+}
+
+void Libp2pCommunicator::reset_traffic_stats() {
+    tx_bytes_.store(0, std::memory_order_relaxed);
+    rx_bytes_.store(0, std::memory_order_relaxed);
+    tx_packets_.store(0, std::memory_order_relaxed);
+    rx_packets_.store(0, std::memory_order_relaxed);
+}
+
+void Libp2pCommunicator::reset_links() {
+    if (handle_ >= 0) {
+        opengp_libp2p_reset_streams(handle_);
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    node_to_peer_id_.clear();
+}
+
+void Libp2pCommunicator::close_all() {
+    reset_links();
+    if (handle_ >= 0) {
+        opengp_libp2p_close(handle_);
+        handle_ = -1;
+    }
+    self_peer_id_.clear();
+    advertised_addrs_.clear();
+}
+
+} // namespace distributed
+} // namespace opengp

@@ -1,6 +1,9 @@
 #include "distributed/communicator.h"
 #include "distributed/tcp_communicator.h"
 #include "distributed/vsi_communicator.h"
+#ifdef OPENGP_HAS_LIBP2P
+#include "distributed/libp2p_communicator.h"
+#endif
 #include "ggml.h"
 
 #include <cstring>
@@ -213,6 +216,14 @@ std::unique_ptr<ICommunicator> create_communicator(const CommunicatorConfig & cf
     }
     if (cfg.transport == "vsi_p2p") {
         return std::make_unique<VsiP2pCommunicator>();
+    }
+    if (cfg.transport == "libp2p") {
+#ifdef OPENGP_HAS_LIBP2P
+        return std::make_unique<Libp2pCommunicator>();
+#else
+        err = "libp2p transport requested, but OpenGP was built without Go/OPENGP_LIBP2P";
+        return nullptr;
+#endif
     }
     err = "Unknown communicator transport: " + cfg.transport;
     return nullptr;

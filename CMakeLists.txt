@@ -87,12 +87,14 @@ add_executable(opengp_server
 target_link_libraries(opengp_server PRIVATE opengp_responder_core Threads::Threads)
 
 # -----------------------------------------------------------------------------
-# 9. Vendored VSI_P2P Core & Distributed Executor CLI (Phase 1 LAN + Phase 2 WAN)
+# 9. Vendored VSI_P2P Core, Optional go-libp2p Bridge & Distributed Executor CLI
 # -----------------------------------------------------------------------------
 add_subdirectory(vendor/vsi_p2p)
 
-find_package(Threads REQUIRED)
-add_library(opengp_distributed_core STATIC
+set(OPENGP_LIBP2P "AUTO" CACHE STRING "Enable go-libp2p transport: AUTO, ON, OFF")
+set_property(CACHE OPENGP_LIBP2P PROPERTY STRINGS AUTO ON OFF)
+
+set(OPENGP_DISTRIBUTED_SOURCES
     src/server/mini_json.cpp
     src/server/http_server.cpp
     src/distributed/config.cpp
@@ -104,7 +106,63 @@ add_library(opengp_distributed_core STATIC
     src/distributed/executor.cpp
 )
 
+set(OPENGP_LIBP2P_ENABLED OFF)
+if (NOT OPENGP_LIBP2P STREQUAL "OFF")
+    find_program(OPENGP_GO_EXECUTABLE go HINTS "$ENV{HOME}/.local/go/bin" /usr/local/go/bin /usr/bin)
+    if (OPENGP_GO_EXECUTABLE)
+        set(OPENGP_LIBP2P_ENABLED ON)
+        message(STATUS "OpenGP: Go found (${OPENGP_GO_EXECUTABLE}) — enabling libp2p transport (QUIC + Circuit Relay v2 + DCUtR)")
+    elseif (OPENGP_LIBP2P STREQUAL "ON")
+        message(FATAL_ERROR "OPENGP_LIBP2P=ON requested, but Go compiler was not found")
+    else ()
+        message(STATUS "OpenGP: Go not found — building without libp2p transport")
+    endif()
+endif()
+
+if (OPENGP_LIBP2P_ENABLED)
+    set(LIBP2P_SO  "${CMAKE_CURRENT_BINARY_DIR}/libopengp_libp2p.so")
+    set(LIBP2P_HDR "${CMAKE_CURRENT_BINARY_DIR}/libopengp_libp2p.h")
+    set(LIBP2P_RELAY_BIN "${CMAKE_CURRENT_BINARY_DIR}/opengp_libp2p_relay")
+
+    add_custom_command(
+        OUTPUT "${LIBP2P_SO}" "${LIBP2P_HDR}"
+        COMMAND "${OPENGP_GO_EXECUTABLE}" build -buildmode=c-shared -o "${LIBP2P_SO}" .
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libp2p_bridge"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libp2p_bridge/go.mod"
+            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libp2p_bridge/bridge.go"
+        COMMENT "Building go-libp2p C-shared bridge (libopengp_libp2p.so)"
+    )
+    add_custom_target(opengp_libp2p_bridge DEPENDS "${LIBP2P_SO}" "${LIBP2P_HDR}")
+
+    add_custom_command(
+        OUTPUT "${LIBP2P_RELAY_BIN}"
+        COMMAND "${OPENGP_GO_EXECUTABLE}" build -o "${LIBP2P_RELAY_BIN}" ./cmd/relay
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libp2p_bridge"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libp2p_bridge/go.mod"
+            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libp2p_bridge/cmd/relay/main.go"
+        COMMENT "Building opengp_libp2p_relay (Circuit Relay v2 server)"
+    )
+    add_custom_target(opengp_libp2p_relay ALL DEPENDS "${LIBP2P_RELAY_BIN}")
+
+    list(APPEND OPENGP_DISTRIBUTED_SOURCES src/distributed/libp2p_communicator.cpp)
+endif()
+
+find_package(Threads REQUIRED)
+add_library(opengp_distributed_core STATIC ${OPENGP_DISTRIBUTED_SOURCES})
+
 target_link_libraries(opengp_distributed_core PUBLIC opengp_responder_core vsi_p2p_core Threads::Threads)
+
+if (OPENGP_LIBP2P_ENABLED)
+    add_dependencies(opengp_distributed_core opengp_libp2p_bridge)
+    target_compile_definitions(opengp_distributed_core PUBLIC OPENGP_HAS_LIBP2P=1)
+    target_include_directories(opengp_distributed_core PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(opengp_distributed_core PUBLIC "${LIBP2P_SO}")
+endif()
 
 add_executable(opengp_executor src/distributed/main_executor.cpp)
 target_link_libraries(opengp_executor PRIVATE opengp_distributed_core)
+if (OPENGP_LIBP2P_ENABLED)
+    set_target_properties(opengp_executor PROPERTIES BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}")
+endif()

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace opengp {
 namespace distributed {
@@ -32,8 +33,16 @@ struct VsiP2pConfig {
     int         probe_timeout_ms = 10000;
 };
 
+struct Libp2pConfig {
+    std::vector<std::string> listen_addrs; // Optional multiaddrs; empty = QUIC+TCP on IPv6 (+IPv4 if enabled)
+    std::vector<std::string> relay_addrs;  // Optional Circuit Relay v2 /p2p/... multiaddrs
+    bool                     enable_hole_punching = true;
+    bool                     allow_loopback       = false;
+    bool                     enable_ipv4          = true;
+};
+
 struct CommunicatorConfig {
-    std::string  transport          = "ipv4_tcp"; // ipv4_tcp | vsi_p2p
+    std::string  transport          = "ipv4_tcp"; // ipv4_tcp | vsi_p2p | libp2p
     std::string  activation_dtype   = "fp16";     // fp16 | fp32
     std::string  final_hidden_dtype = "fp32";     // fp32 | fp16
     std::string  listen_host        = "0.0.0.0";
@@ -44,6 +53,7 @@ struct CommunicatorConfig {
     bool         tcp_nodelay        = true;
     int          max_message_mb     = 64;
     VsiP2pConfig vsi_p2p;
+    Libp2pConfig libp2p;
 };
 
 struct ExecutorConfig {

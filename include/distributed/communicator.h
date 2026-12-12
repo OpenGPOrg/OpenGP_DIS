@@ -80,6 +80,10 @@ class ICommunicator {
 public:
     virtual ~ICommunicator() = default;
 
+    // Optional early host initialization before Coordinator REGISTER (so advertised_endpoint() is known).
+    virtual bool pre_register_init(const CommunicatorConfig & cfg) { (void)cfg; return true; }
+    virtual std::string advertised_endpoint() const { return ""; }
+
     virtual bool init(const CommunicatorConfig & cfg, const std::string & self_node_id) = 0;
 
     virtual void update_peer_directory(const std::unordered_map<std::string, std::string> & id_to_endpoint) = 0;

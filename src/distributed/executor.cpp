@@ -203,6 +203,10 @@ bool DistributedExecutor::init_and_register(const ExecutorConfig & cfg) {
         std::fprintf(stderr, "[-] Executor: %s\n", comm_err.c_str());
         return false;
     }
+    if (!comm_->pre_register_init(cfg_.communicator)) {
+        std::fprintf(stderr, "[-] Executor: communicator pre_register_init failed\n");
+        return false;
+    }
 
     while (!stop_requested_) {
         std::cout << "[Executor] Connecting to Coordinator at " << cfg_.coordinator.ws_url << "...\n";
@@ -231,7 +235,10 @@ bool DistributedExecutor::init_and_register(const ExecutorConfig & cfg) {
         models_arr.push_back(JsonValue::from_string(kv.first));
     }
 
-    std::string ep = cfg_.communicator.advertise_host + ":" + std::to_string(cfg_.communicator.listen_port);
+    std::string ep = comm_->advertised_endpoint();
+    if (ep.empty()) {
+        ep = cfg_.communicator.advertise_host + ":" + std::to_string(cfg_.communicator.listen_port);
+    }
     JsonValue reg = JsonValue::object();
     reg.set("type", JsonValue::from_string("REGISTER"));
     if (!self_node_id_.empty()) {
