@@ -2905,6 +2905,15 @@ struct ggml_cplan ggml_graph_plan(
                         if (node->src[1]->type != vec_dot_type) {
                             cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));
                         }
+#ifdef OPENGP_IQK_KQUANTS
+                        if (node->src[1]->type == GGML_TYPE_F32 && (node->src[1]->ne[0] % 128) == 0 &&
+                            (node->src[0]->type == GGML_TYPE_Q4_0 || node->src[0]->type == GGML_TYPE_Q8_0)) {
+                            const size_t iqk_q8_2 = (size_t)(ggml_nelements(node->src[1]) / 32) * 36;
+                            if (cur < iqk_q8_2) {
+                                cur = iqk_q8_2;
+                            }
+                        }
+#endif
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
@@ -3083,6 +3092,116 @@ struct ggml_cplan ggml_graph_plan(
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+static bool ggml_can_fuse_mul_mat_1tok(const struct ggml_tensor * node) {
+    if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || node->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+        return false;
+    }
+    const struct ggml_tensor * src0 = node->src[0];
+    const struct ggml_tensor * src1 = node->src[1];
+    if (!src0 || !src1 || node->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (node->ne[1] != 1 || node->ne[2] != 1 || node->ne[3] != 1 ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 ||
+        src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+        src0->ne[0] != src1->ne[0] || node->ne[0] != src0->ne[1]) {
+        return false;
+    }
+    if (src0->nb[0] != ggml_type_size(src0->type) ||
+        src1->nb[0] != sizeof(float) ||
+        node->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
+    if (vec_dot_type == GGML_TYPE_F32 ||
+        type_traits_cpu[vec_dot_type].from_float == NULL ||
+        type_traits_cpu[src0->type].nrows != 1) {
+        return false;
+    }
+    if (ggml_tiled_wdata_size(1, (struct ggml_tensor *) node) > 0) {
+        return false;
+    }
+    return true;
+}
+
+static void ggml_compute_forward_mul_mat_1tok_fused(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor ** nodes,
+        int n_nodes) {
+    const struct ggml_tensor * src0_0 = nodes[0]->src[0];
+    const struct ggml_tensor * src1   = nodes[0]->src[1];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const enum ggml_type    vec_dot_type = type_traits_cpu[src0_0->type].vec_dot_type;
+    const ggml_from_float_t from_float   = type_traits_cpu[vec_dot_type].from_float;
+
+    char * wdata       = params->wdata;
+    const int64_t ne10 = src1->ne[0];
+    const size_t  nbw0 = ggml_type_size(vec_dot_type);
+    const int64_t bs   = ggml_blck_size(vec_dot_type);
+
+    assert(params->wsize >= ggml_row_size(vec_dot_type, ne10));
+
+    const int64_t b_start = (ith * (ne10 / bs)) / nth;
+    const int64_t b_end   = ((ith + 1) * (ne10 / bs)) / nth;
+    if (b_end > b_start) {
+        from_float((const float *)((const char *)src1->data + b_start * bs * sizeof(float)),
+                   wdata + b_start * nbw0,
+                   (b_end - b_start) * bs);
+    }
+
+    if (ith == 0) {
+        atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
+    }
+    ggml_barrier(params->threadpool);
+
+    int64_t nr0[4];
+    int64_t nchunk[4];
+    int64_t dr0[4];
+    int64_t total_chunks = 0;
+
+    for (int s = 0; s < n_nodes; ++s) {
+        nr0[s]    = nodes[s]->ne[0];
+        nchunk[s] = (nr0[s] + 63) / 64;
+        if (nchunk[s] < 1) nchunk[s] = 1;
+        dr0[s]    = (nr0[s] + nchunk[s] - 1) / nchunk[s];
+        total_chunks += nchunk[s];
+    }
+
+    if (total_chunks < nth * 4 || ggml_is_numa()) {
+        total_chunks = 0;
+        for (int s = 0; s < n_nodes; ++s) {
+            nchunk[s] = nr0[s] > 1 ? MIN(nr0[s], (int64_t)nth) : 1;
+            dr0[s]    = (nr0[s] + nchunk[s] - 1) / nchunk[s];
+            total_chunks += nchunk[s];
+        }
+    }
+
+    int64_t current_chunk = ith;
+    while (current_chunk < total_chunks) {
+        int64_t rem = current_chunk;
+        for (int s = 0; s < n_nodes; ++s) {
+            if (rem < nchunk[s]) {
+                const int64_t ir0_start = dr0[s] * rem;
+                const int64_t ir0_end   = MIN(ir0_start + dr0[s], nr0[s]);
+                ggml_compute_forward_mul_mat_one_chunk(
+                    params, nodes[s], nodes[s]->src[0]->type, 1, ir0_start, ir0_end, 0, 1);
+                break;
+            }
+            rem -= nchunk[s];
+        }
+        if (nth >= total_chunks) {
+            break;
+        }
+        current_chunk = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed);
+    }
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3113,6 +3232,41 @@ static int ggml_cpu_try_fuse_ops(
             }
         }
     }
+
+#if !defined(__MMA__)
+    if (node->op == GGML_OP_MUL_MAT && ggml_can_fuse_mul_mat_1tok(node)) {
+        struct ggml_tensor * group[4];
+        group[0] = node;
+        int n_group = 1;
+        const struct ggml_tensor * shared_src1  = node->src[1];
+        const enum ggml_type       vec_dot_type = type_traits_cpu[node->src[0]->type].vec_dot_type;
+
+        while (n_group < 4 && (node_n + n_group) < cgraph->n_nodes) {
+            struct ggml_tensor * next = cgraph->nodes[node_n + n_group];
+            if (!ggml_can_fuse_mul_mat_1tok(next) ||
+                next->src[1] != shared_src1 ||
+                type_traits_cpu[next->src[0]->type].vec_dot_type != vec_dot_type) {
+                break;
+            }
+            bool conflict = false;
+            for (int j = 0; j < n_group; ++j) {
+                if (next->data == group[j]->data || next->src[0] == group[j] || next->src[1] == group[j]) {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (conflict) {
+                break;
+            }
+            group[n_group++] = next;
+        }
+
+        if (n_group >= 2) {
+            ggml_compute_forward_mul_mat_1tok_fused(params, group, n_group);
+            return n_group - 1;
+        }
+    }
+#endif
 
     return 0;
 }
