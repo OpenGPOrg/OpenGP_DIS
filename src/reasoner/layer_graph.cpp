@@ -154,9 +154,16 @@ struct ggml_tensor * build_gated_deltanet_block(struct ggml_context * ctx,
     // 1. Pre-SSM RMSNorm
     struct ggml_tensor * cur = rms_norm_weighted(ctx, H_in, w.attn_norm, cfg.rms_norm_eps);
 
-    // 2. Fused QKV & Output Gate Z projections
-    struct ggml_tensor * qkv    = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.attn_qkv), cur);
-    struct ggml_tensor * gate_z = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.attn_gate), cur);
+    // 2. Fused QKV, Output Gate Z, Alpha, and Beta projections (grouped consecutively on `cur`
+    // so CPU shared-src1 MUL_MAT fusion quantizes `cur` once and skips 3 threadpool barriers)
+    struct ggml_tensor * qkv     = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.attn_qkv), cur);
+    struct ggml_tensor * gate_z  = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.attn_gate), cur);
+    struct ggml_tensor * alpha   = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.ssm_alpha), cur);
+    struct ggml_tensor * beta_mm = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.ssm_beta), cur);
+    ggml_build_forward_expand(graph, qkv);
+    ggml_build_forward_expand(graph, gate_z);
+    ggml_build_forward_expand(graph, alpha);
+    ggml_build_forward_expand(graph, beta_mm);
 
     // 3. Causal Conv1D with persistent rolling state [d_conv - 1, qkv_dim]
     struct ggml_tensor * conv_state = recurrent_cache->get_conv_state(layer_idx);
@@ -185,15 +192,13 @@ struct ggml_tensor * build_gated_deltanet_block(struct ggml_context * ctx,
     struct ggml_tensor * V = ggml_reshape_4d(ctx, V_raw, S_v, H_v, n_tokens, 1);
 
     // 5. Log decay `g` and delta update rate `beta`
-    struct ggml_tensor * alpha = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.ssm_alpha), cur);
-    struct ggml_tensor * g     = ggml_mul(
+    struct ggml_tensor * g = ggml_mul(
         ctx,
         ggml_softplus(ctx, ggml_add(ctx, alpha, const_cast<struct ggml_tensor *>(w.ssm_dt_bias))),
         const_cast<struct ggml_tensor *>(w.ssm_a));
     g = ggml_reshape_4d(ctx, g, 1, H_v, n_tokens, 1);
 
-    struct ggml_tensor * beta = ggml_sigmoid(
-        ctx, ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.ssm_beta), cur));
+    struct ggml_tensor * beta = ggml_sigmoid(ctx, beta_mm);
     beta = ggml_reshape_4d(ctx, beta, 1, H_v, n_tokens, 1);
 
     // 6. Gated DeltaNet recurrent kernel + persistent state write-back
@@ -357,12 +362,23 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
             struct ggml_tensor * cur = rms_norm_weighted(ctx, H_cur, w.attn_norm, cfg.rms_norm_eps);
 
             // 2. Q (plus optional fused output gate), K, V linear projections
+            // Expand raw MUL_MAT nodes consecutively so `cur` stays hot in L1/L2 and fuses on CPU
+            struct ggml_tensor * Q_mm = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.wq), cur);
+            struct ggml_tensor * K_mm = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.wk), cur);
+            struct ggml_tensor * V_mm = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.wv), cur);
+            ggml_build_forward_expand(io.graph, Q_mm);
+            ggml_build_forward_expand(io.graph, K_mm);
+            ggml_build_forward_expand(io.graph, V_mm);
+
+            if (w.bq) Q_mm = ggml_add(ctx, Q_mm, const_cast<struct ggml_tensor *>(w.bq));
+            if (w.bk) K_mm = ggml_add(ctx, K_mm, const_cast<struct ggml_tensor *>(w.bk));
+            if (w.bv) V_mm = ggml_add(ctx, V_mm, const_cast<struct ggml_tensor *>(w.bv));
+
             struct ggml_tensor * Q    = nullptr;
             struct ggml_tensor * gate = nullptr;
 
             if (w.kind == LayerKind::GATED_ATTENTION) {
-                struct ggml_tensor * Q_full = linear_proj(ctx, cur, w.wq, w.bq);
-                struct ggml_tensor * Q_3d   = ggml_reshape_3d(ctx, Q_full, 2 * cfg.d_head_k, cfg.n_heads, n_tokens);
+                struct ggml_tensor * Q_3d = ggml_reshape_3d(ctx, Q_mm, 2 * cfg.d_head_k, cfg.n_heads, n_tokens);
                 Q = ggml_cont(ctx, ggml_view_3d(ctx, Q_3d, cfg.d_head_k, cfg.n_heads, n_tokens,
                                                 Q_3d->nb[1], Q_3d->nb[2], 0));
                 struct ggml_tensor * G_3d = ggml_cont(
@@ -371,12 +387,11 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
                                       static_cast<size_t>(cfg.d_head_k) * sizeof(float)));
                 gate = ggml_reshape_2d(ctx, G_3d, static_cast<int64_t>(cfg.d_head_k) * cfg.n_heads, n_tokens);
             } else {
-                Q = ggml_reshape_3d(ctx, linear_proj(ctx, cur, w.wq, w.bq), cfg.d_head_k, cfg.n_heads, n_tokens);
+                Q = ggml_reshape_3d(ctx, Q_mm, cfg.d_head_k, cfg.n_heads, n_tokens);
             }
 
-            struct ggml_tensor * K = ggml_reshape_3d(
-                ctx, linear_proj(ctx, cur, w.wk, w.bk), cfg.d_head_k, cfg.n_kv_heads, n_tokens);
-            struct ggml_tensor * V = linear_proj(ctx, cur, w.wv, w.bv);
+            struct ggml_tensor * K = ggml_reshape_3d(ctx, K_mm, cfg.d_head_k, cfg.n_kv_heads, n_tokens);
+            struct ggml_tensor * V = V_mm;
 
             // 3. Optional per-head QK-Norm
             if (w.attn_q_norm) {
@@ -456,6 +471,8 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
         struct ggml_tensor * ffn_in    = rms_norm_weighted(ctx, H_mid, w.ffn_norm, cfg.rms_norm_eps);
         struct ggml_tensor * gate_proj = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_gate), ffn_in);
         struct ggml_tensor * up_proj   = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_up), ffn_in);
+        ggml_build_forward_expand(io.graph, gate_proj);
+        ggml_build_forward_expand(io.graph, up_proj);
         struct ggml_tensor * ffn_act   = opts.use_swiglu
                                              ? ggml_swiglu_split(ctx, gate_proj, up_proj)
                                              : ggml_mul(ctx, ggml_silu(ctx, gate_proj), up_proj);

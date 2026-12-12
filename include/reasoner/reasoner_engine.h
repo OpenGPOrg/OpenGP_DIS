@@ -108,6 +108,7 @@ public:
 
 private:
     void cleanup();
+    int  active_pad_kv_stride() const;
     void invalidate_decode_cache();
     void reserve_fused_scratch();
 

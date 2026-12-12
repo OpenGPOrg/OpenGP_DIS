@@ -61,6 +61,13 @@ ReasoningEngine::~ReasoningEngine() {
     cleanup();
 }
 
+int ReasoningEngine::active_pad_kv_stride() const {
+    if (!gpu_use_flash_attn_) return 0;
+    if (backend_kind_ == GpuBackendKind::CUDA) return 256;
+    if (backend_kind_ == GpuBackendKind::VULKAN && gpu_use_set_rows_) return 64;
+    return 0;
+}
+
 void ReasoningEngine::invalidate_decode_cache() {
     if (decode_cache_.gctx) {
         ggml_free(decode_cache_.gctx);
@@ -202,7 +209,9 @@ void ReasoningEngine::probe_gpu_fused_ops() {
             fopts.use_swiglu       = try_swiglu;
             fopts.use_set_rows     = try_set_rows;
             fopts.apply_final_norm = false;
-            fopts.pad_kv_stride    = (backend_kind_ == GpuBackendKind::CUDA && try_fa) ? 256 : 0;
+            fopts.pad_kv_stride    = (backend_kind_ == GpuBackendKind::CUDA && try_fa)
+                                         ? 256
+                                         : ((backend_kind_ == GpuBackendKind::VULKAN && try_fa && try_set_rows) ? 64 : 0);
             LayerGraphIO io = build_fused_layers_graph(
                 gctx, config_, probe_layers, weights_.get_rope_freqs(), nullptr, kv_cache_,
                 &recurrent_cache_, n_tok, 0, fopts);
@@ -507,7 +516,7 @@ void ReasoningEngine::reserve_fused_scratch() {
         fopts.use_swiglu       = gpu_use_swiglu_;
         fopts.use_set_rows     = gpu_use_set_rows_;
         fopts.apply_final_norm = apply_final_norm;
-        fopts.pad_kv_stride    = (backend_kind_ == GpuBackendKind::CUDA && gpu_use_flash_attn_) ? 256 : 0;
+        fopts.pad_kv_stride    = active_pad_kv_stride();
 
         LayerGraphIO io = build_fused_layers_graph(
             gctx, config_, resident_layers, weights_.get_rope_freqs(),
@@ -616,7 +625,7 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
     fopts.use_swiglu       = gpu_use_swiglu_;
     fopts.use_set_rows     = gpu_use_set_rows_;
     fopts.apply_final_norm = apply_final_norm;
-    fopts.pad_kv_stride    = (backend_kind_ == GpuBackendKind::CUDA && gpu_use_flash_attn_) ? 256 : 0;
+    fopts.pad_kv_stride    = active_pad_kv_stride();
 
     int desired_n_kv_read = static_cast<int>(n_total);
     if (fopts.use_flash_attn && fopts.pad_kv_stride > 0) {
@@ -627,7 +636,7 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
         }
     }
 
-    // Reuse cached 1-token decode graph when topology & KV read length are invariant (enables CUDA Graphs)
+    // Reuse cached 1-token decode graph when topology & KV read length are invariant (CUDA Graphs / Vulkan)
     const bool can_cache_decode = (n_tokens == 1 && fopts.use_set_rows && fopts.pad_kv_stride > 0);
 
     struct ggml_context * temp_gctx = nullptr;
