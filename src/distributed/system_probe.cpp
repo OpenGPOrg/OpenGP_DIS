@@ -79,8 +79,7 @@ HardwareProfile probe_hardware(reasoner::DevicePreference pref, int gpu_id, int 
     HardwareProfile hp;
     read_linux_meminfo(hp.free_ram_bytes, hp.total_ram_bytes);
 
-    unsigned hc    = std::thread::hardware_concurrency();
-    int      n_cpu = (threads > 0) ? threads : (hc > 0 ? static_cast<int>(hc) : 4);
+    int n_cpu      = (threads > 0) ? threads : reasoner::detect_optimal_cpu_threads();
     hp.cpu_threads = n_cpu;
 
     if (pref != reasoner::DevicePreference::CPU) {

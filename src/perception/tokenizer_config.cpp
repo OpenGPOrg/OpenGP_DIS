@@ -61,6 +61,12 @@ bool TokenizerConfig::parse_from_gguf(const struct gguf_context * gctx) {
         tokenizer_type = TokenizerType::SPM_UNIGRAM;
     }
 
+    add_space_prefix = (tokenizer_type == TokenizerType::SPM_UNIGRAM);
+    int64_t sp_key = gguf_find_key(gctx, "tokenizer.ggml.add_space_prefix");
+    if (sp_key >= 0) {
+        add_space_prefix = gguf_get_val_bool(gctx, sp_key);
+    }
+
     // 7. Dynamic EOT / Stop Condition Detection (Model-Agnostic, Zero Hardcoding)
     eot_token_ids.clear();
     if (eos_token_id >= 0) {

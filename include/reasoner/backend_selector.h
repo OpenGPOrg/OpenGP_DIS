@@ -35,6 +35,10 @@ struct GpuBackendSelection {
 //
 // Never throws. Any Vulkan loader/driver/device/smoke-test/benchmark rejection is recorded
 // in fail_reason so callers can log and seamlessly fall back to CPU.
+// Detect optimal default CPU thread count for GGML matmul/matvec (physical cores on
+// hyperthreaded CPUs to avoid SIMD/barrier oversubscription, falling back to logical CPUs).
+int detect_optimal_cpu_threads();
+
 GpuBackendSelection select_gpu_backend(int  gpu_device_id   = -1,
                                        int  cpu_threads     = 0,
                                        bool allow_slow_igpu = false);

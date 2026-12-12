@@ -39,8 +39,15 @@ void LmHead::cleanup() {
         gpu_ctx_ = nullptr;
     }
     if (backend_) {
-        ggml_backend_free(backend_);
+        if (owns_backend_) {
+            ggml_backend_free(backend_);
+        }
         backend_ = nullptr;
+    }
+    owns_backend_ = true;
+    if (cpu_threadpool_) {
+        ggml_threadpool_free(cpu_threadpool_);
+        cpu_threadpool_ = nullptr;
     }
     if (host_ctx_) {
         ggml_free(host_ctx_);
@@ -55,18 +62,24 @@ void LmHead::cleanup() {
         close(fd_);
         fd_ = -1;
     }
-    host_w_   = nullptr;
-    active_w_ = nullptr;
-    in_vec_   = nullptr;
-    out_vec_  = nullptr;
-    graph_    = nullptr;
-    is_gpu_   = false;
+    host_w_       = nullptr;
+    active_w_     = nullptr;
+    in_vec_       = nullptr;
+    out_vec_      = nullptr;
+    graph_        = nullptr;
+    argmax_out_   = nullptr;
+    argmax_graph_ = nullptr;
+    active_graph_ = ActiveGraph::NONE;
+    is_gpu_       = false;
 }
 
 bool LmHead::init(const std::string & gguf_filepath,
                   LmHeadDevice        device_pref,
                   int                 gpu_device_id,
-                  int                 n_threads) {
+                  int                 n_threads,
+                  ggml_backend_t      shared_gpu_backend,
+                  const std::string & shared_gpu_label,
+                  bool                shared_is_igpu) {
     cleanup();
 
     struct gguf_init_params params = { /*no_alloc=*/true, &host_ctx_ };
@@ -139,7 +152,25 @@ bool LmHead::init(const std::string & gguf_filepath,
         using reasoner::GpuBackendSelection;
 
         const bool allow_slow_igpu = (device_pref == LmHeadDevice::GPU);
-        GpuBackendSelection sel = reasoner::select_gpu_backend(gpu_device_id, n_threads, allow_slow_igpu);
+        GpuBackendSelection sel;
+        bool borrowed_gpu = false;
+        if (shared_gpu_backend && (allow_slow_igpu || !shared_is_igpu)) {
+            sel.backend = shared_gpu_backend;
+            sel.is_igpu = shared_is_igpu;
+            sel.label   = shared_gpu_label.empty() ? "Shared GPU" : (shared_gpu_label + " [shared]");
+            const char * bname = ggml_backend_name(shared_gpu_backend);
+            if (bname && std::string(bname).find("Vulkan") != std::string::npos) {
+                sel.kind = GpuBackendKind::VULKAN;
+            } else if (bname && std::string(bname).find("CUDA") != std::string::npos) {
+                sel.kind = GpuBackendKind::CUDA;
+            } else if (bname && std::string(bname).find("Metal") != std::string::npos) {
+                sel.kind = GpuBackendKind::METAL;
+            }
+            borrowed_gpu = true;
+        } else {
+            sel = reasoner::select_gpu_backend(gpu_device_id, n_threads, allow_slow_igpu);
+        }
+
         if (sel.backend) {
             bool fits_budget = (device_pref == LmHeadDevice::GPU);
             if (device_pref == LmHeadDevice::AUTO) {
@@ -192,6 +223,7 @@ bool LmHead::init(const std::string & gguf_filepath,
                             ggml_backend_tensor_set(active_w_, host_w_->data, 0, weight_bytes_);
 
                             backend_      = sel.backend;
+                            owns_backend_ = !borrowed_gpu;
                             backend_name_ = sel.label;
                             is_gpu_       = true;
                             uploaded      = true;
@@ -215,7 +247,9 @@ bool LmHead::init(const std::string & gguf_filepath,
                         gpu_ctx_ = nullptr;
                     }
                     active_w_ = nullptr;
-                    ggml_backend_free(sel.backend);
+                    if (!borrowed_gpu) {
+                        ggml_backend_free(sel.backend);
+                    }
                     if (device_pref == LmHeadDevice::GPU) {
                         std::fprintf(stderr, "[-] LmHead: GPU placement failed (%s)\n", upload_err.c_str());
                         cleanup();
@@ -226,7 +260,9 @@ bool LmHead::init(const std::string & gguf_filepath,
                     }
                 }
             } else {
-                ggml_backend_free(sel.backend);
+                if (!borrowed_gpu) {
+                    ggml_backend_free(sel.backend);
+                }
             }
         } else if (device_pref == LmHeadDevice::GPU) {
             const char * reason = sel.fail_reason.empty()
@@ -246,17 +282,24 @@ bool LmHead::init(const std::string & gguf_filepath,
             cleanup();
             return false;
         }
-        int hw_threads = static_cast<int>(std::thread::hardware_concurrency());
-        int threads    = (n_threads > 0) ? n_threads : std::max(1, hw_threads);
+        int threads = (n_threads > 0) ? n_threads : reasoner::detect_optimal_cpu_threads();
         ggml_backend_cpu_set_n_threads(backend_, threads);
+        {
+            struct ggml_threadpool_params tp_params = ggml_threadpool_params_default(threads);
+            tp_params.poll                          = 0; // Sleep on condvar between graph computes (no cross-pool spin contention)
+            cpu_threadpool_                         = ggml_threadpool_new(&tp_params);
+            if (cpu_threadpool_) {
+                ggml_backend_cpu_set_threadpool(backend_, cpu_threadpool_);
+            }
+        }
 
         active_w_     = host_w_;
         is_gpu_       = false;
         backend_name_ = "CPU mmap (" + std::to_string(threads) + " threads)";
     }
 
-    // Build reusable 1-vector unembedding graph once
-    const size_t ctx_bytes = ggml_tensor_overhead() * 8 + ggml_graph_overhead();
+    // Build reusable 1-vector unembedding graph (+ optional on-device greedy argmax graph) once
+    const size_t ctx_bytes = ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2;
     graph_ctx_ = ggml_init({ ctx_bytes, nullptr, true });
     if (!graph_ctx_) {
         cleanup();
@@ -272,12 +315,21 @@ bool LmHead::init(const std::string & gguf_filepath,
     graph_ = ggml_new_graph(graph_ctx_);
     ggml_build_forward_expand(graph_, out_vec_);
 
+    struct ggml_tensor * argmax_node = ggml_argmax(graph_ctx_, out_vec_);
+    if (argmax_node && ggml_backend_supports_op(backend_, argmax_node)) {
+        argmax_out_ = argmax_node;
+        ggml_set_output(argmax_out_);
+        argmax_graph_ = ggml_new_graph(graph_ctx_);
+        ggml_build_forward_expand(argmax_graph_, argmax_out_);
+    }
+
     gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
     if (!gallocr_ || !ggml_gallocr_alloc_graph(gallocr_, graph_)) {
         std::fprintf(stderr, "[-] LmHead: Failed to allocate projection graph\n");
         cleanup();
         return false;
     }
+    active_graph_ = ActiveGraph::LOGITS;
 
     return true;
 }
@@ -286,13 +338,17 @@ bool LmHead::project(const float * hidden_vec, std::vector<float> & out_logits) 
     if (!backend_ || !graph_ || !hidden_vec) return false;
 
     try {
-        ggml_backend_tensor_set(in_vec_, hidden_vec, 0, d_model_ * sizeof(float));
-        if (ggml_backend_graph_compute(backend_, graph_) != GGML_STATUS_SUCCESS) {
+        if (active_graph_ != ActiveGraph::LOGITS) {
+            if (!ggml_gallocr_alloc_graph(gallocr_, graph_)) return false;
+            active_graph_ = ActiveGraph::LOGITS;
+        }
+        out_logits.resize(vocab_size_);
+        ggml_backend_tensor_set_async(backend_, in_vec_, hidden_vec, 0, d_model_ * sizeof(float));
+        if (ggml_backend_graph_compute_async(backend_, graph_) != GGML_STATUS_SUCCESS) {
             return false;
         }
-
-        out_logits.resize(vocab_size_);
-        ggml_backend_tensor_get(out_vec_, out_logits.data(), 0, vocab_size_ * sizeof(float));
+        ggml_backend_tensor_get_async(backend_, out_vec_, out_logits.data(), 0, vocab_size_ * sizeof(float));
+        ggml_backend_synchronize(backend_);
         return true;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "[-] LmHead: Backend exception during projection: %s\n", e.what());
@@ -300,6 +356,31 @@ bool LmHead::project(const float * hidden_vec, std::vector<float> & out_logits) 
     } catch (...) {
         std::fprintf(stderr, "[-] LmHead: Unknown backend exception during projection\n");
         return false;
+    }
+}
+
+int32_t LmHead::project_argmax(const float * hidden_vec) {
+    if (!backend_ || !argmax_graph_ || !argmax_out_ || !hidden_vec) return -1;
+
+    try {
+        if (active_graph_ != ActiveGraph::ARGMAX) {
+            if (!ggml_gallocr_alloc_graph(gallocr_, argmax_graph_)) return -1;
+            active_graph_ = ActiveGraph::ARGMAX;
+        }
+        int32_t best_id = -1;
+        ggml_backend_tensor_set_async(backend_, in_vec_, hidden_vec, 0, d_model_ * sizeof(float));
+        if (ggml_backend_graph_compute_async(backend_, argmax_graph_) != GGML_STATUS_SUCCESS) {
+            return -1;
+        }
+        ggml_backend_tensor_get_async(backend_, argmax_out_, &best_id, 0, sizeof(int32_t));
+        ggml_backend_synchronize(backend_);
+        return best_id;
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "[-] LmHead: Backend exception during argmax: %s\n", e.what());
+        return -1;
+    } catch (...) {
+        std::fprintf(stderr, "[-] LmHead: Unknown backend exception during argmax\n");
+        return -1;
     }
 }
 

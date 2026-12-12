@@ -67,20 +67,47 @@ bool BpeEngine::load_from_gguf(const struct gguf_context * gctx, const Tokenizer
     type_ = config.tokenizer_type;
     vocab_map_.clear();
     id_to_vocab_.clear();
+    token_scores_.clear();
+    special_tokens_.clear();
     merges_map_.clear();
 
-    // 1. Load vocabulary entries
-    int64_t tokens_key = gguf_find_key(gctx, "tokenizer.ggml.tokens");
+    // 1. Load vocabulary entries (+ optional token scores & control-token tags for SPM)
+    int64_t tokens_key  = gguf_find_key(gctx, "tokenizer.ggml.tokens");
     if (tokens_key < 0) return false;
+
+    int64_t scores_key  = gguf_find_key(gctx, "tokenizer.ggml.scores");
+    const float * scores_arr = (scores_key >= 0) ? (const float *)gguf_get_arr_data(gctx, scores_key) : nullptr;
+    const size_t  n_scores   = (scores_key >= 0) ? gguf_get_arr_n(gctx, scores_key) : 0;
+
+    int64_t toktype_key = gguf_find_key(gctx, "tokenizer.ggml.token_type");
+    const int32_t * tok_types = (toktype_key >= 0) ? (const int32_t *)gguf_get_arr_data(gctx, toktype_key) : nullptr;
+    const size_t    n_types   = (toktype_key >= 0) ? gguf_get_arr_n(gctx, toktype_key) : 0;
 
     int n_tokens = (int)gguf_get_arr_n(gctx, tokens_key);
     id_to_vocab_.resize(n_tokens);
+    token_scores_.assign(n_tokens, 0.0f);
 
     for (int i = 0; i < n_tokens; ++i) {
         std::string piece = gguf_get_arr_str(gctx, tokens_key, i);
         id_to_vocab_[i] = piece;
         vocab_map_[piece] = i;
+        if (scores_arr && static_cast<size_t>(i) < n_scores) {
+            token_scores_[i] = scores_arr[i];
+        } else {
+            token_scores_[i] = -static_cast<float>(i);
+        }
+        // Track CONTROL (3) and USER_DEFINED (4) special strings (len >= 2, excluding <0x..> byte tokens)
+        if (tok_types && static_cast<size_t>(i) < n_types && (tok_types[i] == 3 || tok_types[i] == 4)) {
+            const bool is_hex_byte = (piece.size() == 6 && piece.compare(0, 3, "<0x") == 0 && piece[5] == '>');
+            if (piece.size() >= 2 && !is_hex_byte) {
+                special_tokens_.emplace_back(piece, i);
+            }
+        }
     }
+
+    // Match longer special tokens first (e.g. "<|end_of_text|>" before "<|")
+    std::sort(special_tokens_.begin(), special_tokens_.end(),
+              [](const auto & a, const auto & b) { return a.first.size() > b.first.size(); });
 
     // 2. Load merge rules
     int64_t merges_key = gguf_find_key(gctx, "tokenizer.ggml.merges");
@@ -260,6 +287,189 @@ std::vector<int32_t> BpeEngine::tokenize_chunks(const std::vector<std::string> &
         bpe_tournament(chunk, all_ids);
     }
     return all_ids;
+}
+
+namespace {
+
+static size_t spm_utf8_len(char c) {
+    const uint8_t b = static_cast<uint8_t>(c);
+    if ((b & 0x80) == 0x00) return 1;
+    if ((b & 0xE0) == 0xC0) return 2;
+    if ((b & 0xF0) == 0xE0) return 3;
+    if ((b & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+struct SpmSymbol {
+    const char * text;
+    size_t       n;
+    int          prev;
+    int          next;
+};
+
+struct SpmBigram {
+    int    left;
+    int    right;
+    float  score;
+    size_t size;
+
+    // Max-heap by score; tie-break left-to-right (smaller left index first)
+    bool operator<(const SpmBigram & other) const {
+        if (score != other.score) return score < other.score;
+        return left > other.left;
+    }
+};
+
+} // namespace
+
+void BpeEngine::spm_tokenize_segment(const std::string & escaped_text, std::vector<int32_t> & out_ids) const {
+    if (escaped_text.empty()) return;
+
+    std::vector<SpmSymbol> symbols;
+    symbols.reserve(escaped_text.size());
+
+    int index = 0;
+    size_t offs = 0;
+    while (offs < escaped_text.size()) {
+        const size_t len = std::min(spm_utf8_len(escaped_text[offs]), escaped_text.size() - offs);
+        SpmSymbol sym;
+        sym.text = escaped_text.c_str() + offs;
+        sym.n    = len;
+        offs    += len;
+        sym.prev = index - 1;
+        sym.next = (offs == escaped_text.size()) ? -1 : (index + 1);
+        symbols.push_back(sym);
+        ++index;
+    }
+
+    std::priority_queue<SpmBigram> work_queue;
+    std::unordered_map<std::string, std::pair<int, int>> rev_merge;
+
+    auto try_add_bigram = [&](int left, int right) {
+        if (left < 0 || right < 0) return;
+        std::string merged(symbols[left].text, symbols[left].n + symbols[right].n);
+        auto it = vocab_map_.find(merged);
+        if (it == vocab_map_.end()) return;
+        const int32_t tid = it->second;
+        if (tid < 0 || static_cast<size_t>(tid) >= token_scores_.size()) return;
+        work_queue.push({ left, right, token_scores_[tid], merged.size() });
+        rev_merge[std::move(merged)] = { left, right };
+    };
+
+    for (int i = 1; i < static_cast<int>(symbols.size()); ++i) {
+        try_add_bigram(i - 1, i);
+    }
+
+    while (!work_queue.empty()) {
+        SpmBigram bg = work_queue.top();
+        work_queue.pop();
+
+        SpmSymbol & lsym = symbols[bg.left];
+        SpmSymbol & rsym = symbols[bg.right];
+        if (lsym.n == 0 || rsym.n == 0 || lsym.n + rsym.n != bg.size) {
+            continue;
+        }
+
+        lsym.n += rsym.n;
+        rsym.n  = 0;
+        lsym.next = rsym.next;
+        if (rsym.next >= 0) {
+            symbols[rsym.next].prev = bg.left;
+        }
+
+        try_add_bigram(lsym.prev, bg.left);
+        try_add_bigram(bg.left, lsym.next);
+    }
+
+    auto emit_byte = [&](uint8_t b) {
+        char hex_buf[16];
+        std::snprintf(hex_buf, sizeof(hex_buf), "<0x%02X>", b);
+        auto it_hex = vocab_map_.find(hex_buf);
+        if (it_hex != vocab_map_.end()) {
+            out_ids.push_back(it_hex->second);
+        }
+    };
+
+    for (int i = 0; i != -1; i = symbols[i].next) {
+        std::vector<const SpmSymbol *> todo = { &symbols[i] };
+        while (!todo.empty()) {
+            const SpmSymbol & cur = *todo.back();
+            todo.pop_back();
+
+            std::string piece(cur.text, cur.n);
+            auto it = vocab_map_.find(piece);
+            if (it != vocab_map_.end()) {
+                out_ids.push_back(it->second);
+                continue;
+            }
+            auto rm = rev_merge.find(piece);
+            if (rm != rev_merge.end()) {
+                todo.push_back(&symbols[rm->second.second]);
+                todo.push_back(&symbols[rm->second.first]);
+                continue;
+            }
+            for (size_t j = 0; j < cur.n; ++j) {
+                emit_byte(static_cast<uint8_t>(cur.text[j]));
+            }
+        }
+    }
+}
+
+std::vector<int32_t> BpeEngine::tokenize_spm(const std::string & text, bool add_space_prefix) const {
+    std::vector<int32_t> out_ids;
+    if (text.empty()) return out_ids;
+
+    static const std::string kSpmSpace = "\xE2\x96\x81"; // U+2581 '▁'
+
+    auto flush_raw = [&](const std::string & raw, bool prepend_space) {
+        if (raw.empty()) return;
+        std::string escaped;
+        escaped.reserve(raw.size() + 16);
+        if (prepend_space && raw[0] != ' ') {
+            escaped += kSpmSpace;
+        }
+        for (char c : raw) {
+            if (c == ' ') {
+                escaped += kSpmSpace;
+            } else {
+                escaped.push_back(c);
+            }
+        }
+        spm_tokenize_segment(escaped, out_ids);
+    };
+
+    bool prepend_next = add_space_prefix;
+    size_t pos = 0;
+    size_t seg_start = 0;
+
+    while (pos < text.size()) {
+        int32_t matched_id = -1;
+        size_t  matched_len = 0;
+        for (const auto & sp : special_tokens_) {
+            if (pos + sp.first.size() <= text.size() &&
+                text.compare(pos, sp.first.size(), sp.first) == 0) {
+                matched_id  = sp.second;
+                matched_len = sp.first.size();
+                break;
+            }
+        }
+        if (matched_id >= 0) {
+            if (pos > seg_start) {
+                flush_raw(text.substr(seg_start, pos - seg_start), prepend_next);
+            }
+            out_ids.push_back(matched_id);
+            pos += matched_len;
+            seg_start = pos;
+            prepend_next = add_space_prefix;
+        } else {
+            ++pos;
+        }
+    }
+    if (seg_start < text.size()) {
+        flush_raw(text.substr(seg_start), prepend_next);
+    }
+
+    return out_ids;
 }
 
 } // namespace perception

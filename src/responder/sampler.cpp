@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
-#include <unordered_set>
 
 namespace opengp {
 namespace responder {
@@ -32,16 +31,20 @@ int32_t Sampler::sample(std::vector<float> & logits, const std::vector<int32_t> 
         const size_t start = (recent_tokens.size() > config_.repeat_last_n)
                                  ? (recent_tokens.size() - config_.repeat_last_n)
                                  : 0;
-        std::unordered_set<int32_t> seen;
-        seen.reserve(recent_tokens.size() - start);
+        seen_recent_.clear();
         for (size_t i = start; i < recent_tokens.size(); ++i) {
             int32_t tid = recent_tokens[i];
-            if (tid >= 0 && tid < vocab_size && seen.insert(tid).second) {
-                if (logits[tid] <= 0.0f) {
-                    logits[tid] *= config_.repeat_penalty;
-                } else {
-                    logits[tid] /= config_.repeat_penalty;
-                }
+            if (tid >= 0 && tid < vocab_size) {
+                seen_recent_.push_back(tid);
+            }
+        }
+        std::sort(seen_recent_.begin(), seen_recent_.end());
+        seen_recent_.erase(std::unique(seen_recent_.begin(), seen_recent_.end()), seen_recent_.end());
+        for (int32_t tid : seen_recent_) {
+            if (logits[tid] <= 0.0f) {
+                logits[tid] *= config_.repeat_penalty;
+            } else {
+                logits[tid] /= config_.repeat_penalty;
             }
         }
     }
@@ -54,42 +57,42 @@ int32_t Sampler::sample(std::vector<float> & logits, const std::vector<int32_t> 
 
     // 3. Temperature scaling + Top-K candidate selection
     const float inv_temp = 1.0f / config_.temperature;
-    std::vector<std::pair<float, int32_t>> candidates(vocab_size);
+    candidates_.resize(static_cast<size_t>(vocab_size));
     for (int32_t i = 0; i < vocab_size; ++i) {
-        candidates[i] = { logits[i] * inv_temp, i };
+        candidates_[static_cast<size_t>(i)] = { logits[i] * inv_temp, i };
     }
 
-    size_t n_cand = candidates.size();
+    size_t n_cand = candidates_.size();
     if (config_.top_k > 0 && static_cast<size_t>(config_.top_k) < n_cand) {
         n_cand = static_cast<size_t>(config_.top_k);
-        std::partial_sort(candidates.begin(), candidates.begin() + n_cand, candidates.end(),
+        std::partial_sort(candidates_.begin(), candidates_.begin() + n_cand, candidates_.end(),
                           [](const auto & a, const auto & b) { return a.first > b.first; });
-        candidates.resize(n_cand);
+        candidates_.resize(n_cand);
     } else {
-        std::sort(candidates.begin(), candidates.end(),
+        std::sort(candidates_.begin(), candidates_.end(),
                   [](const auto & a, const auto & b) { return a.first > b.first; });
     }
 
     // 4. Numerically stable Softmax over candidates
-    const float max_logit = candidates[0].first;
-    std::vector<float> probs(n_cand);
+    const float max_logit = candidates_[0].first;
+    probs_.resize(n_cand);
     double sum_exp = 0.0;
     for (size_t i = 0; i < n_cand; ++i) {
-        float w = std::exp(candidates[i].first - max_logit);
-        probs[i] = w;
+        float w = std::exp(candidates_[i].first - max_logit);
+        probs_[i] = w;
         sum_exp += w;
     }
     const float inv_sum = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 1.0f;
     for (size_t i = 0; i < n_cand; ++i) {
-        probs[i] *= inv_sum;
+        probs_[i] *= inv_sum;
     }
 
     // 5. Min-P filter: keep tokens >= min_p * p_max
     size_t keep = n_cand;
     if (config_.min_p > 0.0f) {
-        const float threshold = config_.min_p * probs[0];
+        const float threshold = config_.min_p * probs_[0];
         keep = 1;
-        while (keep < n_cand && probs[keep] >= threshold) {
+        while (keep < n_cand && probs_[keep] >= threshold) {
             keep++;
         }
     }
@@ -99,7 +102,7 @@ int32_t Sampler::sample(std::vector<float> & logits, const std::vector<int32_t> 
         float cum = 0.0f;
         size_t nucleus = 0;
         for (size_t i = 0; i < keep; ++i) {
-            cum += probs[i];
+            cum += probs_[i];
             nucleus = i + 1;
             if (cum >= config_.top_p) {
                 break;
@@ -111,19 +114,19 @@ int32_t Sampler::sample(std::vector<float> & logits, const std::vector<int32_t> 
     // 7. Multinomial draw from surviving distribution
     double final_sum = 0.0;
     for (size_t i = 0; i < keep; ++i) {
-        final_sum += probs[i];
+        final_sum += probs_[i];
     }
 
     std::uniform_real_distribution<double> dist(0.0, final_sum);
     const double u = dist(rng_);
     double acc = 0.0;
     for (size_t i = 0; i < keep; ++i) {
-        acc += probs[i];
+        acc += probs_[i];
         if (u <= acc) {
-            return candidates[i].second;
+            return candidates_[i].second;
         }
     }
-    return candidates[keep - 1].second;
+    return candidates_[keep - 1].second;
 }
 
 } // namespace responder

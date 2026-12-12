@@ -31,14 +31,17 @@ bool parse_spm_hex_byte(const std::string & piece, uint8_t & out_byte) {
 
 void Detokenizer::init(const perception::TokenizerConfig & config,
                        const perception::BpeEngine &       bpe) {
-    type_            = config.tokenizer_type;
-    bpe_             = &bpe;
-    unicode_to_byte_ = bpe.unicode_to_byte();
+    type_             = config.tokenizer_type;
+    add_space_prefix_ = config.add_space_prefix;
+    first_token_      = true;
+    bpe_              = &bpe;
+    unicode_to_byte_  = bpe.unicode_to_byte();
     pending_bytes_.clear();
 }
 
 void Detokenizer::reset() {
     pending_bytes_.clear();
+    first_token_ = true;
 }
 
 void Detokenizer::decode_piece_bytes(const std::string & piece, std::vector<uint8_t> & out_bytes) const {
@@ -90,8 +93,17 @@ void Detokenizer::decode_piece_bytes(const std::string & piece, std::vector<uint
 std::string Detokenizer::push_token(int32_t token_id) {
     if (!bpe_) return "";
 
+    const size_t prev_pending = pending_bytes_.size();
     std::string piece = bpe_->id_to_token(token_id);
     decode_piece_bytes(piece, pending_bytes_);
+    if (first_token_ && pending_bytes_.size() > prev_pending) {
+        first_token_ = false;
+        if (type_ == perception::TokenizerType::SPM_UNIGRAM &&
+            add_space_prefix_ &&
+            pending_bytes_[prev_pending] == static_cast<uint8_t>(' ')) {
+            pending_bytes_.erase(pending_bytes_.begin() + prev_pending);
+        }
+    }
 
     // Flush only complete valid UTF-8 codepoints; retain trailing partial multi-byte prefixes
     std::string ready;

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace opengp {
@@ -31,6 +32,11 @@ public:
 private:
     SamplerConfig config_;
     std::mt19937  rng_;
+
+    // Reusable scratch buffers to avoid per-token heap allocations
+    std::vector<int32_t>                   seen_recent_;
+    std::vector<std::pair<float, int32_t>> candidates_;
+    std::vector<float>                     probs_;
 };
 
 } // namespace responder

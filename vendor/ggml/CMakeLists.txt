@@ -4,8 +4,9 @@ project(vendor_ggml LANGUAGES C CXX)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 
-option(OPENGP_CUDA  "Enable CUDA GPU backend if CUDA Toolkit is available" ON)
-option(OPENGP_METAL "Enable Apple Metal GPU backend on macOS" ON)
+option(OPENGP_CUDA        "Enable CUDA GPU backend if CUDA Toolkit is available" ON)
+option(OPENGP_METAL       "Enable Apple Metal GPU backend on macOS" ON)
+option(OPENGP_IQK_KQUANTS "Enable trimmed IQK AVX2 tiled CPU prefill GEMM kernels" ON)
 set(OPENGP_VULKAN "AUTO" CACHE STRING "Vulkan GPU backend: AUTO (enabled when CUDA/Metal absent and Vulkan SDK + glslc found), ON, OFF")
 set_property(CACHE OPENGP_VULKAN PROPERTY STRINGS AUTO ON OFF)
 
@@ -33,6 +34,7 @@ set(GGML_CPU_BACKEND_SOURCES
     src/ggml-cpu/unary-ops.cpp
     src/ggml-cpu/vec.cpp
     src/ggml-cpu/ops.cpp
+    src/ggml-cpu/llamafile/sgemm.cpp
 )
 
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i.86)$")
@@ -44,6 +46,12 @@ elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64|arm.*)$")
     list(APPEND GGML_CPU_BACKEND_SOURCES
         src/ggml-cpu/arch/arm/quants.c
         src/ggml-cpu/arch/arm/repack.cpp
+    )
+endif()
+
+if (OPENGP_IQK_KQUANTS)
+    list(APPEND GGML_CPU_BACKEND_SOURCES
+        src/ggml-cpu/iqk/opengp_iqk_gemm.cpp
     )
 endif()
 
@@ -62,6 +70,12 @@ add_library(ggml STATIC
 
 if (NOT MSVC)
     set_source_files_properties(${GGML_CPU_BACKEND_SOURCES} PROPERTIES COMPILE_FLAGS "-march=native")
+endif()
+
+# Enable cache-tiled multi-column CPU GEMM (llamafile sgemm) for zero-copy mmap prefill acceleration
+target_compile_definitions(ggml PRIVATE GGML_USE_LLAMAFILE)
+if (OPENGP_IQK_KQUANTS)
+    target_compile_definitions(ggml PRIVATE OPENGP_IQK_KQUANTS)
 endif()
 
 target_include_directories(ggml PUBLIC
@@ -107,6 +121,8 @@ if (OPENGP_CUDA AND CUDAToolkit_FOUND)
         ${SRCS_MMQ}
         ${SRCS_MMF}
         src/ggml-cuda/template-instances/fattn-vec-instance-f16-f16.cu
+        src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-q8_0.cu
+        src/ggml-cuda/template-instances/fattn-vec-instance-q4_0-q4_0.cu
     )
 
     add_library(ggml-cuda STATIC ${GGML_SOURCES_CUDA})
@@ -117,12 +133,17 @@ if (OPENGP_CUDA AND CUDAToolkit_FOUND)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ggml-cuda
     )
 
-    # Configure FlashAttention KV combinations (default f16-f16; defines required by fattn.cu)
+    # Enable CUDA Graph capture/replay for invariant decode graphs (overridable via GGML_CUDA_DISABLE_GRAPHS=1)
+    target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_USE_GRAPHS)
+
+    # Configure FlashAttention KV combinations (f16, q8_0, q4_0; defines required by fattn.cu)
     set(FA_TYPES q4_0 q4_1 q5_0 q5_1 q8_0 bf16 f16 f8_e4m3)
-    target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_FA_QUANTS="f16-f16")
+    target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_FA_QUANTS="f16-f16,q8_0-q8_0,q4_0-q4_0")
     foreach (TYPE_V IN LISTS FA_TYPES)
         foreach (TYPE_K IN LISTS FA_TYPES)
-            if ("${TYPE_K}-${TYPE_V}" STREQUAL "f16-f16")
+            if ("${TYPE_K}-${TYPE_V}" STREQUAL "f16-f16" OR
+                "${TYPE_K}-${TYPE_V}" STREQUAL "q8_0-q8_0" OR
+                "${TYPE_K}-${TYPE_V}" STREQUAL "q4_0-q4_0")
                 set(COMPILED 1)
             else()
                 set(COMPILED 0)
