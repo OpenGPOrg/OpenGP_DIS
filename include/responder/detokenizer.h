@@ -31,6 +31,8 @@ private:
     void decode_piece_bytes(const std::string & piece, std::vector<uint8_t> & out_bytes) const;
 
     perception::TokenizerType type_ = perception::TokenizerType::BPE;
+    bool add_space_prefix_ = false;
+    bool first_token_      = true;
     const perception::BpeEngine * bpe_ = nullptr;
     std::unordered_map<std::string, uint8_t> unicode_to_byte_;
 

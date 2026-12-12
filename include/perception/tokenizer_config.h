@@ -30,6 +30,7 @@ struct TokenizerConfig {
 
     uint32_t vocab_size = 0;
     uint32_t n_merges = 0;
+    bool     add_space_prefix = true;
 
     // Load and populate dynamically from any arbitrary GGUF context
     bool parse_from_gguf(const struct gguf_context * gctx);

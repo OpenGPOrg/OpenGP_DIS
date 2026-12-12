@@ -19,8 +19,11 @@ public:
     // Load vocabulary, merges, and byte mappings from GGUF
     bool load_from_gguf(const struct gguf_context * gctx, const TokenizerConfig & config);
 
-    // Tokenize pre-tokenized chunks into final Token IDs
+    // Tokenize pre-tokenized chunks into final Token IDs (Byte-Level BPE)
     std::vector<int32_t> tokenize_chunks(const std::vector<std::string> & chunks) const;
+
+    // SentencePiece (SPM / Unigram) full-text tokenizer using GGUF token scores
+    std::vector<int32_t> tokenize_spm(const std::string & text, bool add_space_prefix) const;
 
     // Direct string lookup
     int32_t token_to_id(const std::string & token) const;
@@ -37,6 +40,8 @@ private:
 
     std::unordered_map<std::string, int32_t> vocab_map_;
     std::vector<std::string> id_to_vocab_;
+    std::vector<float>       token_scores_;
+    std::vector<std::pair<std::string, int32_t>> special_tokens_;
 
     // 64-bit integer merge map: ((uint64_t)id1 << 32) | id2 -> rank & merged_id
     struct MergeResult {
@@ -49,6 +54,7 @@ private:
 
     // Helper: BPE tournament on a single chunk
     void bpe_tournament(const std::string & chunk, std::vector<int32_t> & out_ids) const;
+    void spm_tokenize_segment(const std::string & escaped_text, std::vector<int32_t> & out_ids) const;
 };
 
 } // namespace perception
