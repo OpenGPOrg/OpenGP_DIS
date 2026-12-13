@@ -521,10 +521,11 @@ bool VsiP2pCommunicator::try_establish_lan_direct(const std::string & peer_id, b
                         2, conn_id, port6, port4, self_node_id_, peer_id);
     }
 
-    // Build peer_cands from sender's verified IP + any matching-family peer_directory IPs
+    // Match the exact address family that succeeded in LAN_SYN/LAN_ACK so both peers agree
     P2PCandidate peer_cands[P2P_MAX_CANDIDATES];
     int num_peer = 0;
     std::set<std::string> added_ips;
+    const bool use_v6_family = is_ipv6_str(peer_pkt.sender_ip) && peer_pkt.port6 > 0;
     auto push_cand = [&](const std::string & ip, uint16_t port, uint32_t prio) {
         if (num_peer >= P2P_MAX_CANDIDATES || ip.empty() || port == 0) return;
         std::string key = ip + ":" + std::to_string(port);
@@ -539,16 +540,18 @@ bool VsiP2pCommunicator::try_establish_lan_direct(const std::string & peer_id, b
         c.prio = prio;
     };
 
-    if (is_ipv6_str(peer_pkt.sender_ip) && peer_pkt.port6 > 0) {
+    if (use_v6_family) {
         push_cand(peer_pkt.sender_ip, peer_pkt.port6, 2147483647U);
     } else if (!is_ipv6_str(peer_pkt.sender_ip) && peer_pkt.port4 > 0 && cfg_.vsi_p2p.enable_ipv4) {
         push_cand(peer_pkt.sender_ip, peer_pkt.port4, 2113929215U);
     }
-    for (const auto & ep : peer_eps) {
-        if (is_ipv6_str(ep.first) && peer_pkt.port6 > 0) {
-            push_cand(ep.first, peer_pkt.port6, 2130706430U);
-        } else if (!is_ipv6_str(ep.first) && peer_pkt.port4 > 0 && cfg_.vsi_p2p.enable_ipv4) {
-            push_cand(ep.first, peer_pkt.port4, 2100000000U);
+    if (num_peer == 0) {
+        for (const auto & ep : peer_eps) {
+            if (is_ipv6_str(ep.first) && peer_pkt.port6 > 0) {
+                push_cand(ep.first, peer_pkt.port6, 2130706430U);
+            } else if (!is_ipv6_str(ep.first) && peer_pkt.port4 > 0 && cfg_.vsi_p2p.enable_ipv4) {
+                push_cand(ep.first, peer_pkt.port4, 2100000000U);
+            }
         }
     }
 
@@ -742,7 +745,11 @@ bool VsiP2pCommunicator::prepare_links(const std::string & prev_node_id,
     std::vector<std::string> wan_peers;
     for (const std::string & peer_id : peers_needed) {
         bool initiate = (self_node_id_ < peer_id);
-        if (!try_establish_lan_direct(peer_id, initiate, lan_timeout_ms)) {
+        bool lan_ok = false;
+        for (int attempt = 0; attempt < 3 && !lan_ok; ++attempt) {
+            lan_ok = try_establish_lan_direct(peer_id, initiate, lan_timeout_ms);
+        }
+        if (!lan_ok) {
             wan_peers.push_back(peer_id);
         }
     }
