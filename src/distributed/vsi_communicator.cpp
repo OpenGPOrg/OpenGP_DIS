@@ -423,6 +423,16 @@ bool VsiP2pCommunicator::try_establish_lan_direct(const std::string & peer_id, b
             std::chrono::steady_clock::now().time_since_epoch().count()) ^
             ((++attempt_seq_) * 0x9E3779B97F4A7C15ULL);
         if (conn_id == 0) conn_id = 1;
+        // Drain any stale packets for this peer from earlier failed attempts
+        pending_lan_syns_.erase(peer_id);
+        pending_lan_acks_.erase(peer_id);
+    } else {
+        // Drain any stale ACK for this peer; keep valid SYN only if it has a non-zero conn_id
+        pending_lan_acks_.erase(peer_id);
+        auto it_syn = pending_lan_syns_.find(peer_id);
+        if (it_syn != pending_lan_syns_.end() && it_syn->second.conn_id == 0) {
+            pending_lan_syns_.erase(it_syn);
+        }
     }
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -443,13 +453,6 @@ bool VsiP2pCommunicator::try_establish_lan_direct(const std::string & peer_id, b
             if (it_ack != pending_lan_acks_.end() && it_ack->second.conn_id == conn_id) {
                 peer_pkt = it_ack->second;
                 pending_lan_acks_.erase(it_ack);
-                got_peer = true;
-                break;
-            }
-            auto it_syn = pending_lan_syns_.find(peer_id);
-            if (it_syn != pending_lan_syns_.end()) {
-                peer_pkt = it_syn->second;
-                pending_lan_syns_.erase(it_syn);
                 got_peer = true;
                 break;
             }
@@ -494,9 +497,10 @@ bool VsiP2pCommunicator::try_establish_lan_direct(const std::string & peer_id, b
                 conn_id = pkt.conn_id;
                 got_peer = true;
             } else if (initiate && pkt.from_id == peer_id) {
-                peer_pkt = pkt;
-                got_peer = true;
-            } else {
+                // Responder's firewall-punch SYN arrived; immediately reply with our SYN(conn_id)
+                send_lan_pkt_to(lan_fd_, pkt.sender_ip, pkt.sender_port,
+                                1, conn_id, port6, port4, self_node_id_, peer_id);
+            } else if (pkt.conn_id != 0) {
                 pending_lan_syns_[pkt.from_id] = pkt;
             }
         } else if (pkt.type == 2) {
@@ -515,10 +519,12 @@ bool VsiP2pCommunicator::try_establish_lan_direct(const std::string & peer_id, b
         return false;
     }
 
-    // Send ACK back 3x so the peer also receives our ports/conn_id reliably
-    for (int i = 0; i < 3; ++i) {
-        send_lan_pkt_to(lan_fd_, peer_pkt.sender_ip, peer_pkt.sender_port,
-                        2, conn_id, port6, port4, self_node_id_, peer_id);
+    if (!initiate) {
+        // Responder sends ACK(conn_id) back 3x so Initiator receives our ports + matching conn_id
+        for (int i = 0; i < 3; ++i) {
+            send_lan_pkt_to(lan_fd_, peer_pkt.sender_ip, peer_pkt.sender_port,
+                            2, conn_id, port6, port4, self_node_id_, peer_id);
+        }
     }
 
     // Match the exact address family that succeeded in LAN_SYN/LAN_ACK so both peers agree
