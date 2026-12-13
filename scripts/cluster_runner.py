@@ -17,6 +17,7 @@ decision to stdout + `logs/cluster_<timestamp>.log`, and automates:
 """
 
 import argparse
+import codecs
 import csv
 import datetime
 import json
@@ -67,6 +68,12 @@ class ClusterLogger:
     def raw(self, line: str) -> None:
         print(line, flush=True)
         self._fp.write(line + "\n")
+
+    def raw_chunk(self, text: str) -> None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        self._fp.write(text)
+        self._fp.flush()
 
     def close(self) -> None:
         self._fp.close()
@@ -871,8 +878,7 @@ def main() -> int:
                 cwd=str(master_repo),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
+                bufsize=0,
             )
 
             def watch_workers() -> None:
@@ -921,21 +927,28 @@ def main() -> int:
             signal.signal(signal.SIGINT, forward_sig)
             signal.signal(signal.SIGTERM, forward_sig)
 
-            skip_prompt_lines = 0
             assert master_proc.stdout is not None
-            for line in master_proc.stdout:
-                clean = line.rstrip("\n")
-                if skip_prompt_lines > 0:
-                    skip_prompt_lines -= 1
+            fd = master_proc.stdout.fileno()
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            line_buf = ""
+            while True:
+                raw_bytes = os.read(fd, 256)
+                if not raw_bytes:
+                    tail = decoder.decode(b"", final=True)
+                    if tail:
+                        log.raw_chunk(tail)
+                        line_buf += tail
+                    if line_buf:
+                        master_lines.append(line_buf.rstrip("\r\n"))
+                    break
+                chunk = decoder.decode(raw_bytes, final=False)
+                if not chunk:
                     continue
-                if clean.startswith('Prompt: "') and not clean.endswith("words)"):
-                    preview_line = f"Prompt: {format_prompt_preview(prompt_text)}"
-                    master_lines.append(preview_line)
-                    log.raw(preview_line)
-                    skip_prompt_lines = prompt_text.count("\n")
-                    continue
-                master_lines.append(clean)
-                log.raw(clean)
+                log.raw_chunk(chunk)
+                line_buf += chunk
+                while "\n" in line_buf:
+                    complete, line_buf = line_buf.split("\n", 1)
+                    master_lines.append(complete.rstrip("\r"))
             rc = master_proc.wait()
             stop_watchdog.set()
             if abort_reason[0]:
