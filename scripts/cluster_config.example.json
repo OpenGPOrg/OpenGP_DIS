@@ -6,8 +6,9 @@
     "activation_dtype": "fp16",
     "final_hidden_dtype": "fp32",
     "ctx_size": 4096,
-    "max_tokens": 256,
+    "max_tokens": 2048,
     "prompt": "Explain how pipeline-parallel LLM inference works.",
+    "prompt_file": "",
     "http_host": "0.0.0.0",
     "http_port": 8080,
     "coordinator_ws_url": "ws://129.159.229.155:8765",
@@ -30,7 +31,7 @@
     "kv_precision": "f16",
     "lm_head_device": "auto",
     "listen_port": 9001,
-    "advertise_host": ""
+    "advertise_host": "192.168.8.161"
   },
   "workers": [
     {

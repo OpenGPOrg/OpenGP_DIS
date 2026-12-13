@@ -559,7 +559,8 @@ def save_structured_results(
     log: ClusterLogger,
 ) -> None:
     """Write detailed JSON report and append a summary row to results CSV."""
-    json_path = master_repo / "logs" / f"run_{ts_str}.json"
+    tr_tag = record.get("transport", "run")
+    json_path = master_repo / "logs" / f"run_{ts_str}_{tr_tag}.json"
     json_path.parent.mkdir(parents=True, exist_ok=True)
     record["json_file"] = str(json_path)
 
@@ -612,7 +613,8 @@ def main() -> int:
     parser.add_argument("--config", default="scripts/cluster_config.json", help="Path to cluster_config.json")
     parser.add_argument("--mode", choices=["prompt", "server"], help="Override run.run_mode")
     parser.add_argument("--model", help="Override run.model")
-    parser.add_argument("--transport", choices=["vsi_p2p", "libp2p", "ipv4_tcp"], help="Override run.transport")
+    parser.add_argument("--transport", help="Transport(s): vsi_p2p, libp2p, ipv4_tcp (comma-separated to sweep)")
+    parser.add_argument("--prompt-file", help="Path to a plain-text file containing the prompt (supports newlines)")
     parser.add_argument("--sync-code", action="store_true", help="Force sync source files to workers")
     parser.add_argument("--rebuild", action="store_true", help="Force CMake rebuild on workers")
     parser.add_argument("--keep-workers", action="store_true", help="Do not stop workers when Master exits")
@@ -643,6 +645,8 @@ def main() -> int:
         run_cfg["model"] = args.model
     if args.transport:
         run_cfg["transport"] = args.transport
+    if args.prompt_file:
+        run_cfg["prompt_file"] = args.prompt_file
     if args.sync_code:
         run_cfg["sync_code"] = True
     if args.rebuild:
@@ -650,13 +654,32 @@ def main() -> int:
     if args.keep_workers:
         run_cfg["stop_workers_on_exit"] = False
 
+    valid_transports = {"vsi_p2p", "libp2p", "ipv4_tcp"}
+    transports = [t.strip() for t in str(run_cfg.get("transport", "vsi_p2p")).split(",") if t.strip()]
+    if not transports or any(t not in valid_transports for t in transports):
+        print(f"[-] Invalid transport(s): {transports}. Allowed: {sorted(valid_transports)}", file=sys.stderr)
+        return 1
+
     master_repo = Path(master_cfg.get("repo_dir", ".")).resolve()
     ts_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     log = ClusterLogger(master_repo / "logs" / f"cluster_{ts_str}.log")
 
+    prompt_text = str(run_cfg.get("prompt", "Hello!"))
+    prompt_file_val = str(run_cfg.get("prompt_file", "") or "").strip()
+    if prompt_file_val:
+        pf = Path(prompt_file_val)
+        if not pf.is_absolute():
+            pf = master_repo / pf
+        if not pf.exists():
+            log.error(f"Prompt file not found: {pf}")
+            log.close()
+            return 1
+        prompt_text = pf.read_text(encoding="utf-8")
+        log.decision(f"Loaded prompt from {pf} ({len(prompt_text)} chars)")
+
     log.decision(
         f"Run plan: mode={run_cfg['run_mode']}, model={run_cfg['model']}, "
-        f"transport={run_cfg['transport']}, workers={len(workers)}, dry_run={args.dry_run}"
+        f"transports={transports}, workers={len(workers)}, dry_run={args.dry_run}"
     )
 
     # 1. Preflight checks on Master
@@ -706,124 +729,131 @@ def main() -> int:
         log.close()
         return 1
 
-    # 4. Generate & sync runtime configs
-    master_exec_cfg = make_node_config(run_cfg, master_cfg, is_master=True)
-    master_cfg_file = master_repo / "config" / "cluster_auto_master.json"
-    master_cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(master_cfg_file, "w", encoding="utf-8") as f:
-        json.dump(master_exec_cfg, f, indent=2)
-    log.ok(f"Wrote Master config -> {master_cfg_file}")
+    # 4+. Execute for each requested transport (sequentially, sharing the synced model)
+    overall_rc = 0
+    for idx, tr in enumerate(transports):
+        tr_cfg = dict(run_cfg)
+        tr_cfg["transport"] = tr
+        if len(transports) > 1:
+            log.decision(f"=== Transport Sweep [{idx + 1}/{len(transports)}]: {tr} ===")
 
-    for w in workers:
-        w_exec_cfg = make_node_config(run_cfg, w, is_master=False)
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-            json.dump(w_exec_cfg, tf, indent=2)
-            tmp_path = Path(tf.name)
-        try:
-            log.action(f"[{w['name']}] Uploading runtime config -> {w['repo_dir']}/config/cluster_auto_worker.json")
-            ok = scp_to_worker(tmp_path, w, f"{w['repo_dir']}/config/cluster_auto_worker.json", dry_run=args.dry_run)
-            if not ok:
-                log.error(f"[{w['name']}] Failed to upload config")
+        master_exec_cfg = make_node_config(tr_cfg, master_cfg, is_master=True)
+        master_cfg_file = master_repo / "config" / "cluster_auto_master.json"
+        master_cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(master_cfg_file, "w", encoding="utf-8") as f:
+            json.dump(master_exec_cfg, f, indent=2)
+        log.ok(f"Wrote Master config ({tr}) -> {master_cfg_file}")
+
+        for w in workers:
+            w_exec_cfg = make_node_config(tr_cfg, w, is_master=False)
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+                json.dump(w_exec_cfg, tf, indent=2)
+                tmp_path = Path(tf.name)
+            try:
+                log.action(f"[{w['name']}] Uploading runtime config ({tr}) -> {w['repo_dir']}/config/cluster_auto_worker.json")
+                ok = scp_to_worker(tmp_path, w, f"{w['repo_dir']}/config/cluster_auto_worker.json", dry_run=args.dry_run)
+                if not ok:
+                    log.error(f"[{w['name']}] Failed to upload config")
+                    log.close()
+                    return 1
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+        for w in workers:
+            if not start_worker(w, tr, log, args.dry_run):
+                stop_workers(workers, log, args.dry_run)
                 log.close()
                 return 1
-        finally:
-            tmp_path.unlink(missing_ok=True)
 
-    # 5. Start workers sequentially and verify each registers
-    for w in workers:
-        if not start_worker(w, run_cfg["transport"], log, args.dry_run):
-            stop_workers(workers, log, args.dry_run)
-            log.close()
-            return 1
-
-    # 6. Launch Master (--role head or --role server)
-    min_nodes = 1 + len(workers)
-    role = "server" if run_cfg["run_mode"] == "server" else "head"
-    master_cmd = [
-        str(master_bin),
-        "--config", str(master_cfg_file),
-        "--role", role,
-        "--model", str(run_cfg["model"]),
-        "--ctx-size", str(int(run_cfg.get("ctx_size", 4096))),
-        "--max-tokens", str(int(run_cfg.get("max_tokens", 256))),
-        "--min-nodes", str(min_nodes),
-    ]
-    if role == "server":
-        master_cmd += [
-            "--host", str(run_cfg.get("http_host", "0.0.0.0")),
-            "--port", str(int(run_cfg.get("http_port", 8080))),
+        min_nodes = 1 + len(workers)
+        role = "server" if tr_cfg["run_mode"] == "server" else "head"
+        master_cmd = [
+            str(master_bin),
+            "--config", str(master_cfg_file),
+            "--role", role,
+            "--model", str(tr_cfg["model"]),
+            "--ctx-size", str(int(tr_cfg.get("ctx_size", 4096))),
+            "--max-tokens", str(int(tr_cfg.get("max_tokens", 256))),
+            "--min-nodes", str(min_nodes),
         ]
-    else:
-        master_cmd += ["--prompt", str(run_cfg.get("prompt", "Hello!"))]
-
-    log.action(f"Launching Master ({role}, min_nodes={min_nodes}): {' '.join(shlex.quote(c) for c in master_cmd)}")
-    if args.dry_run:
-        log.ok("[dry-run] Dry run complete.")
-        log.close()
-        return 0
-
-    master_proc: Optional[subprocess.Popen] = None
-    rc = 1
-    master_lines: List[str] = []
-    t_run_start = time.time()
-    try:
-        master_proc = subprocess.Popen(
-            master_cmd,
-            cwd=str(master_repo),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-
-        def forward_sig(signum: int, _frame: Any) -> None:
-            if master_proc and master_proc.poll() is None:
-                master_proc.send_signal(signum)
-
-        signal.signal(signal.SIGINT, forward_sig)
-        signal.signal(signal.SIGTERM, forward_sig)
-
-        assert master_proc.stdout is not None
-        for line in master_proc.stdout:
-            clean = line.rstrip("\n")
-            master_lines.append(clean)
-            log.raw(clean)
-        rc = master_proc.wait()
-        if rc == 0:
-            log.ok(f"Master exited cleanly (rc=0). Log saved: {log.log_path}")
+        if role == "server":
+            master_cmd += [
+                "--host", str(tr_cfg.get("http_host", "0.0.0.0")),
+                "--port", str(int(tr_cfg.get("http_port", 8080))),
+            ]
         else:
-            log.error(f"Master exited with error (rc={rc}). Dumping worker logs...")
-            dump_worker_logs(workers, log)
-    finally:
-        wall_sec = round(time.time() - t_run_start, 2)
-        metrics = parse_run_metrics(master_lines)
-        csv_path = Path(args.results_csv)
-        if not csv_path.is_absolute():
-            csv_path = master_repo / csv_path
-        record = {
-            "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
-            "status": "success" if rc == 0 else "failed",
-            "exit_code": rc,
-            "run_mode": run_cfg["run_mode"],
-            "model": run_cfg["model"],
-            "transport": run_cfg["transport"],
-            "num_nodes": min_nodes,
-            "ctx_size": int(run_cfg.get("ctx_size", 4096)),
-            "max_tokens": int(run_cfg.get("max_tokens", 256)),
-            "workers": [{"name": w["name"], "host": w["host"]} for w in workers],
-            "wall_sec": wall_sec,
-            "log_file": str(log.log_path),
-            "metrics": metrics,
-        }
-        save_structured_results(master_repo, ts_str, csv_path, record, log)
+            master_cmd += ["--prompt", prompt_text]
 
-        if run_cfg.get("stop_workers_on_exit", True):
-            stop_workers(workers, log, dry_run=False)
-        else:
-            log.decision("stop_workers_on_exit=false -> leaving remote workers running")
-        log.close()
+        cmd_preview = [c if i == 0 or master_cmd[i - 1] != "--prompt" else f"<prompt:{len(c)} chars>" for i, c in enumerate(master_cmd)]
+        log.action(f"Launching Master ({role}, transport={tr}, min_nodes={min_nodes}): {' '.join(shlex.quote(c) for c in cmd_preview)}")
+        if args.dry_run:
+            log.ok(f"[dry-run] Transport '{tr}' dry run complete.")
+            continue
 
-    return rc
+        master_proc: Optional[subprocess.Popen] = None
+        rc = 1
+        master_lines: List[str] = []
+        t_run_start = time.time()
+        try:
+            master_proc = subprocess.Popen(
+                master_cmd,
+                cwd=str(master_repo),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+
+            def forward_sig(signum: int, _frame: Any) -> None:
+                if master_proc and master_proc.poll() is None:
+                    master_proc.send_signal(signum)
+
+            signal.signal(signal.SIGINT, forward_sig)
+            signal.signal(signal.SIGTERM, forward_sig)
+
+            assert master_proc.stdout is not None
+            for line in master_proc.stdout:
+                clean = line.rstrip("\n")
+                master_lines.append(clean)
+                log.raw(clean)
+            rc = master_proc.wait()
+            if rc == 0:
+                log.ok(f"Master ({tr}) exited cleanly (rc=0).")
+            else:
+                overall_rc = rc
+                log.error(f"Master ({tr}) exited with error (rc={rc}). Dumping worker logs...")
+                dump_worker_logs(workers, log)
+        finally:
+            wall_sec = round(time.time() - t_run_start, 2)
+            metrics = parse_run_metrics(master_lines)
+            csv_path = Path(args.results_csv)
+            if not csv_path.is_absolute():
+                csv_path = master_repo / csv_path
+            record = {
+                "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+                "status": "success" if rc == 0 else "failed",
+                "exit_code": rc,
+                "run_mode": tr_cfg["run_mode"],
+                "model": tr_cfg["model"],
+                "transport": tr,
+                "num_nodes": min_nodes,
+                "ctx_size": int(tr_cfg.get("ctx_size", 4096)),
+                "max_tokens": int(tr_cfg.get("max_tokens", 256)),
+                "workers": [{"name": w["name"], "host": w["host"]} for w in workers],
+                "wall_sec": wall_sec,
+                "log_file": str(log.log_path),
+                "metrics": metrics,
+            }
+            save_structured_results(master_repo, ts_str, csv_path, record, log)
+
+            is_last = (idx + 1 == len(transports))
+            if not is_last or tr_cfg.get("stop_workers_on_exit", True):
+                stop_workers(workers, log, dry_run=False)
+            else:
+                log.decision("stop_workers_on_exit=false -> leaving remote workers running")
+
+    log.close()
+    return overall_rc
 
 
 if __name__ == "__main__":
