@@ -98,11 +98,12 @@ def ssh_cmd(
     remote_cmd: str,
     dry_run: bool = False,
     capture: bool = True,
+    timeout: Optional[int] = None,
 ) -> subprocess.CompletedProcess:
     """Execute a shell command on a remote worker over SSH."""
     prefix, env = build_ssh_prefix(worker)
     key = str(worker.get("ssh_key", "") or "")
-    cmd = prefix + ["ssh"] + SSH_COMMON_OPTS
+    cmd = prefix + ["ssh", "-n"] + SSH_COMMON_OPTS
     if key:
         cmd += ["-i", os.path.expanduser(key)]
     cmd += [f"{worker['user']}@{worker['host']}", remote_cmd]
@@ -110,13 +111,17 @@ def ssh_cmd(
     if dry_run:
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    return subprocess.run(
-        cmd,
-        env=env,
-        text=True,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.STDOUT if capture else None,
-    )
+    try:
+        return subprocess.run(
+            cmd,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.STDOUT if capture else None,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, stdout="", stderr="SSH command timed out")
 
 
 def scp_to_worker(
@@ -382,14 +387,13 @@ def start_worker(
     if not dry_run:
         time.sleep(0.4)
 
-    extra = "--libp2p-allow-loopback" if False else ""
     start_cmd = (
-        f"cd {rdir} && "
-        f"nohup ./build/opengp_executor --config config/cluster_auto_worker.json "
-        f"--role worker {extra} > {log_file} 2>&1 < /dev/null &"
+        f"cd {rdir} && rm -f {log_file} && "
+        f"( setsid ./build/opengp_executor --config config/cluster_auto_worker.json "
+        f"--role worker > {log_file} 2>&1 < /dev/null & ) && exec >/dev/null 2>&1"
     )
     log.action(f"[{wname}] Starting worker (transport={transport}, port={worker.get('listen_port', 9001)})...")
-    res = ssh_cmd(worker, start_cmd, dry_run=dry_run)
+    res = ssh_cmd(worker, start_cmd, dry_run=dry_run, timeout=15)
     if res.returncode != 0:
         log.error(f"[{wname}] Failed to launch remote worker")
         return False
