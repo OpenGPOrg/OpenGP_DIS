@@ -760,6 +760,12 @@ def main() -> int:
     if not models_dir.is_absolute():
         models_dir = master_repo / models_dir
     master_model_path = models_dir / run_cfg["model"]
+    if not master_model_path.exists() and Path(run_cfg["model"]).name != run_cfg["model"]:
+        candidate = models_dir / Path(run_cfg["model"]).name
+        if candidate.exists():
+            run_cfg["model"] = candidate.name
+            master_model_path = candidate
+            log.decision(f"Normalized model name -> {run_cfg['model']}")
     if not master_model_path.exists():
         log.error(f"Model not found on Master: {master_model_path}")
         log.close()
