@@ -25,9 +25,11 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -173,6 +175,29 @@ def scp_server_to_server(
     return res.returncode == 0
 
 
+WORKER_FATAL_MARKERS = (
+    "[-] ",
+    "ERROR Handshake timed out",
+    "Segmentation fault",
+    "std::bad_alloc",
+    "out of memory",
+    "Aborted",
+)
+
+
+def detect_local_ipv4(target_host: str = "192.168.8.128") -> str:
+    """Detect the local LAN IPv4 address used to reach target_host without sending packets."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((target_host, 9))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    return ""
+
+
 def format_prompt_preview(text: str, max_words: int = 5) -> str:
     """Return a short 5-word preview and total word count without dumping the full prompt."""
     words = text.split()
@@ -183,8 +208,16 @@ def format_prompt_preview(text: str, max_words: int = 5) -> str:
     return f'"{preview}{ellipsis}" ({len(words)} words)'
 
 
-def make_node_config(run_cfg: Dict[str, Any], node_cfg: Dict[str, Any], is_master: bool) -> Dict[str, Any]:
+def make_node_config(
+    run_cfg: Dict[str, Any],
+    node_cfg: Dict[str, Any],
+    is_master: bool,
+    fallback_ipv4: str = "",
+) -> Dict[str, Any]:
     """Generate an OpenGP ExecutorConfig JSON dict for Master or a Worker."""
+    adv_host = str(node_cfg.get("advertise_host", "") or "").strip()
+    if run_cfg["transport"] == "ipv4_tcp" and not adv_host and fallback_ipv4:
+        adv_host = fallback_ipv4
     return {
         "coordinator": {
             "ws_url": run_cfg["coordinator_ws_url"],
@@ -206,7 +239,7 @@ def make_node_config(run_cfg: Dict[str, Any], node_cfg: Dict[str, Any], is_maste
             "final_hidden_dtype": run_cfg.get("final_hidden_dtype", "fp32"),
             "listen_host": "0.0.0.0",
             "listen_port": int(node_cfg.get("listen_port", 9001)),
-            "advertise_host": str(node_cfg.get("advertise_host", "")),
+            "advertise_host": adv_host,
             "connect_timeout_ms": 5000,
             "io_timeout_ms": int(run_cfg.get("io_timeout_ms", 600000)),
             "tcp_nodelay": True,
@@ -640,6 +673,7 @@ def main() -> int:
     parser.add_argument("--sync-code", action="store_true", help="Force sync source files to workers")
     parser.add_argument("--rebuild", action="store_true", help="Force CMake rebuild on workers")
     parser.add_argument("--keep-workers", action="store_true", help="Do not stop workers when Master exits")
+    parser.add_argument("--fail-fast", action="store_true", help="Abort remaining transports in sweep on first failure")
     parser.add_argument("--results-csv", default="logs/results.csv", help="Path to summary CSV results file")
     parser.add_argument("--dry-run", action="store_true", help="Print planned decisions without executing")
     args = parser.parse_args()
@@ -761,7 +795,8 @@ def main() -> int:
         if len(transports) > 1:
             log.decision(f"=== Transport Sweep [{idx + 1}/{len(transports)}]: {tr} ===")
 
-        master_exec_cfg = make_node_config(tr_cfg, master_cfg, is_master=True)
+        master_fallback_ip = detect_local_ipv4(workers[0]["host"]) if workers else detect_local_ipv4()
+        master_exec_cfg = make_node_config(tr_cfg, master_cfg, is_master=True, fallback_ipv4=master_fallback_ip)
         master_cfg_file = master_repo / "config" / "cluster_auto_master.json"
         master_cfg_file.parent.mkdir(parents=True, exist_ok=True)
         with open(master_cfg_file, "w", encoding="utf-8") as f:
@@ -769,7 +804,7 @@ def main() -> int:
         log.ok(f"Wrote Master config ({tr}) -> {master_cfg_file}")
 
         for w in workers:
-            w_exec_cfg = make_node_config(tr_cfg, w, is_master=False)
+            w_exec_cfg = make_node_config(tr_cfg, w, is_master=False, fallback_ipv4=str(w.get("host", "")))
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
                 json.dump(w_exec_cfg, tf, indent=2)
                 tmp_path = Path(tf.name)
@@ -821,6 +856,9 @@ def main() -> int:
         rc = 1
         master_lines: List[str] = []
         t_run_start = time.time()
+        stop_watchdog = threading.Event()
+        abort_reason: List[Optional[str]] = [None]
+        watchdog: Optional[threading.Thread] = None
         try:
             master_proc = subprocess.Popen(
                 master_cmd,
@@ -830,6 +868,45 @@ def main() -> int:
                 text=True,
                 bufsize=1,
             )
+
+            def watch_workers() -> None:
+                while not stop_watchdog.wait(3.0):
+                    if master_proc is None or master_proc.poll() is not None:
+                        return
+                    for w in workers:
+                        if stop_watchdog.is_set() or master_proc.poll() is not None:
+                            return
+                        chk = ssh_cmd(
+                            w,
+                            "pgrep -f 'opengp_executor.*--role worker' >/dev/null && echo ALIVE || echo DEAD; "
+                            "tail -n 30 /tmp/opengp_worker.log 2>/dev/null || true",
+                            timeout=5,
+                        )
+                        if chk.returncode != 0:
+                            continue
+                        lines = (chk.stdout or "").splitlines()
+                        if not lines:
+                            continue
+                        state = lines[0].strip()
+                        reason: Optional[str] = None
+                        if state == "DEAD" and master_proc.poll() is None:
+                            reason = "worker process exited unexpectedly"
+                        else:
+                            for ln in lines[1:]:
+                                if any(m in ln for m in WORKER_FATAL_MARKERS):
+                                    reason = ln.strip()
+                                    break
+                        if reason:
+                            abort_reason[0] = f"[{w['name']}] {reason}"
+                            log.error(f"[{w['name']}] Fail-fast triggered during inference: {reason}")
+                            if master_proc.poll() is None:
+                                master_proc.terminate()
+                            stop_watchdog.set()
+                            return
+
+            if workers:
+                watchdog = threading.Thread(target=watch_workers, daemon=True)
+                watchdog.start()
 
             def forward_sig(signum: int, _frame: Any) -> None:
                 if master_proc and master_proc.poll() is None:
@@ -854,13 +931,22 @@ def main() -> int:
                 master_lines.append(clean)
                 log.raw(clean)
             rc = master_proc.wait()
-            if rc == 0:
+            stop_watchdog.set()
+            if abort_reason[0]:
+                rc = 1
+                overall_rc = 1
+                log.error(f"Master ({tr}) aborted by fail-fast watchdog: {abort_reason[0]}. Dumping worker logs...")
+                dump_worker_logs(workers, log)
+            elif rc == 0:
                 log.ok(f"Master ({tr}) exited cleanly (rc=0).")
             else:
                 overall_rc = rc
                 log.error(f"Master ({tr}) exited with error (rc={rc}). Dumping worker logs...")
                 dump_worker_logs(workers, log)
         finally:
+            stop_watchdog.set()
+            if watchdog is not None:
+                watchdog.join(timeout=6)
             wall_sec = round(time.time() - t_run_start, 2)
             metrics = parse_run_metrics(master_lines)
             csv_path = Path(args.results_csv)
@@ -883,6 +969,8 @@ def main() -> int:
                 "log_file": str(log.log_path),
                 "metrics": metrics,
             }
+            if abort_reason[0]:
+                record["error_reason"] = abort_reason[0]
             save_structured_results(master_repo, ts_str, csv_path, record, log)
 
             is_last = (idx + 1 == len(transports))
@@ -890,6 +978,10 @@ def main() -> int:
                 stop_workers(workers, log, dry_run=False)
             else:
                 log.decision("stop_workers_on_exit=false -> leaving remote workers running")
+
+            if rc != 0 and args.fail_fast and not is_last:
+                log.error("--fail-fast set -> aborting remaining transports in sweep.")
+                break
 
     log.close()
     return overall_rc
