@@ -22,6 +22,9 @@ public:
     VsiP2pCommunicator() = default;
     ~VsiP2pCommunicator() override;
 
+    bool pre_register_init(const CommunicatorConfig & cfg) override;
+    std::string advertised_endpoint() const override;
+
     bool init(const CommunicatorConfig & cfg, const std::string & self_node_id) override;
     void update_peer_directory(const std::unordered_map<std::string, std::string> & id_to_endpoint) override;
     bool prepare_links(const std::string & prev_node_id,
@@ -37,6 +40,19 @@ public:
     void close_all() override;
 
 private:
+    struct LanPacket {
+        uint8_t     type = 0; // 1 = SYN, 2 = ACK
+        uint64_t    conn_id = 0;
+        uint16_t    port6 = 0;
+        uint16_t    port4 = 0;
+        std::string from_id;
+        std::string to_id;
+        std::string sender_ip;
+        uint16_t    sender_port = 0;
+    };
+
+    bool ensure_lan_socket_bound(const CommunicatorConfig & cfg);
+    bool try_establish_lan_direct(const std::string & peer_id, bool initiate, int timeout_ms);
     bool ensure_signaling_connected();
     bool establish_with_peer(const std::string & peer_id, bool initiate);
     void start_keepalive_thread();
@@ -47,11 +63,17 @@ private:
     std::string        self_node_id_;
     CcConfig           cc_cfg_ {};
     char               cached_ipv6_[64] {};
+    int                lan_fd_ = -1;
+    uint16_t           lan_port_ = 0;
+    std::string        advertised_lan_ep_;
     WsControlClient    sig_ws_;
     uint64_t           attempt_seq_ = 0;
 
     std::mutex                                          mu_;
     std::unordered_map<std::string, P2PEstablishedLink> links_;
+    std::unordered_map<std::string, std::string>        peer_endpoints_;
+    std::unordered_map<std::string, LanPacket>          pending_lan_syns_;
+    std::unordered_map<std::string, LanPacket>          pending_lan_acks_;
     std::unordered_map<std::string, std::string>        pending_invites_; // from_id -> attempt_id
 
     std::atomic<uint64_t> tx_bytes_{0};
