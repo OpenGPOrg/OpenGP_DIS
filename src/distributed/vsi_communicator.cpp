@@ -728,16 +728,26 @@ bool VsiP2pCommunicator::prepare_links(const std::string & prev_node_id,
     }
 
     // 1. Try direct LAN UDP rendezvous first (zero signaling server traffic on same LAN)
+    // Allow generous timeout when no WAN signaling fallback is configured (e.g. 3+ nodes across cloud Coordinator)
+    const int lan_timeout_ms = cfg_.vsi_p2p.signaling_ws_url.empty() ? 5000 : 2500;
     std::vector<std::string> wan_peers;
     for (const std::string & peer_id : peers_needed) {
         bool initiate = (self_node_id_ < peer_id);
-        if (!try_establish_lan_direct(peer_id, initiate, 1200)) {
+        if (!try_establish_lan_direct(peer_id, initiate, lan_timeout_ms)) {
             wan_peers.push_back(peer_id);
         }
     }
 
     bool all_ok = true;
     if (!wan_peers.empty()) {
+        if (cfg_.vsi_p2p.signaling_ws_url.empty()) {
+            std::fprintf(stderr,
+                         "[-] VsiP2pCommunicator: direct LAN UDP timed out for '%s' and signaling_ws_url is empty\n",
+                         wan_peers.front().c_str());
+            pending_lan_syns_.clear();
+            pending_lan_acks_.clear();
+            return false;
+        }
         // 2. Fallback to VSI_P2P cloud signaling + UDP hole punching for WAN peers
         if (!ensure_signaling_connected()) {
             pending_lan_syns_.clear();
