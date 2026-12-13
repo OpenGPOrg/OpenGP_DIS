@@ -22,6 +22,11 @@ models/*
 # Logs & temp
 *.log
 /tmp/
+logs/
+
+# Cluster credentials (never commit real passwords/keys)
+scripts/cluster_config.json
+config/cluster_auto_*.json
 
 #pycache 
 __pycache__/

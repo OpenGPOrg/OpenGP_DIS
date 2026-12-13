@@ -1,0 +1,65 @@
+{
+  "run": {
+    "run_mode": "prompt",
+    "model": "Qwen3.6-12B-IQ-Q8_0.gguf",
+    "transport": "vsi_p2p",
+    "activation_dtype": "fp16",
+    "final_hidden_dtype": "fp32",
+    "ctx_size": 4096,
+    "max_tokens": 256,
+    "prompt": "Explain how pipeline-parallel LLM inference works.",
+    "http_host": "0.0.0.0",
+    "http_port": 8080,
+    "coordinator_ws_url": "ws://129.159.229.155:8765",
+    "vsi_signaling_ws_url": "",
+    "vsi_cc_profile": "wifi",
+    "vsi_enable_ipv4": true,
+    "libp2p_relay_addrs": [],
+    "libp2p_enable_ipv4": true,
+    "max_message_mb": 128,
+    "io_timeout_ms": 120000,
+    "sync_code": false,
+    "rebuild": false,
+    "stop_workers_on_exit": true
+  },
+  "master": {
+    "repo_dir": "/media/vithurshan/vithu/opengp/ggml/opengp",
+    "models_dir": "./models",
+    "device": "auto",
+    "vram_contribution_pct": 0.85,
+    "kv_precision": "f16",
+    "lm_head_device": "auto",
+    "listen_port": 9001,
+    "advertise_host": ""
+  },
+  "workers": [
+    {
+      "name": "worker-128",
+      "enabled": true,
+      "host": "192.168.8.128",
+      "user": "sivanathan",
+      "password": "CHANGE_ME",
+      "ssh_key": "",
+      "repo_dir": "~/opengp",
+      "listen_port": 9002,
+      "advertise_host": "192.168.8.128",
+      "device": "auto",
+      "vram_contribution_pct": 0.85,
+      "kv_precision": "f16"
+    },
+    {
+      "name": "worker-132",
+      "enabled": true,
+      "host": "192.168.8.132",
+      "user": "sivanathan",
+      "password": "CHANGE_ME",
+      "ssh_key": "",
+      "repo_dir": "/srv/opengp",
+      "listen_port": 9003,
+      "advertise_host": "192.168.8.132",
+      "device": "auto",
+      "vram_contribution_pct": 0.85,
+      "kv_precision": "f16"
+    }
+  ]
+}
