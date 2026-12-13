@@ -18,7 +18,7 @@
     "libp2p_relay_addrs": [],
     "libp2p_enable_ipv4": true,
     "max_message_mb": 128,
-    "io_timeout_ms": 120000,
+    "io_timeout_ms": 600000,
     "sync_code": false,
     "rebuild": false,
     "stop_workers_on_exit": true

@@ -173,6 +173,16 @@ def scp_server_to_server(
     return res.returncode == 0
 
 
+def format_prompt_preview(text: str, max_words: int = 5) -> str:
+    """Return a short 5-word preview and total word count without dumping the full prompt."""
+    words = text.split()
+    if not words:
+        return '"" (0 words)'
+    preview = " ".join(words[:max_words])
+    ellipsis = "..." if len(words) > max_words else ""
+    return f'"{preview}{ellipsis}" ({len(words)} words)'
+
+
 def make_node_config(run_cfg: Dict[str, Any], node_cfg: Dict[str, Any], is_master: bool) -> Dict[str, Any]:
     """Generate an OpenGP ExecutorConfig JSON dict for Master or a Worker."""
     return {
@@ -198,7 +208,7 @@ def make_node_config(run_cfg: Dict[str, Any], node_cfg: Dict[str, Any], is_maste
             "listen_port": int(node_cfg.get("listen_port", 9001)),
             "advertise_host": str(node_cfg.get("advertise_host", "")),
             "connect_timeout_ms": 5000,
-            "io_timeout_ms": int(run_cfg.get("io_timeout_ms", 120000)),
+            "io_timeout_ms": int(run_cfg.get("io_timeout_ms", 600000)),
             "tcp_nodelay": True,
             "max_message_mb": int(run_cfg.get("max_message_mb", 128)),
             "vsi_p2p": {
@@ -626,6 +636,7 @@ def main() -> int:
     parser.add_argument("--model", help="Override run.model")
     parser.add_argument("--transport", help="Transport(s): vsi_p2p, libp2p, ipv4_tcp (comma-separated to sweep)")
     parser.add_argument("--prompt-file", help="Path to a plain-text file containing the prompt (supports newlines)")
+    parser.add_argument("--io-timeout-ms", type=int, help="Override run.io_timeout_ms in ms (default: 600000)")
     parser.add_argument("--sync-code", action="store_true", help="Force sync source files to workers")
     parser.add_argument("--rebuild", action="store_true", help="Force CMake rebuild on workers")
     parser.add_argument("--keep-workers", action="store_true", help="Do not stop workers when Master exits")
@@ -658,6 +669,8 @@ def main() -> int:
         run_cfg["transport"] = args.transport
     if args.prompt_file:
         run_cfg["prompt_file"] = args.prompt_file
+    if args.io_timeout_ms is not None:
+        run_cfg["io_timeout_ms"] = args.io_timeout_ms
     if args.sync_code:
         run_cfg["sync_code"] = True
     if args.rebuild:
@@ -686,7 +699,7 @@ def main() -> int:
             log.close()
             return 1
         prompt_text = pf.read_text(encoding="utf-8")
-        log.decision(f"Loaded prompt from {pf} ({len(prompt_text)} chars)")
+        log.decision(f"Loaded prompt from {pf}: {format_prompt_preview(prompt_text)}")
 
     log.decision(
         f"Run plan: mode={run_cfg['run_mode']}, model={run_cfg['model']}, "
@@ -798,7 +811,7 @@ def main() -> int:
         else:
             master_cmd += ["--prompt", prompt_text]
 
-        cmd_preview = [c if i == 0 or master_cmd[i - 1] != "--prompt" else f"<prompt:{len(c)} chars>" for i, c in enumerate(master_cmd)]
+        cmd_preview = [c if i == 0 or master_cmd[i - 1] != "--prompt" else f"<prompt:{len(c.split())} words>" for i, c in enumerate(master_cmd)]
         log.action(f"Launching Master ({role}, transport={tr}, min_nodes={min_nodes}): {' '.join(shlex.quote(c) for c in cmd_preview)}")
         if args.dry_run:
             log.ok(f"[dry-run] Transport '{tr}' dry run complete.")
@@ -825,9 +838,19 @@ def main() -> int:
             signal.signal(signal.SIGINT, forward_sig)
             signal.signal(signal.SIGTERM, forward_sig)
 
+            skip_prompt_lines = 0
             assert master_proc.stdout is not None
             for line in master_proc.stdout:
                 clean = line.rstrip("\n")
+                if skip_prompt_lines > 0:
+                    skip_prompt_lines -= 1
+                    continue
+                if clean.startswith('Prompt: "') and not clean.endswith("words)"):
+                    preview_line = f"Prompt: {format_prompt_preview(prompt_text)}"
+                    master_lines.append(preview_line)
+                    log.raw(preview_line)
+                    skip_prompt_lines = prompt_text.count("\n")
+                    continue
                 master_lines.append(clean)
                 log.raw(clean)
             rc = master_proc.wait()
@@ -853,6 +876,8 @@ def main() -> int:
                 "num_nodes": min_nodes,
                 "ctx_size": int(tr_cfg.get("ctx_size", 4096)),
                 "max_tokens": int(tr_cfg.get("max_tokens", 256)),
+                "prompt_preview": format_prompt_preview(prompt_text),
+                "prompt_words": len(prompt_text.split()),
                 "workers": [{"name": w["name"], "host": w["host"]} for w in workers],
                 "wall_sec": wall_sec,
                 "log_file": str(log.log_path),

@@ -2,6 +2,7 @@
 #include "server/http_server.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -772,11 +773,37 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
         return decode_final_hidden(final_msg, out_last_hidden);
     };
 
+    auto format_prompt_preview = [](const std::string & text) -> std::string {
+        std::vector<std::string> first_words;
+        size_t total_words = 0;
+        size_t i = 0;
+        const size_t n = text.size();
+        while (i < n) {
+            while (i < n && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+            if (i >= n) break;
+            size_t start = i;
+            while (i < n && !std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+            ++total_words;
+            if (first_words.size() < 5) {
+                first_words.emplace_back(text.substr(start, i - start));
+            }
+        }
+        std::ostringstream oss;
+        oss << "\"";
+        for (size_t w = 0; w < first_words.size(); ++w) {
+            if (w > 0) oss << " ";
+            oss << first_words[w];
+        }
+        if (total_words > 5) oss << "...";
+        oss << "\" (" << total_words << " words)";
+        return oss.str();
+    };
+
     std::cout << "=================================================================\n"
               << "[Pipeline] Session=" << stage_.session_id
               << " | Effective ctx=" << effective_ctx
               << " | Wire=" << cfg_.communicator.activation_dtype << "\n"
-              << "Prompt: \"" << popts.prompt << "\"\n\n" << std::flush;
+              << "Prompt: " << format_prompt_preview(popts.prompt) << "\n\n" << std::flush;
 
     if (comm_) comm_->reset_traffic_stats();
 
