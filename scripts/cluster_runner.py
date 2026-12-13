@@ -17,9 +17,11 @@ decision to stdout + `logs/cluster_<timestamp>.log`, and automates:
 """
 
 import argparse
+import csv
 import datetime
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -434,6 +436,177 @@ def dump_worker_logs(workers: List[Dict[str, Any]], log: ClusterLogger) -> None:
             log.raw(f"  {line}")
 
 
+def parse_run_metrics(lines: List[str]) -> Dict[str, Any]:
+    """Extract session, prefill/decode throughput, and network stats from Master output."""
+    metrics: Dict[str, Any] = {
+        "session_id": "",
+        "head_layers": "",
+        "effective_ctx": None,
+        "prefill_tokens": None,
+        "prefill_ms": None,
+        "prefill_tps": None,
+        "decode_tokens": None,
+        "decode_ms": None,
+        "decode_tps": None,
+        "stop_reason": "",
+        "net_tx": "",
+        "net_rx": "",
+        "net_combined": "",
+        "net_packets": None,
+        "requests": [],
+    }
+
+    for line in lines:
+        m = re.search(r"Assigned session=(\S+).*?layers=(\[[^\)]+\))", line)
+        if m:
+            metrics["session_id"] = m.group(1)
+            metrics["head_layers"] = m.group(2)
+
+        m = re.search(r"Effective ctx=(\d+)", line)
+        if m:
+            metrics["effective_ctx"] = int(m.group(1))
+
+        # Prompt mode: [Stats] Prefill : 24 tokens in 24990.5 ms (1.0 tok/s) | Net TX: ...
+        m = re.search(r"\[Stats\]\s+Prefill\s*:\s*(\d+)\s+tokens in\s+([\d.]+)\s+ms\s+\(([\d.]+)\s+tok/s\)", line)
+        if m:
+            metrics["prefill_tokens"] = int(m.group(1))
+            metrics["prefill_ms"] = float(m.group(2))
+            metrics["prefill_tps"] = float(m.group(3))
+
+        # Prompt mode: [Stats] Decode  : 256 tokens in 65777.9 ms (3.89 tok/s) | Stop: max_tokens | ...
+        m = re.search(r"\[Stats\]\s+Decode\s*:\s*(\d+)\s+tokens in\s+([\d.]+)\s+ms\s+\(([\d.]+)\s+tok/s\)\s*\|\s*Stop:\s*(\S+)", line)
+        if m:
+            metrics["decode_tokens"] = int(m.group(1))
+            metrics["decode_ms"] = float(m.group(2))
+            metrics["decode_tps"] = float(m.group(3))
+            metrics["stop_reason"] = m.group(4)
+
+        # Prompt mode: [Stats] Network : Total TX: 2.74 MB (256 pkts) | Total RX: 2.51 MB (256 pkts) | Combined: 5.25 MB
+        m = re.search(r"\[Stats\]\s+Network\s*:\s*Total TX:\s*([^|(]+)\((\d+)\s+pkts\)\s*\|\s*Total RX:\s*([^|(]+)\(\d+\s+pkts\)\s*\|\s*Combined:\s*(.+)$", line)
+        if m:
+            metrics["net_tx"] = m.group(1).strip()
+            metrics["net_packets"] = int(m.group(2))
+            metrics["net_rx"] = m.group(3).strip()
+            metrics["net_combined"] = m.group(4).strip()
+
+        # Server mode: [Req #1] msgs=2 | prefill=133 @ 46.4 tok/s | gen=13 @ 7.47 tok/s | stop=stop | Net TX=...
+        m = re.search(
+            r"\[Req #(\d+)\]\s+msgs=(\d+)\s+\|\s+prefill=(\d+)\s+@\s+([\d.]+)\s+tok/s\s+\|\s+"
+            r"gen=(\d+)\s+@\s+([\d.]+)\s+tok/s\s+\|\s+stop=(\S+)\s+\|\s+Net TX=([^|(]+)\((\d+)\s+pkts.*?,\s+RX=(.+)$",
+            line,
+        )
+        if m:
+            req_entry = {
+                "req_id": int(m.group(1)),
+                "msgs": int(m.group(2)),
+                "prefill_tokens": int(m.group(3)),
+                "prefill_tps": float(m.group(4)),
+                "decode_tokens": int(m.group(5)),
+                "decode_tps": float(m.group(6)),
+                "stop_reason": m.group(7),
+                "net_tx": m.group(8).strip(),
+                "net_packets": int(m.group(9)),
+                "net_rx": m.group(10).strip(),
+            }
+            metrics["requests"].append(req_entry)
+            metrics["prefill_tokens"] = req_entry["prefill_tokens"]
+            metrics["prefill_tps"] = req_entry["prefill_tps"]
+            metrics["decode_tokens"] = req_entry["decode_tokens"]
+            metrics["decode_tps"] = req_entry["decode_tps"]
+            metrics["stop_reason"] = req_entry["stop_reason"]
+            metrics["net_tx"] = req_entry["net_tx"]
+            metrics["net_rx"] = req_entry["net_rx"]
+            metrics["net_packets"] = req_entry["net_packets"]
+
+    return metrics
+
+
+CSV_FIELDNAMES = [
+    "timestamp",
+    "status",
+    "exit_code",
+    "run_mode",
+    "model",
+    "transport",
+    "num_nodes",
+    "ctx_size",
+    "effective_ctx",
+    "session_id",
+    "head_layers",
+    "prefill_tokens",
+    "prefill_ms",
+    "prefill_tps",
+    "decode_tokens",
+    "decode_ms",
+    "decode_tps",
+    "stop_reason",
+    "net_tx",
+    "net_rx",
+    "net_combined",
+    "net_packets",
+    "num_requests",
+    "wall_sec",
+    "log_file",
+    "json_file",
+]
+
+
+def save_structured_results(
+    master_repo: Path,
+    ts_str: str,
+    csv_path: Path,
+    record: Dict[str, Any],
+    log: ClusterLogger,
+) -> None:
+    """Write detailed JSON report and append a summary row to results CSV."""
+    json_path = master_repo / "logs" / f"run_{ts_str}.json"
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    record["json_file"] = str(json_path)
+
+    with open(json_path, "w", encoding="utf-8") as jf:
+        json.dump(record, jf, indent=2)
+
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+    metrics = record.get("metrics", {})
+    row = {
+        "timestamp": record.get("timestamp", ""),
+        "status": record.get("status", ""),
+        "exit_code": record.get("exit_code", ""),
+        "run_mode": record.get("run_mode", ""),
+        "model": record.get("model", ""),
+        "transport": record.get("transport", ""),
+        "num_nodes": record.get("num_nodes", ""),
+        "ctx_size": record.get("ctx_size", ""),
+        "effective_ctx": metrics.get("effective_ctx", ""),
+        "session_id": metrics.get("session_id", ""),
+        "head_layers": metrics.get("head_layers", ""),
+        "prefill_tokens": metrics.get("prefill_tokens", ""),
+        "prefill_ms": metrics.get("prefill_ms", ""),
+        "prefill_tps": metrics.get("prefill_tps", ""),
+        "decode_tokens": metrics.get("decode_tokens", ""),
+        "decode_ms": metrics.get("decode_ms", ""),
+        "decode_tps": metrics.get("decode_tps", ""),
+        "stop_reason": metrics.get("stop_reason", ""),
+        "net_tx": metrics.get("net_tx", ""),
+        "net_rx": metrics.get("net_rx", ""),
+        "net_combined": metrics.get("net_combined", ""),
+        "net_packets": metrics.get("net_packets", ""),
+        "num_requests": len(metrics.get("requests", [])),
+        "wall_sec": record.get("wall_sec", ""),
+        "log_file": record.get("log_file", ""),
+        "json_file": str(json_path),
+    }
+
+    with open(csv_path, "a", newline="", encoding="utf-8") as cf:
+        writer = csv.DictWriter(cf, fieldnames=CSV_FIELDNAMES)
+        if write_header:
+            writer.writeheader()
+        writer.writerow(row)
+
+    log.ok(f"Saved structured results -> {json_path} & {csv_path}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="OpenGP Distributed Cluster Automation Runner")
     parser.add_argument("--config", default="scripts/cluster_config.json", help="Path to cluster_config.json")
@@ -443,6 +616,7 @@ def main() -> int:
     parser.add_argument("--sync-code", action="store_true", help="Force sync source files to workers")
     parser.add_argument("--rebuild", action="store_true", help="Force CMake rebuild on workers")
     parser.add_argument("--keep-workers", action="store_true", help="Do not stop workers when Master exits")
+    parser.add_argument("--results-csv", default="logs/results.csv", help="Path to summary CSV results file")
     parser.add_argument("--dry-run", action="store_true", help="Print planned decisions without executing")
     args = parser.parse_args()
 
@@ -590,6 +764,8 @@ def main() -> int:
 
     master_proc: Optional[subprocess.Popen] = None
     rc = 1
+    master_lines: List[str] = []
+    t_run_start = time.time()
     try:
         master_proc = subprocess.Popen(
             master_cmd,
@@ -609,7 +785,9 @@ def main() -> int:
 
         assert master_proc.stdout is not None
         for line in master_proc.stdout:
-            log.raw(line.rstrip("\n"))
+            clean = line.rstrip("\n")
+            master_lines.append(clean)
+            log.raw(clean)
         rc = master_proc.wait()
         if rc == 0:
             log.ok(f"Master exited cleanly (rc=0). Log saved: {log.log_path}")
@@ -617,6 +795,28 @@ def main() -> int:
             log.error(f"Master exited with error (rc={rc}). Dumping worker logs...")
             dump_worker_logs(workers, log)
     finally:
+        wall_sec = round(time.time() - t_run_start, 2)
+        metrics = parse_run_metrics(master_lines)
+        csv_path = Path(args.results_csv)
+        if not csv_path.is_absolute():
+            csv_path = master_repo / csv_path
+        record = {
+            "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+            "status": "success" if rc == 0 else "failed",
+            "exit_code": rc,
+            "run_mode": run_cfg["run_mode"],
+            "model": run_cfg["model"],
+            "transport": run_cfg["transport"],
+            "num_nodes": min_nodes,
+            "ctx_size": int(run_cfg.get("ctx_size", 4096)),
+            "max_tokens": int(run_cfg.get("max_tokens", 256)),
+            "workers": [{"name": w["name"], "host": w["host"]} for w in workers],
+            "wall_sec": wall_sec,
+            "log_file": str(log.log_path),
+            "metrics": metrics,
+        }
+        save_structured_results(master_repo, ts_str, csv_path, record, log)
+
         if run_cfg.get("stop_workers_on_exit", True):
             stop_workers(workers, log, dry_run=False)
         else:
