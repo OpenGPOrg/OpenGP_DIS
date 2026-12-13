@@ -389,8 +389,11 @@ def start_worker(
 
     start_cmd = (
         f"cd {rdir} && rm -f {log_file} && "
-        f"( setsid ./build/opengp_executor --config config/cluster_auto_worker.json "
-        f"--role worker > {log_file} 2>&1 < /dev/null & ) && exec >/dev/null 2>&1"
+        f"( if command -v stdbuf >/dev/null 2>&1; then "
+        f"setsid stdbuf -oL -eL ./build/opengp_executor --config config/cluster_auto_worker.json --role worker > {log_file} 2>&1 < /dev/null & "
+        f"else "
+        f"setsid ./build/opengp_executor --config config/cluster_auto_worker.json --role worker > {log_file} 2>&1 < /dev/null & "
+        f"fi ) && exec >/dev/null 2>&1"
     )
     log.action(f"[{wname}] Starting worker (transport={transport}, port={worker.get('listen_port', 9001)})...")
     res = ssh_cmd(worker, start_cmd, dry_run=dry_run, timeout=15)
@@ -421,8 +424,12 @@ def start_worker(
                 return False
         time.sleep(0.6)
 
-    chk = ssh_cmd(worker, f"tail -n 25 {log_file} 2>/dev/null || true")
-    log.error(f"[{wname}] Timed out waiting for worker registration. Log tail:\n{chk.stdout}")
+    chk = ssh_cmd(
+        worker,
+        f"echo '--- process ---'; pgrep -af opengp_executor 2>/dev/null || echo 'not running'; "
+        f"echo '--- log tail ---'; tail -n 25 {log_file} 2>/dev/null || true",
+    )
+    log.error(f"[{wname}] Timed out waiting for worker registration.\n{chk.stdout}")
     return False
 
 
@@ -771,7 +778,10 @@ def main() -> int:
 
         min_nodes = 1 + len(workers)
         role = "server" if tr_cfg["run_mode"] == "server" else "head"
-        master_cmd = [
+        master_cmd: List[str] = []
+        if shutil.which("stdbuf"):
+            master_cmd += ["stdbuf", "-oL", "-eL"]
+        master_cmd += [
             str(master_bin),
             "--config", str(master_cfg_file),
             "--role", role,
