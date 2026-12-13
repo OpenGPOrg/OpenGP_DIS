@@ -11,6 +11,8 @@
     "prompt_file": "",
     "http_host": "0.0.0.0",
     "http_port": 8080,
+    "coordinator_type": "remote",
+    "coordinator_local_port": 8765,
     "coordinator_ws_url": "ws://129.159.229.155:8765",
     "vsi_signaling_ws_url": "",
     "vsi_cc_profile": "wifi",

@@ -205,6 +205,77 @@ def detect_local_ipv4(target_host: str = "192.168.8.128") -> str:
     return ""
 
 
+def is_tcp_port_open(host: str, port: int, timeout: float = 1.0) -> bool:
+    """Return True if a TCP service is accepting connections on host:port."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_local_coordinator(
+    master_repo: Path,
+    port: int,
+    ts_str: str,
+    log: ClusterLogger,
+    dry_run: bool,
+) -> Tuple[bool, Optional[subprocess.Popen]]:
+    """Start coordinator/coordinator.py locally on Master if not already listening on port."""
+    if dry_run:
+        log.decision(f"[dry-run] Would ensure local Coordinator on 0.0.0.0:{port}")
+        return True, None
+
+    if is_tcp_port_open("127.0.0.1", port):
+        log.decision(f"Local Coordinator already running on port {port} -> reusing existing instance")
+        return True, None
+
+    coord_script = master_repo / "coordinator" / "coordinator.py"
+    if not coord_script.exists():
+        log.error(f"Local Coordinator script missing: {coord_script}")
+        return False, None
+
+    coord_log_path = master_repo / "logs" / f"coordinator_{ts_str}.log"
+    coord_log_path.parent.mkdir(parents=True, exist_ok=True)
+    log.action(f"Starting local Coordinator on 0.0.0.0:{port} (log={coord_log_path})...")
+
+    coord_fp = open(coord_log_path, "w", encoding="utf-8", buffering=1)
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(coord_script), "--host", "0.0.0.0", "--port", str(port)],
+            cwd=str(master_repo),
+            stdout=coord_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except Exception as exc:
+        coord_fp.close()
+        log.error(f"Failed to launch local Coordinator: {exc}")
+        return False, None
+    finally:
+        coord_fp.close()
+
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            tail = coord_log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+            log.error(f"Local Coordinator exited early (rc={proc.returncode}):\n" + "\n".join(tail))
+            return False, None
+        if is_tcp_port_open("127.0.0.1", port, timeout=0.5):
+            log.ok(f"Local Coordinator started (pid={proc.pid}, port={port}, log={coord_log_path})")
+            return True, proc
+        time.sleep(0.25)
+
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    tail = coord_log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+    log.error(f"Timed out waiting for local Coordinator on port {port}:\n" + "\n".join(tail))
+    return False, None
+
+
 def format_prompt_preview(text: str, max_words: int = 5) -> str:
     """Return a short 5-word preview and total word count without dumping the full prompt."""
     words = text.split()
@@ -675,6 +746,8 @@ def main() -> int:
     parser.add_argument("--mode", choices=["prompt", "server"], help="Override run.run_mode")
     parser.add_argument("--model", help="Override run.model")
     parser.add_argument("--transport", help="Transport(s): vsi_p2p, libp2p, ipv4_tcp (comma-separated to sweep)")
+    parser.add_argument("--coordinator-type", choices=["local", "remote"], help="Coordinator mode: local (auto-start on Master) or remote")
+    parser.add_argument("--coordinator-port", type=int, help="Port for local Coordinator (default: 8765)")
     parser.add_argument("--prompt-file", help="Path to a plain-text file containing the prompt (supports newlines)")
     parser.add_argument("--io-timeout-ms", type=int, help="Override run.io_timeout_ms in ms (default: 600000)")
     parser.add_argument("--sync-code", action="store_true", help="Force sync source files to workers")
@@ -708,6 +781,10 @@ def main() -> int:
         run_cfg["model"] = args.model
     if args.transport:
         run_cfg["transport"] = args.transport
+    if args.coordinator_type:
+        run_cfg["coordinator_type"] = args.coordinator_type
+    if args.coordinator_port is not None:
+        run_cfg["coordinator_local_port"] = args.coordinator_port
     if args.prompt_file:
         run_cfg["prompt_file"] = args.prompt_file
     if args.io_timeout_ms is not None:
@@ -718,6 +795,11 @@ def main() -> int:
         run_cfg["rebuild"] = True
     if args.keep_workers:
         run_cfg["stop_workers_on_exit"] = False
+
+    coord_type = str(run_cfg.get("coordinator_type", "remote") or "remote").strip().lower()
+    if coord_type not in {"local", "remote"}:
+        print(f"[-] Invalid coordinator_type: {coord_type!r}. Allowed: local, remote", file=sys.stderr)
+        return 1
 
     valid_transports = {"vsi_p2p", "libp2p", "ipv4_tcp"}
     transports = [t.strip() for t in str(run_cfg.get("transport", "vsi_p2p")).split(",") if t.strip()]
@@ -800,209 +882,235 @@ def main() -> int:
         log.close()
         return 1
 
+    # 3.5 Local Coordinator auto-start (if coordinator_type=local)
+    local_coord_proc: Optional[subprocess.Popen] = None
+    if coord_type == "local":
+        coord_port = int(run_cfg.get("coordinator_local_port", 8765))
+        local_ip = (
+            str(master_cfg.get("advertise_host", "") or "").strip()
+            or detect_local_ipv4(workers[0]["host"] if workers else "192.168.8.128")
+            or "127.0.0.1"
+        )
+        run_cfg["coordinator_ws_url"] = f"ws://{local_ip}:{coord_port}"
+        log.decision(f"Coordinator mode=local -> {run_cfg['coordinator_ws_url']}")
+        ok_coord, local_coord_proc = ensure_local_coordinator(master_repo, coord_port, ts_str, log, args.dry_run)
+        if not ok_coord:
+            log.close()
+            return 1
+
     # 4+. Execute for each requested transport (sequentially, sharing the synced model)
     overall_rc = 0
-    for idx, tr in enumerate(transports):
-        tr_cfg = dict(run_cfg)
-        tr_cfg["transport"] = tr
-        if len(transports) > 1:
-            log.decision(f"=== Transport Sweep [{idx + 1}/{len(transports)}]: {tr} ===")
+    try:
+        for idx, tr in enumerate(transports):
+            tr_cfg = dict(run_cfg)
+            tr_cfg["transport"] = tr
+            if len(transports) > 1:
+                log.decision(f"=== Transport Sweep [{idx + 1}/{len(transports)}]: {tr} ===")
 
-        master_fallback_ip = detect_local_ipv4(workers[0]["host"]) if workers else detect_local_ipv4()
-        master_exec_cfg = make_node_config(tr_cfg, master_cfg, is_master=True, fallback_ipv4=master_fallback_ip)
-        master_cfg_file = master_repo / "config" / "cluster_auto_master.json"
-        master_cfg_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(master_cfg_file, "w", encoding="utf-8") as f:
-            json.dump(master_exec_cfg, f, indent=2)
-        log.ok(f"Wrote Master config ({tr}) -> {master_cfg_file}")
+            master_fallback_ip = detect_local_ipv4(workers[0]["host"]) if workers else detect_local_ipv4()
+            master_exec_cfg = make_node_config(tr_cfg, master_cfg, is_master=True, fallback_ipv4=master_fallback_ip)
+            master_cfg_file = master_repo / "config" / "cluster_auto_master.json"
+            master_cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(master_cfg_file, "w", encoding="utf-8") as f:
+                json.dump(master_exec_cfg, f, indent=2)
+            log.ok(f"Wrote Master config ({tr}) -> {master_cfg_file}")
 
-        for w in workers:
-            w_exec_cfg = make_node_config(tr_cfg, w, is_master=False, fallback_ipv4=str(w.get("host", "")))
-            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-                json.dump(w_exec_cfg, tf, indent=2)
-                tmp_path = Path(tf.name)
-            try:
-                log.action(f"[{w['name']}] Uploading runtime config ({tr}) -> {w['repo_dir']}/config/cluster_auto_worker.json")
-                ok = scp_to_worker(tmp_path, w, f"{w['repo_dir']}/config/cluster_auto_worker.json", dry_run=args.dry_run)
-                if not ok:
-                    log.error(f"[{w['name']}] Failed to upload config")
-                    log.close()
+            for w in workers:
+                w_exec_cfg = make_node_config(tr_cfg, w, is_master=False, fallback_ipv4=str(w.get("host", "")))
+                with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+                    json.dump(w_exec_cfg, tf, indent=2)
+                    tmp_path = Path(tf.name)
+                try:
+                    log.action(f"[{w['name']}] Uploading runtime config ({tr}) -> {w['repo_dir']}/config/cluster_auto_worker.json")
+                    ok = scp_to_worker(tmp_path, w, f"{w['repo_dir']}/config/cluster_auto_worker.json", dry_run=args.dry_run)
+                    if not ok:
+                        log.error(f"[{w['name']}] Failed to upload config")
+                        return 1
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+
+            for w in workers:
+                if not start_worker(w, tr, log, args.dry_run):
+                    stop_workers(workers, log, args.dry_run)
                     return 1
-            finally:
-                tmp_path.unlink(missing_ok=True)
 
-        for w in workers:
-            if not start_worker(w, tr, log, args.dry_run):
-                stop_workers(workers, log, args.dry_run)
-                log.close()
-                return 1
-
-        min_nodes = 1 + len(workers)
-        role = "server" if tr_cfg["run_mode"] == "server" else "head"
-        master_cmd: List[str] = []
-        if shutil.which("stdbuf"):
-            master_cmd += ["stdbuf", "-oL", "-eL"]
-        master_cmd += [
-            str(master_bin),
-            "--config", str(master_cfg_file),
-            "--role", role,
-            "--model", str(tr_cfg["model"]),
-            "--ctx-size", str(int(tr_cfg.get("ctx_size", 4096))),
-            "--max-tokens", str(int(tr_cfg.get("max_tokens", 256))),
-            "--min-nodes", str(min_nodes),
-        ]
-        if role == "server":
+            min_nodes = 1 + len(workers)
+            role = "server" if tr_cfg["run_mode"] == "server" else "head"
+            master_cmd: List[str] = []
+            if shutil.which("stdbuf"):
+                master_cmd += ["stdbuf", "-oL", "-eL"]
             master_cmd += [
-                "--host", str(tr_cfg.get("http_host", "0.0.0.0")),
-                "--port", str(int(tr_cfg.get("http_port", 8080))),
+                str(master_bin),
+                "--config", str(master_cfg_file),
+                "--role", role,
+                "--model", str(tr_cfg["model"]),
+                "--ctx-size", str(int(tr_cfg.get("ctx_size", 4096))),
+                "--max-tokens", str(int(tr_cfg.get("max_tokens", 256))),
+                "--min-nodes", str(min_nodes),
             ]
-        else:
-            master_cmd += ["--prompt", prompt_text]
+            if role == "server":
+                master_cmd += [
+                    "--host", str(tr_cfg.get("http_host", "0.0.0.0")),
+                    "--port", str(int(tr_cfg.get("http_port", 8080))),
+                ]
+            else:
+                master_cmd += ["--prompt", prompt_text]
 
-        cmd_preview = [c if i == 0 or master_cmd[i - 1] != "--prompt" else f"<prompt:{len(c.split())} words>" for i, c in enumerate(master_cmd)]
-        log.action(f"Launching Master ({role}, transport={tr}, min_nodes={min_nodes}): {' '.join(shlex.quote(c) for c in cmd_preview)}")
-        if args.dry_run:
-            log.ok(f"[dry-run] Transport '{tr}' dry run complete.")
-            continue
+            cmd_preview = [c if i == 0 or master_cmd[i - 1] != "--prompt" else f"<prompt:{len(c.split())} words>" for i, c in enumerate(master_cmd)]
+            log.action(f"Launching Master ({role}, transport={tr}, min_nodes={min_nodes}): {' '.join(shlex.quote(c) for c in cmd_preview)}")
+            if args.dry_run:
+                log.ok(f"[dry-run] Transport '{tr}' dry run complete.")
+                continue
 
-        master_proc: Optional[subprocess.Popen] = None
-        rc = 1
-        master_lines: List[str] = []
-        t_run_start = time.time()
-        stop_watchdog = threading.Event()
-        abort_reason: List[Optional[str]] = [None]
-        watchdog: Optional[threading.Thread] = None
-        try:
-            master_proc = subprocess.Popen(
-                master_cmd,
-                cwd=str(master_repo),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                bufsize=0,
-            )
+            master_proc: Optional[subprocess.Popen] = None
+            rc = 1
+            master_lines: List[str] = []
+            t_run_start = time.time()
+            stop_watchdog = threading.Event()
+            abort_reason: List[Optional[str]] = [None]
+            watchdog: Optional[threading.Thread] = None
+            try:
+                master_proc = subprocess.Popen(
+                    master_cmd,
+                    cwd=str(master_repo),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    bufsize=0,
+                )
 
-            def watch_workers() -> None:
-                while not stop_watchdog.wait(3.0):
-                    if master_proc is None or master_proc.poll() is not None:
-                        return
-                    for w in workers:
-                        if stop_watchdog.is_set() or master_proc.poll() is not None:
+                def watch_workers() -> None:
+                    while not stop_watchdog.wait(3.0):
+                        if master_proc is None or master_proc.poll() is not None:
                             return
-                        chk = ssh_cmd(
-                            w,
-                            "pgrep -f 'opengp_executor.*--role worker' >/dev/null && echo ALIVE || echo DEAD; "
-                            "tail -n 30 /tmp/opengp_worker.log 2>/dev/null || true",
-                            timeout=5,
-                        )
-                        if chk.returncode != 0:
-                            continue
-                        lines = (chk.stdout or "").splitlines()
-                        if not lines:
-                            continue
-                        state = lines[0].strip()
-                        reason: Optional[str] = None
-                        if state == "DEAD" and master_proc.poll() is None:
-                            reason = "worker process exited unexpectedly"
-                        else:
-                            for ln in lines[1:]:
-                                if any(m in ln for m in WORKER_FATAL_MARKERS):
-                                    reason = ln.strip()
-                                    break
-                        if reason:
-                            abort_reason[0] = f"[{w['name']}] {reason}"
-                            log.error(f"[{w['name']}] Fail-fast triggered during inference: {reason}")
-                            if master_proc.poll() is None:
-                                master_proc.terminate()
-                            stop_watchdog.set()
-                            return
+                        for w in workers:
+                            if stop_watchdog.is_set() or master_proc.poll() is not None:
+                                return
+                            chk = ssh_cmd(
+                                w,
+                                "pgrep -f 'opengp_executor.*--role worker' >/dev/null && echo ALIVE || echo DEAD; "
+                                "tail -n 30 /tmp/opengp_worker.log 2>/dev/null || true",
+                                timeout=5,
+                            )
+                            if chk.returncode != 0:
+                                continue
+                            lines = (chk.stdout or "").splitlines()
+                            if not lines:
+                                continue
+                            state = lines[0].strip()
+                            reason: Optional[str] = None
+                            if state == "DEAD" and master_proc.poll() is None:
+                                reason = "worker process exited unexpectedly"
+                            else:
+                                for ln in lines[1:]:
+                                    if any(m in ln for m in WORKER_FATAL_MARKERS):
+                                        reason = ln.strip()
+                                        break
+                            if reason:
+                                abort_reason[0] = f"[{w['name']}] {reason}"
+                                log.error(f"[{w['name']}] Fail-fast triggered during inference: {reason}")
+                                if master_proc.poll() is None:
+                                    master_proc.terminate()
+                                stop_watchdog.set()
+                                return
 
-            if workers:
-                watchdog = threading.Thread(target=watch_workers, daemon=True)
-                watchdog.start()
+                if workers:
+                    watchdog = threading.Thread(target=watch_workers, daemon=True)
+                    watchdog.start()
 
-            def forward_sig(signum: int, _frame: Any) -> None:
-                if master_proc and master_proc.poll() is None:
-                    master_proc.send_signal(signum)
+                def forward_sig(signum: int, _frame: Any) -> None:
+                    if master_proc and master_proc.poll() is None:
+                        master_proc.send_signal(signum)
 
-            signal.signal(signal.SIGINT, forward_sig)
-            signal.signal(signal.SIGTERM, forward_sig)
+                signal.signal(signal.SIGINT, forward_sig)
+                signal.signal(signal.SIGTERM, forward_sig)
 
-            assert master_proc.stdout is not None
-            fd = master_proc.stdout.fileno()
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            line_buf = ""
-            while True:
-                raw_bytes = os.read(fd, 256)
-                if not raw_bytes:
-                    tail = decoder.decode(b"", final=True)
-                    if tail:
-                        log.raw_chunk(tail)
-                        line_buf += tail
-                    if line_buf:
-                        master_lines.append(line_buf.rstrip("\r\n"))
+                assert master_proc.stdout is not None
+                fd = master_proc.stdout.fileno()
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                line_buf = ""
+                while True:
+                    raw_bytes = os.read(fd, 256)
+                    if not raw_bytes:
+                        tail = decoder.decode(b"", final=True)
+                        if tail:
+                            log.raw_chunk(tail)
+                            line_buf += tail
+                        if line_buf:
+                            master_lines.append(line_buf.rstrip("\r\n"))
+                        break
+                    chunk = decoder.decode(raw_bytes, final=False)
+                    if not chunk:
+                        continue
+                    log.raw_chunk(chunk)
+                    line_buf += chunk
+                    while "\n" in line_buf:
+                        complete, line_buf = line_buf.split("\n", 1)
+                        master_lines.append(complete.rstrip("\r"))
+                rc = master_proc.wait()
+                stop_watchdog.set()
+                if abort_reason[0]:
+                    rc = 1
+                    overall_rc = 1
+                    log.error(f"Master ({tr}) aborted by fail-fast watchdog: {abort_reason[0]}. Dumping worker logs...")
+                    dump_worker_logs(workers, log)
+                elif rc == 0:
+                    log.ok(f"Master ({tr}) exited cleanly (rc=0).")
+                else:
+                    overall_rc = rc
+                    log.error(f"Master ({tr}) exited with error (rc={rc}). Dumping worker logs...")
+                    dump_worker_logs(workers, log)
+            finally:
+                stop_watchdog.set()
+                if watchdog is not None:
+                    watchdog.join(timeout=6)
+                wall_sec = round(time.time() - t_run_start, 2)
+                metrics = parse_run_metrics(master_lines)
+                csv_path = Path(args.results_csv)
+                if not csv_path.is_absolute():
+                    csv_path = master_repo / csv_path
+                record = {
+                    "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+                    "status": "success" if rc == 0 else "failed",
+                    "exit_code": rc,
+                    "run_mode": tr_cfg["run_mode"],
+                    "model": tr_cfg["model"],
+                    "transport": tr,
+                    "num_nodes": min_nodes,
+                    "ctx_size": int(tr_cfg.get("ctx_size", 4096)),
+                    "max_tokens": int(tr_cfg.get("max_tokens", 256)),
+                    "prompt_preview": format_prompt_preview(prompt_text),
+                    "prompt_words": len(prompt_text.split()),
+                    "workers": [{"name": w["name"], "host": w["host"]} for w in workers],
+                    "wall_sec": wall_sec,
+                    "log_file": str(log.log_path),
+                    "metrics": metrics,
+                }
+                if abort_reason[0]:
+                    record["error_reason"] = abort_reason[0]
+                save_structured_results(master_repo, ts_str, csv_path, record, log)
+
+                is_last = (idx + 1 == len(transports))
+                if not is_last or tr_cfg.get("stop_workers_on_exit", True):
+                    stop_workers(workers, log, dry_run=False)
+                else:
+                    log.decision("stop_workers_on_exit=false -> leaving remote workers running")
+
+                if rc != 0 and args.fail_fast and not is_last:
+                    log.error("--fail-fast set -> aborting remaining transports in sweep.")
                     break
-                chunk = decoder.decode(raw_bytes, final=False)
-                if not chunk:
-                    continue
-                log.raw_chunk(chunk)
-                line_buf += chunk
-                while "\n" in line_buf:
-                    complete, line_buf = line_buf.split("\n", 1)
-                    master_lines.append(complete.rstrip("\r"))
-            rc = master_proc.wait()
-            stop_watchdog.set()
-            if abort_reason[0]:
-                rc = 1
-                overall_rc = 1
-                log.error(f"Master ({tr}) aborted by fail-fast watchdog: {abort_reason[0]}. Dumping worker logs...")
-                dump_worker_logs(workers, log)
-            elif rc == 0:
-                log.ok(f"Master ({tr}) exited cleanly (rc=0).")
+    finally:
+        if local_coord_proc is not None:
+            if run_cfg.get("stop_workers_on_exit", True):
+                log.action(f"Stopping local Coordinator (pid={local_coord_proc.pid})...")
+                local_coord_proc.terminate()
+                try:
+                    local_coord_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    local_coord_proc.kill()
             else:
-                overall_rc = rc
-                log.error(f"Master ({tr}) exited with error (rc={rc}). Dumping worker logs...")
-                dump_worker_logs(workers, log)
-        finally:
-            stop_watchdog.set()
-            if watchdog is not None:
-                watchdog.join(timeout=6)
-            wall_sec = round(time.time() - t_run_start, 2)
-            metrics = parse_run_metrics(master_lines)
-            csv_path = Path(args.results_csv)
-            if not csv_path.is_absolute():
-                csv_path = master_repo / csv_path
-            record = {
-                "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
-                "status": "success" if rc == 0 else "failed",
-                "exit_code": rc,
-                "run_mode": tr_cfg["run_mode"],
-                "model": tr_cfg["model"],
-                "transport": tr,
-                "num_nodes": min_nodes,
-                "ctx_size": int(tr_cfg.get("ctx_size", 4096)),
-                "max_tokens": int(tr_cfg.get("max_tokens", 256)),
-                "prompt_preview": format_prompt_preview(prompt_text),
-                "prompt_words": len(prompt_text.split()),
-                "workers": [{"name": w["name"], "host": w["host"]} for w in workers],
-                "wall_sec": wall_sec,
-                "log_file": str(log.log_path),
-                "metrics": metrics,
-            }
-            if abort_reason[0]:
-                record["error_reason"] = abort_reason[0]
-            save_structured_results(master_repo, ts_str, csv_path, record, log)
+                log.decision(f"stop_workers_on_exit=false -> leaving local Coordinator running (pid={local_coord_proc.pid})")
+        log.close()
 
-            is_last = (idx + 1 == len(transports))
-            if not is_last or tr_cfg.get("stop_workers_on_exit", True):
-                stop_workers(workers, log, dry_run=False)
-            else:
-                log.decision("stop_workers_on_exit=false -> leaving remote workers running")
-
-            if rc != 0 and args.fail_fast and not is_last:
-                log.error("--fail-fast set -> aborting remaining transports in sweep.")
-                break
-
-    log.close()
     return overall_rc
 
 
