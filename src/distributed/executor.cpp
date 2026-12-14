@@ -382,7 +382,7 @@ void DistributedExecutor::handle_assign_stage(const JsonValue & msg) {
     comm_->update_peer_directory(peer_dir);
 
     // Prepare P2P links during the ASSIGN_STAGE -> STAGE_READY window
-    if (!comm_->prepare_links(st.prev_node_id, st.next_node_id, st.head_node_id)) {
+    if (!comm_->prepare_links(st.prev_node_id, st.next_node_id, st.is_tail ? st.head_node_id : "")) {
         resp.set("ok", JsonValue::from_bool(false));
         resp.set("error", JsonValue::from_string("Communicator prepare_links() failed"));
         ws_.send_text(resp.dump());
