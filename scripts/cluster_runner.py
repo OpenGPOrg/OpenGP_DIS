@@ -239,11 +239,14 @@ def ensure_local_coordinator(
     coord_log_path.parent.mkdir(parents=True, exist_ok=True)
     log.action(f"Starting local Coordinator on 0.0.0.0:{port} (log={coord_log_path})...")
 
+    coord_env = os.environ.copy()
+    coord_env["PYTHONUNBUFFERED"] = "1"
     coord_fp = open(coord_log_path, "w", encoding="utf-8", buffering=1)
     try:
         proc = subprocess.Popen(
-            [sys.executable, str(coord_script), "--host", "0.0.0.0", "--port", str(port)],
+            [sys.executable, "-u", str(coord_script), "--host", "0.0.0.0", "--port", str(port)],
             cwd=str(master_repo),
+            env=coord_env,
             stdout=coord_fp,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -907,6 +910,16 @@ def main() -> int:
             if len(transports) > 1:
                 log.decision(f"=== Transport Sweep [{idx + 1}/{len(transports)}]: {tr} ===")
 
+            if coord_type == "local" and local_coord_proc is not None and local_coord_proc.poll() is not None:
+                coord_log_path = master_repo / "logs" / f"coordinator_{ts_str}.log"
+                tail = ""
+                if coord_log_path.exists():
+                    tail = "\n" + "\n".join(coord_log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
+                log.warn(f"Local Coordinator exited unexpectedly (rc={local_coord_proc.returncode}); restarting...{tail}")
+                ok_coord, local_coord_proc = ensure_local_coordinator(master_repo, coord_port, ts_str, log, args.dry_run)
+                if not ok_coord:
+                    return 1
+
             master_fallback_ip = detect_local_ipv4(workers[0]["host"]) if workers else detect_local_ipv4()
             master_exec_cfg = make_node_config(tr_cfg, master_cfg, is_master=True, fallback_ipv4=master_fallback_ip)
             master_cfg_file = master_repo / "config" / "cluster_auto_master.json"
@@ -1104,7 +1117,9 @@ def main() -> int:
                     break
     finally:
         if local_coord_proc is not None:
-            if run_cfg.get("stop_workers_on_exit", True):
+            if local_coord_proc.poll() is not None:
+                log.warn(f"Local Coordinator had already exited (rc={local_coord_proc.returncode}).")
+            elif run_cfg.get("stop_workers_on_exit", True):
                 log.action(f"Stopping local Coordinator (pid={local_coord_proc.pid})...")
                 local_coord_proc.terminate()
                 try:

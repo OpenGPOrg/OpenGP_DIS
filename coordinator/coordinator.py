@@ -390,8 +390,8 @@ async def run_server(host: str, port: int, stale_timeout: float, heartbeat_inter
         host,
         port,
         max_size=32 * 1024 * 1024,
-        ping_interval=20.0,
-        ping_timeout=20.0,
+        ping_interval=None,
+        ping_timeout=None,
     ):
         await asyncio.Future()
 
@@ -400,7 +400,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="OpenGP Distributed Coordinator (WebSocket Control Plane)")
     parser.add_argument("--host", default="0.0.0.0", help="Bind IP (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8765, help="Listen port (default: 8765)")
-    parser.add_argument("--stale-timeout", type=float, default=20.0, help="Worker heartbeat timeout in seconds")
+    parser.add_argument("--stale-timeout", type=float, default=600.0, help="Worker heartbeat timeout in seconds")
     parser.add_argument("--heartbeat-interval", type=float, default=5.0, help="Requested worker heartbeat interval")
     args = parser.parse_args()
     try:
