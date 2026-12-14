@@ -97,6 +97,7 @@ set_property(CACHE OPENGP_LIBP2P PROPERTY STRINGS AUTO ON OFF)
 set(OPENGP_DISTRIBUTED_SOURCES
     src/server/mini_json.cpp
     src/server/http_server.cpp
+    src/server/tool_parser.cpp
     src/distributed/config.cpp
     src/distributed/system_probe.cpp
     src/distributed/communicator.cpp

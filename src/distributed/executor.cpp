@@ -1,5 +1,6 @@
 #include "distributed/executor.h"
 #include "server/http_server.h"
+#include "server/tool_parser.h"
 
 #include <algorithm>
 #include <cctype>
@@ -78,15 +79,35 @@ std::string make_error_json(const std::string & message, const std::string & typ
     return root.dump();
 }
 
-std::string make_chunk_json(const std::string & id,
-                            int64_t             created,
-                            const std::string & model_id,
-                            const std::string & delta_role,
-                            const std::string & delta_content,
-                            const std::string & finish_reason) {
+std::string make_chunk_json(const std::string &                                   id,
+                            int64_t                                               created,
+                            const std::string &                                   model_id,
+                            const std::string &                                   delta_role,
+                            const std::string &                                   delta_content,
+                            const std::string &                                   finish_reason,
+                            const std::string &                                   delta_reasoning = "",
+                            const std::vector<opengp::server::ParsedToolCall> *   delta_tools     = nullptr,
+                            size_t                                                tool_index_base = 0) {
     JsonValue delta = JsonValue::object();
-    if (!delta_role.empty())    delta.set("role", JsonValue::from_string(delta_role));
-    if (!delta_content.empty()) delta.set("content", JsonValue::from_string(delta_content));
+    if (!delta_role.empty())      delta.set("role", JsonValue::from_string(delta_role));
+    if (!delta_content.empty())   delta.set("content", JsonValue::from_string(delta_content));
+    if (!delta_reasoning.empty()) delta.set("reasoning_content", JsonValue::from_string(delta_reasoning));
+    if (delta_tools && !delta_tools->empty()) {
+        JsonValue arr = JsonValue::array();
+        for (size_t i = 0; i < delta_tools->size(); ++i) {
+            const auto & tc = (*delta_tools)[i];
+            JsonValue fn = JsonValue::object();
+            fn.set("name", JsonValue::from_string(tc.name));
+            fn.set("arguments", JsonValue::from_string(tc.arguments_json));
+            JsonValue item = JsonValue::object();
+            item.set("index", JsonValue::from_int(static_cast<int64_t>(tool_index_base + i)));
+            item.set("id", JsonValue::from_string(tc.id));
+            item.set("type", JsonValue::from_string("function"));
+            item.set("function", std::move(fn));
+            arr.push_back(std::move(item));
+        }
+        delta.set("tool_calls", std::move(arr));
+    }
 
     JsonValue choice = JsonValue::object();
     choice.set("index", JsonValue::from_int(0));
@@ -105,16 +126,39 @@ std::string make_chunk_json(const std::string & id,
     return root.dump();
 }
 
-std::string make_completion_json(const std::string & id,
-                                 int64_t             created,
-                                 const std::string & model_id,
-                                 const std::string & content,
-                                 const std::string & finish_reason,
-                                 int64_t             prompt_tokens,
-                                 int64_t             completion_tokens) {
+std::string make_completion_json(const std::string &                                 id,
+                                 int64_t                                             created,
+                                 const std::string &                                 model_id,
+                                 const std::string &                                 content,
+                                 const std::string &                                 finish_reason,
+                                 int64_t                                             prompt_tokens,
+                                 int64_t                                             completion_tokens,
+                                 const std::string &                                 reasoning_content = "",
+                                 const std::vector<opengp::server::ParsedToolCall> & tool_calls        = {}) {
     JsonValue msg = JsonValue::object();
     msg.set("role", JsonValue::from_string("assistant"));
-    msg.set("content", JsonValue::from_string(content));
+    if (content.empty() && !tool_calls.empty()) {
+        msg.set("content", JsonValue::null());
+    } else {
+        msg.set("content", JsonValue::from_string(content));
+    }
+    if (!reasoning_content.empty()) {
+        msg.set("reasoning_content", JsonValue::from_string(reasoning_content));
+    }
+    if (!tool_calls.empty()) {
+        JsonValue arr = JsonValue::array();
+        for (const auto & tc : tool_calls) {
+            JsonValue fn = JsonValue::object();
+            fn.set("name", JsonValue::from_string(tc.name));
+            fn.set("arguments", JsonValue::from_string(tc.arguments_json));
+            JsonValue item = JsonValue::object();
+            item.set("id", JsonValue::from_string(tc.id));
+            item.set("type", JsonValue::from_string("function"));
+            item.set("function", std::move(fn));
+            arr.push_back(std::move(item));
+        }
+        msg.set("tool_calls", std::move(arr));
+    }
 
     JsonValue choice = JsonValue::object();
     choice.set("index", JsonValue::from_int(0));
@@ -172,9 +216,51 @@ bool extract_messages(const JsonValue & body, std::vector<perception::ChatMessag
             err = "Message 'content' must be a string, null, or text-part array";
             return false;
         }
-        out.push_back({ role_v->as_string(), std::move(content) });
+
+        perception::ChatMessage cm;
+        cm.role         = role_v->as_string();
+        cm.content      = std::move(content);
+        cm.tool_call_id = jstr(item, "tool_call_id");
+        cm.name         = jstr(item, "name");
+
+        if (const JsonValue * tcs = item.find("tool_calls"); tcs && tcs->is_array()) {
+            for (const JsonValue & tc_v : tcs->as_array()) {
+                if (!tc_v.is_object()) continue;
+                perception::ToolCallSpec spec;
+                spec.id = jstr(tc_v, "id");
+                if (const JsonValue * fn_v = tc_v.find("function"); fn_v && fn_v->is_object()) {
+                    spec.name = jstr(*fn_v, "name");
+                    if (const JsonValue * args_v = fn_v->find("arguments")) {
+                        if (args_v->is_string()) {
+                            spec.arguments_json = args_v->as_string();
+                        } else if (args_v->is_object() || args_v->is_array()) {
+                            spec.arguments_json = args_v->dump();
+                        }
+                    }
+                }
+                if (!spec.name.empty()) {
+                    cm.tool_calls.push_back(std::move(spec));
+                }
+            }
+        }
+
+        out.push_back(std::move(cm));
     }
     return true;
+}
+
+void extract_tools(const JsonValue & body, std::vector<std::string> & tools_json_out) {
+    tools_json_out.clear();
+    if (const JsonValue * tc = body.find("tool_choice"); tc && tc->is_string() && tc->as_string() == "none") {
+        return;
+    }
+    const JsonValue * tools_v = body.find("tools");
+    if (!tools_v || !tools_v->is_array()) return;
+    for (const JsonValue & t : tools_v->as_array()) {
+        if (t.is_object()) {
+            tools_json_out.push_back(t.dump());
+        }
+    }
 }
 
 } // namespace
@@ -575,6 +661,14 @@ void DistributedExecutor::worker_data_loop() {
             if (!stage_loaded_ || in_msg.session_id != hash_session_id(stage_.session_id)) {
                 std::fprintf(stderr, "[-] Worker: session mismatch or stage unloaded\n");
                 continue;
+            }
+            if (!pkt_in.pos_ids.empty()) {
+                const size_t target_past = static_cast<size_t>(std::max<int32_t>(0, pkt_in.pos_ids[0]));
+                if (target_past == 0) {
+                    reasoning_.reset_kv_cache();
+                } else if (target_past < reasoning_.get_kv_cache().get_n_past()) {
+                    reasoning_.truncate_kv_cache(target_past);
+                }
             }
             if (!reasoning_.forward_packet(pkt_in, pkt_out)) {
                 std::fprintf(stderr, "[-] Worker: ReasoningEngine::forward_packet failed\n");
@@ -1098,6 +1192,7 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
               << "=================================================================\n" << std::flush;
 
     uint64_t req_seq = 0;
+    std::vector<int32_t> cached_tokens;
 
     auto handle_request = [&](const opengp::server::HttpRequest & hreq, opengp::server::HttpConnection & conn) {
         if (hreq.method == "OPTIONS") {
@@ -1152,6 +1247,9 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             return;
         }
 
+        std::vector<std::string> tools_json;
+        extract_tools(body, tools_json);
+
         responder::SamplerConfig sc = default_sampler;
         if (const auto * v = body.find("temperature"); v && v->is_number())       sc.temperature    = static_cast<float>(v->as_double());
         if (const auto * v = body.find("top_p");       v && v->is_number())       sc.top_p          = static_cast<float>(v->as_double());
@@ -1188,7 +1286,7 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
         for (const auto & s : stop_seqs) max_stop_len = std::max(max_stop_len, s.size());
 
         perception::PerceptionOutput p_out;
-        if (!perception_.process_messages(messages, p_out) || p_out.n_tokens == 0) {
+        if (!perception_.process_messages(messages, p_out, tools_json) || p_out.n_tokens == 0) {
             conn.send_json(500, "Internal Server Error", make_error_json("Perception pipeline failed", "server_error"));
             return;
         }
@@ -1200,24 +1298,44 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             return;
         }
 
-        if (req_seq > 0 || reasoning_.get_kv_cache().get_n_past() > 0) {
-            if (!reset_all_stages()) {
-                conn.send_json(500, "Internal Server Error",
-                               make_error_json("Failed to reset distributed KV cache across stages", "server_error"));
-                return;
-            }
-        } else {
-            responding_.reset();
-            if (comm_) comm_->reset_traffic_stats();
+        // Distributed KV Cache Prefix Reuse (Zero-RPC via pos_ids[0])
+        size_t prefix_len = 0;
+        const size_t max_reusable = (p_out.n_tokens > 1) ? (p_out.n_tokens - 1) : 0;
+        while (prefix_len < max_reusable && prefix_len < cached_tokens.size() &&
+               cached_tokens[prefix_len] == p_out.token_ids[prefix_len]) {
+            ++prefix_len;
         }
+        if (reasoning_.get_config().is_hybrid_ssm() &&
+            prefix_len < reasoning_.get_kv_cache().get_n_past()) {
+            prefix_len = 0;
+        }
+
+        if (prefix_len == 0) {
+            reasoning_.reset_kv_cache();
+        } else if (prefix_len < reasoning_.get_kv_cache().get_n_past()) {
+            reasoning_.truncate_kv_cache(prefix_len);
+        }
+        responding_.reset();
+        if (comm_) comm_->reset_traffic_stats();
+
+        const size_t d_model      = static_cast<size_t>(reasoning_.get_config().d_model);
+        const size_t delta_tokens = p_out.n_tokens - prefix_len;
+        std::vector<float> delta_H(
+            p_out.H_0.begin() + static_cast<std::ptrdiff_t>(prefix_len * d_model),
+            p_out.H_0.end());
+        std::vector<int32_t> delta_pos(
+            p_out.pos_ids.begin() + static_cast<std::ptrdiff_t>(prefix_len),
+            p_out.pos_ids.end());
 
         auto t_pp_start = std::chrono::high_resolution_clock::now();
         std::vector<float> h_last;
-        if (!run_distributed_step(p_out.H_0, p_out.pos_ids, p_out.n_tokens, 0, h_last)) {
+        if (!run_distributed_step(delta_H, delta_pos, delta_tokens, 0, h_last)) {
+            cached_tokens.clear();
             conn.send_json(500, "Internal Server Error",
                            make_error_json("Distributed prefill failed", "server_error"));
             return;
         }
+        cached_tokens = p_out.token_ids;
         auto t_pp_end = std::chrono::high_resolution_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp_end - t_pp_start).count();
         const CommTrafficStats pp_net = comm_ ? comm_->get_traffic_stats() : CommTrafficStats{};
@@ -1235,23 +1353,38 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
         }
 
         std::vector<int32_t> recent_tokens = p_out.token_ids;
-        const size_t         d_model       = static_cast<size_t>(reasoning_.get_config().d_model);
         std::vector<float>   next_emb(d_model);
 
         std::string full_reply;
+        std::string full_reasoning;
+        std::vector<opengp::server::ParsedToolCall> parsed_tool_calls;
+        opengp::server::StreamToolParser tool_parser("call_opengp_" + std::to_string(req_seq), !tools_json.empty());
+
         std::string pending;
         std::string finish_reason = "length";
         size_t      gen_tokens    = 0;
         bool        client_alive  = true;
 
-        auto emit_text = [&](const std::string & text) {
-            if (text.empty()) return;
-            full_reply += text;
-            if (stream && client_alive) {
-                if (!conn.send_sse_data(make_chunk_json(comp_id, created, popts.model_id, "", text, ""))) {
+        auto emit_delta = [&](const opengp::server::ToolParseDelta & d) {
+            if (!d.content.empty()) full_reply += d.content;
+            if (!d.reasoning.empty()) full_reasoning += d.reasoning;
+            const size_t base_idx = parsed_tool_calls.size();
+            for (const auto & tc : d.tool_calls) {
+                parsed_tool_calls.push_back(tc);
+            }
+            if (stream && client_alive &&
+                (!d.content.empty() || !d.reasoning.empty() || !d.tool_calls.empty())) {
+                if (!conn.send_sse_data(make_chunk_json(
+                        comp_id, created, popts.model_id, "", d.content, "",
+                        d.reasoning, d.tool_calls.empty() ? nullptr : &d.tool_calls, base_idx))) {
                     client_alive = false;
                 }
             }
+        };
+
+        auto emit_text = [&](const std::string & text) {
+            if (text.empty()) return;
+            emit_delta(tool_parser.feed(text));
         };
 
         auto t_dec_start = std::chrono::high_resolution_clock::now();
@@ -1307,8 +1440,14 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             std::vector<int32_t> pos = { static_cast<int32_t>(reasoning_.get_kv_cache().get_n_past()) };
             if (!run_distributed_step(next_emb, pos, 1, static_cast<uint32_t>(step + 1), h_last)) {
                 finish_reason = "network_error";
+                cached_tokens.clear();
                 break;
             }
+            cached_tokens.push_back(next_id);
+        }
+
+        if (!client_alive || finish_reason == "network_error") {
+            cached_tokens.clear();
         }
 
         std::string tail = responding_.flush();
@@ -1331,16 +1470,24 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             } else {
                 emit_text(tail);
             }
+            emit_delta(tool_parser.flush());
+        }
+
+        if (finish_reason == "stop" && !parsed_tool_calls.empty()) {
+            finish_reason = "tool_calls";
         }
 
         auto t_dec_end = std::chrono::high_resolution_clock::now();
         double dec_ms  = std::chrono::duration<double, std::milli>(t_dec_end - t_dec_start).count();
         const CommTrafficStats tot_net = comm_ ? comm_->get_traffic_stats() : CommTrafficStats{};
-        double pp_tps  = (pp_ms > 0.0) ? (p_out.n_tokens * 1000.0 / pp_ms) : 0.0;
+        double pp_tps  = (pp_ms > 0.0) ? (delta_tokens * 1000.0 / pp_ms) : 0.0;
         double dec_tps = (dec_ms > 0.0) ? (gen_tokens * 1000.0 / dec_ms) : 0.0;
 
         std::cout << "[Req #" << req_seq << "] msgs=" << messages.size()
-                  << " | prefill=" << p_out.n_tokens << " @ " << std::fixed << std::setprecision(1) << pp_tps << " tok/s"
+                  << " | prompt=" << p_out.n_tokens
+                  << " (reused=" << prefix_len << ", prefill=" << delta_tokens
+                  << " @ " << std::fixed << std::setprecision(1) << pp_tps << " tok/s)"
+                  << " | tools=" << parsed_tool_calls.size()
                   << " | gen=" << gen_tokens << " @ " << std::setprecision(2) << dec_tps << " tok/s"
                   << " | stop=" << finish_reason
                   << " | Net TX=" << format_bytes(tot_net.tx_bytes)
@@ -1356,7 +1503,9 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             conn.send_json(200, "OK",
                            make_completion_json(comp_id, created, popts.model_id, full_reply, finish_reason,
                                                 static_cast<int64_t>(p_out.n_tokens),
-                                                static_cast<int64_t>(gen_tokens)));
+                                                static_cast<int64_t>(gen_tokens),
+                                                full_reasoning,
+                                                parsed_tool_calls));
         }
     };
 
