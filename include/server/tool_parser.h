@@ -34,10 +34,13 @@ private:
         TEXT,
         THINK,
         TOOL_CALL,
+        BARE_TOOL_CALL,
     };
 
     void process(ToolParseDelta & out, bool is_flush);
-    bool try_emit_tool_call(const std::string & raw_inner, ParsedToolCall & out_call);
+    bool try_emit_tool_call(const std::string & raw_inner,
+                            ParsedToolCall &    out_call,
+                            bool                require_arguments = false);
 
     std::string call_id_prefix_;
     bool        parse_tools_ = true;
@@ -45,6 +48,9 @@ private:
     std::string buf_;
     std::string inner_;
     size_t      next_idx_    = 0;
+    int         brace_depth_ = 0;
+    bool        in_str_      = false;
+    bool        esc_         = false;
 };
 
 } // namespace server

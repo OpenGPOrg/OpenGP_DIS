@@ -28,6 +28,96 @@ size_t suffix_prefix_overlap(const std::string & text, const std::string & tag) 
     return 0;
 }
 
+// Converts JS-like unquoted object keys (e.g. {name: "x", arguments: {url: "y"}}) into valid JSON.
+std::string quote_unquoted_json_keys(const std::string & s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    bool in_str     = false;
+    bool esc        = false;
+    bool expect_key = false;
+
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (in_str) {
+            out.push_back(c);
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+
+        if (c == '"') {
+            in_str     = true;
+            expect_key = false;
+            out.push_back(c);
+            continue;
+        }
+        if (c == '{' || c == ',') {
+            expect_key = true;
+            out.push_back(c);
+            continue;
+        }
+        if (expect_key) {
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                out.push_back(c);
+                continue;
+            }
+            if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+                size_t j = i;
+                while (j < s.size() && (std::isalnum(static_cast<unsigned char>(s[j])) || s[j] == '_')) {
+                    ++j;
+                }
+                size_t k = j;
+                while (k < s.size() && std::isspace(static_cast<unsigned char>(s[k]))) {
+                    ++k;
+                }
+                if (k < s.size() && s[k] == ':') {
+                    out.push_back('"');
+                    out.append(s, i, j - i);
+                    out.push_back('"');
+                    out.append(s, j, k - j + 1);
+                    i          = k;
+                    expect_key = false;
+                    continue;
+                }
+            }
+            expect_key = false;
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+// Returns: 1 = matches {"name": or {name:, 0 = definitely not, -1 = need more bytes
+int match_bare_tool_prefix(const std::string & buf, size_t brace_pos, bool is_flush) {
+    size_t i = brace_pos + 1;
+    while (i < buf.size() && std::isspace(static_cast<unsigned char>(buf[i]))) ++i;
+    if (i >= buf.size()) return is_flush ? 0 : -1;
+
+    static const std::string kQuoted   = "\"name\"";
+    static const std::string kUnquoted = "name";
+    const std::string * target         = (buf[i] == '"') ? &kQuoted : &kUnquoted;
+
+    const size_t avail = buf.size() - i;
+    if (avail < target->size()) {
+        if (target->compare(0, avail, buf, i, avail) == 0) {
+            return is_flush ? 0 : -1;
+        }
+        return 0;
+    }
+    if (buf.compare(i, target->size(), *target) != 0) {
+        return 0;
+    }
+    i += target->size();
+    while (i < buf.size() && std::isspace(static_cast<unsigned char>(buf[i]))) ++i;
+    if (i >= buf.size()) return is_flush ? 0 : -1;
+    return (buf[i] == ':') ? 1 : 0;
+}
+
 } // namespace
 
 StreamToolParser::StreamToolParser(std::string call_id_prefix, bool parse_tools)
@@ -47,14 +137,19 @@ ToolParseDelta StreamToolParser::flush() {
     return out;
 }
 
-bool StreamToolParser::try_emit_tool_call(const std::string & raw_inner, ParsedToolCall & out_call) {
+bool StreamToolParser::try_emit_tool_call(const std::string & raw_inner,
+                                          ParsedToolCall &    out_call,
+                                          bool                require_arguments) {
     std::string trimmed = trim_copy(raw_inner);
     if (trimmed.empty()) return false;
 
     JsonValue parsed;
     std::string err;
     if (!JsonValue::parse(trimmed, parsed, err) || !parsed.is_object()) {
-        return false;
+        std::string fixed = quote_unquoted_json_keys(trimmed);
+        if (!JsonValue::parse(fixed, parsed, err) || !parsed.is_object()) {
+            return false;
+        }
     }
 
     const JsonValue * name_v = parsed.find("name");
@@ -62,8 +157,13 @@ bool StreamToolParser::try_emit_tool_call(const std::string & raw_inner, ParsedT
         return false;
     }
 
+    const JsonValue * args_v = parsed.find("arguments");
+    if (require_arguments && !args_v) {
+        return false;
+    }
+
     std::string args_json = "{}";
-    if (const JsonValue * args_v = parsed.find("arguments")) {
+    if (args_v) {
         if (args_v->is_string()) {
             args_json = args_v->as_string().empty() ? "{}" : args_v->as_string();
         } else if (args_v->is_object() || args_v->is_array()) {
@@ -87,15 +187,48 @@ void StreamToolParser::process(ToolParseDelta & out, bool is_flush) {
         if (state_ == State::TEXT) {
             size_t p_think = buf_.find(kThinkOpen);
             size_t p_tool  = parse_tools_ ? buf_.find(kToolOpen) : std::string::npos;
+            size_t p_brace = parse_tools_ ? buf_.find('{') : std::string::npos;
 
-            if (p_think != std::string::npos || p_tool != std::string::npos) {
-                bool use_tool = (p_tool != std::string::npos) &&
-                                (p_think == std::string::npos || p_tool < p_think);
-                size_t pos = use_tool ? p_tool : p_think;
-                if (pos > 0) {
-                    out.content += buf_.substr(0, pos);
+            size_t earliest = p_think;
+            if (p_tool != std::string::npos && (earliest == std::string::npos || p_tool < earliest)) {
+                earliest = p_tool;
+            }
+            if (p_brace != std::string::npos && (earliest == std::string::npos || p_brace < earliest)) {
+                earliest = p_brace;
+            }
+
+            if (earliest != std::string::npos) {
+                if (earliest == p_brace) {
+                    int m = match_bare_tool_prefix(buf_, p_brace, is_flush);
+                    if (m < 0) {
+                        if (p_brace > 0) {
+                            out.content += buf_.substr(0, p_brace);
+                            buf_.erase(0, p_brace);
+                        }
+                        break;
+                    }
+                    if (m == 0) {
+                        out.content += buf_.substr(0, p_brace + 1);
+                        buf_.erase(0, p_brace + 1);
+                        continue;
+                    }
+                    if (p_brace > 0) {
+                        out.content += buf_.substr(0, p_brace);
+                        buf_.erase(0, p_brace);
+                    }
+                    state_       = State::BARE_TOOL_CALL;
+                    brace_depth_ = 0;
+                    in_str_      = false;
+                    esc_         = false;
+                    inner_.clear();
+                    continue;
                 }
-                buf_.erase(0, pos + (use_tool ? kToolOpen.size() : kThinkOpen.size()));
+
+                bool use_tool = (earliest == p_tool);
+                if (earliest > 0) {
+                    out.content += buf_.substr(0, earliest);
+                }
+                buf_.erase(0, earliest + (use_tool ? kToolOpen.size() : kThinkOpen.size()));
                 state_ = use_tool ? State::TOOL_CALL : State::THINK;
                 inner_.clear();
                 continue;
@@ -140,13 +273,62 @@ void StreamToolParser::process(ToolParseDelta & out, bool is_flush) {
             break;
         }
 
+        if (state_ == State::BARE_TOOL_CALL) {
+            size_t consumed = 0;
+            bool closed     = false;
+            for (; consumed < buf_.size(); ++consumed) {
+                char c = buf_[consumed];
+                inner_.push_back(c);
+                if (in_str_) {
+                    if (esc_) {
+                        esc_ = false;
+                    } else if (c == '\\') {
+                        esc_ = true;
+                    } else if (c == '"') {
+                        in_str_ = false;
+                    }
+                    continue;
+                }
+                if (c == '"') {
+                    in_str_ = true;
+                } else if (c == '{') {
+                    ++brace_depth_;
+                } else if (c == '}') {
+                    --brace_depth_;
+                    if (brace_depth_ == 0) {
+                        ++consumed;
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            buf_.erase(0, consumed);
+            if (closed) {
+                ParsedToolCall tc;
+                if (try_emit_tool_call(inner_, tc, true)) {
+                    out.tool_calls.push_back(std::move(tc));
+                } else {
+                    out.content += inner_;
+                }
+                inner_.clear();
+                state_ = State::TEXT;
+                continue;
+            }
+            if (is_flush) {
+                out.content += inner_;
+                inner_.clear();
+                state_ = State::TEXT;
+            }
+            break;
+        }
+
         // State::TOOL_CALL
         size_t p_close = buf_.find(kToolClose);
         if (p_close != std::string::npos) {
             inner_ += buf_.substr(0, p_close);
             buf_.erase(0, p_close + kToolClose.size());
             ParsedToolCall tc;
-            if (try_emit_tool_call(inner_, tc)) {
+            if (try_emit_tool_call(inner_, tc, false)) {
                 out.tool_calls.push_back(std::move(tc));
             } else {
                 out.content += kToolOpen + inner_ + kToolClose;
@@ -159,7 +341,7 @@ void StreamToolParser::process(ToolParseDelta & out, bool is_flush) {
             inner_ += buf_;
             buf_.clear();
             ParsedToolCall tc;
-            if (try_emit_tool_call(inner_, tc)) {
+            if (try_emit_tool_call(inner_, tc, false)) {
                 out.tool_calls.push_back(std::move(tc));
             } else {
                 out.content += kToolOpen + inner_;
