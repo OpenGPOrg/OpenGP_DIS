@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <vector>
 
 namespace opengp {
 namespace reasoner {
@@ -27,16 +29,195 @@ struct ggml_tensor * linear_proj(struct ggml_context *      ctx,
     return y;
 }
 
-// Common Post-Attention/Post-SSM RMSNorm + SwiGLU FFN + Residual 2
-struct ggml_tensor * build_swiglu_residual(struct ggml_context * ctx,
-                                           struct ggml_tensor *  H_mid,
-                                           const LayerWeights &  w,
-                                           float                 eps) {
-    struct ggml_tensor * ffn_in = rms_norm_weighted(ctx, H_mid, w.ffn_norm, eps);
-    struct ggml_tensor * gate   = ggml_silu(ctx, ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_gate), ffn_in));
-    struct ggml_tensor * up     = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_up), ffn_in);
-    struct ggml_tensor * ffn_out = ggml_mul_mat(
-        ctx, const_cast<struct ggml_tensor *>(w.w_down), ggml_mul(ctx, gate, up));
+// Dense SwiGLU FFN on already-normalized input `ffn_in` (preserves exact op order for CPU/CUDA fusion)
+struct ggml_tensor * build_dense_ffn(struct ggml_context * ctx,
+                                     struct ggml_cgraph *  graph,
+                                     const LayerWeights &  w,
+                                     struct ggml_tensor *  ffn_in,
+                                     bool                  use_swiglu) {
+    struct ggml_tensor * gate_proj = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_gate), ffn_in);
+    struct ggml_tensor * up_proj   = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_up), ffn_in);
+    ggml_build_forward_expand(graph, gate_proj);
+    ggml_build_forward_expand(graph, up_proj);
+    struct ggml_tensor * ffn_act = use_swiglu
+                                       ? ggml_swiglu_split(ctx, gate_proj, up_proj)
+                                       : ggml_mul(ctx, ggml_silu(ctx, gate_proj), up_proj);
+    return ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_down), ffn_act);
+}
+
+struct MoERouteTensors {
+    struct ggml_tensor * selected_experts = nullptr; // [K, n_tokens] (I32)
+    struct ggml_tensor * weights          = nullptr; // [1, K, n_tokens] (F32)
+};
+
+// Shared MoE router: logits -> gating -> top-k -> gather -> optional renorm & scale
+MoERouteTensors build_moe_router(struct ggml_context * ctx,
+                                 struct ggml_cgraph *  graph,
+                                 const ModelConfig &   cfg,
+                                 const LayerWeights &  w,
+                                 struct ggml_tensor *  ffn_in,
+                                 int                   n_tokens) {
+    const int64_t E = cfg.n_experts;
+    const int64_t K = cfg.n_experts_used;
+
+    // 1. Router logits [E, n_tokens]
+    struct ggml_tensor * logits = linear_proj(ctx, ffn_in, w.ffn_gate_inp, w.ffn_gate_inp_b);
+
+    // 2. Gating function
+    struct ggml_tensor * probs = nullptr;
+    switch (cfg.expert_gating_func) {
+        case ExpertGatingFunc::SOFTMAX:
+            probs = ggml_soft_max(ctx, logits);
+            break;
+        case ExpertGatingFunc::SIGMOID:
+            probs = ggml_sigmoid(ctx, logits);
+            break;
+        case ExpertGatingFunc::SOFTMAX_WEIGHT:
+            probs = logits;
+            break;
+    }
+
+    // 3. Top-K expert selection [K, n_tokens] (I32, distinct in-range IDs; enables backend topk_moe fusion)
+    struct ggml_tensor * selected_experts = ggml_argsort_top_k(ctx, probs, static_cast<int>(K));
+
+    // 4. Gather routing weights [1, K, n_tokens]
+    struct ggml_tensor * probs_3d = ggml_reshape_3d(ctx, probs, 1, E, n_tokens);
+    struct ggml_tensor * weights  = ggml_get_rows(ctx, probs_3d, selected_experts);
+
+    if (cfg.expert_gating_func == ExpertGatingFunc::SOFTMAX_WEIGHT) {
+        weights = ggml_reshape_2d(ctx, weights, K, n_tokens);
+        weights = ggml_soft_max(ctx, weights);
+        weights = ggml_reshape_3d(ctx, weights, 1, K, n_tokens);
+    }
+
+    if (cfg.expert_weights_norm) {
+        weights = ggml_reshape_2d(ctx, weights, K, n_tokens);
+        struct ggml_tensor * weights_sum = ggml_sum_rows(ctx, weights); // [1, n_tokens]
+        // Clamp denominator to smallest positive normal F16 value (exact llama.cpp behavior)
+        weights_sum = ggml_clamp(ctx, weights_sum, 6.103515625e-5f, std::numeric_limits<float>::infinity());
+        weights     = ggml_div(ctx, weights, weights_sum);
+        weights     = ggml_reshape_3d(ctx, weights, 1, K, n_tokens);
+    }
+
+    if (cfg.expert_weights_scale != 0.0f && cfg.expert_weights_scale != 1.0f) {
+        weights = ggml_scale(ctx, weights, cfg.expert_weights_scale);
+    }
+
+    // Expand weights early so backend topk_moe fusion patterns can match cleanly
+    ggml_build_forward_expand(graph, weights);
+
+    MoERouteTensors r;
+    r.selected_experts = selected_experts;
+    r.weights          = weights;
+    return r;
+}
+
+// Shared indexed routed-expert SwiGLU + weighted canonical reduction over [k_len, n_tokens]
+struct ggml_tensor * build_routed_experts_core(struct ggml_context *      ctx,
+                                               struct ggml_cgraph *       graph,
+                                               int64_t                    d_model,
+                                               const struct ggml_tensor * gate_exps,
+                                               const struct ggml_tensor * up_exps,
+                                               const struct ggml_tensor * down_exps,
+                                               struct ggml_tensor *       ffn_in,
+                                               struct ggml_tensor *       expert_ids,
+                                               struct ggml_tensor *       weights,
+                                               int64_t                    k_len,
+                                               int                        n_tokens,
+                                               bool                       use_swiglu) {
+    struct ggml_tensor * cur_3d = ggml_reshape_3d(ctx, ffn_in, d_model, 1, n_tokens);
+    struct ggml_tensor * up     = ggml_mul_mat_id(ctx, const_cast<struct ggml_tensor *>(up_exps),   cur_3d, expert_ids);
+    struct ggml_tensor * gate   = ggml_mul_mat_id(ctx, const_cast<struct ggml_tensor *>(gate_exps), cur_3d, expert_ids);
+    ggml_build_forward_expand(graph, up);
+    ggml_build_forward_expand(graph, gate);
+
+    struct ggml_tensor * act = use_swiglu
+                                   ? ggml_swiglu_split(ctx, gate, up)
+                                   : ggml_mul(ctx, ggml_silu(ctx, gate), up);
+
+    struct ggml_tensor * experts = ggml_mul_mat_id(ctx, const_cast<struct ggml_tensor *>(down_exps), act, expert_ids);
+
+    // Weight and reduce across k_len selected slots in canonical slot order
+    experts = ggml_mul(ctx, experts, weights);
+    ggml_build_forward_expand(graph, experts);
+
+    std::vector<struct ggml_tensor *> cur_experts(static_cast<size_t>(k_len), nullptr);
+    for (int64_t i = 0; i < k_len; ++i) {
+        cur_experts[i] = ggml_view_2d(ctx, experts, d_model, n_tokens,
+                                      experts->nb[2], static_cast<size_t>(i) * experts->nb[1]);
+        ggml_build_forward_expand(graph, cur_experts[i]);
+    }
+
+    struct ggml_tensor * moe_out = cur_experts[0];
+    for (int64_t i = 1; i < k_len; ++i) {
+        moe_out = ggml_add(ctx, moe_out, cur_experts[i]);
+        ggml_build_forward_expand(graph, moe_out);
+    }
+    if (k_len == 1) {
+        moe_out = ggml_cont(ctx, moe_out);
+    }
+    return moe_out;
+}
+
+// Optional (sigmoid-gated) Shared Expert branch (Qwen2-MoE, Qwen3.5-MoE)
+struct ggml_tensor * build_shared_expert(struct ggml_context * ctx,
+                                         struct ggml_cgraph *  graph,
+                                         const LayerWeights &  w,
+                                         struct ggml_tensor *  ffn_in,
+                                         bool                  use_swiglu) {
+    if (!w.has_shared_expert()) return nullptr;
+
+    struct ggml_tensor * sh_gate = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.ffn_gate_shexp), ffn_in);
+    struct ggml_tensor * sh_up   = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.ffn_up_shexp),   ffn_in);
+    ggml_build_forward_expand(graph, sh_gate);
+    ggml_build_forward_expand(graph, sh_up);
+
+    struct ggml_tensor * sh_act = use_swiglu
+                                      ? ggml_swiglu_split(ctx, sh_gate, sh_up)
+                                      : ggml_mul(ctx, ggml_silu(ctx, sh_gate), sh_up);
+    struct ggml_tensor * sh_out = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.ffn_down_shexp), sh_act);
+
+    if (w.ffn_gate_inp_shexp) {
+        struct ggml_tensor * sh_gate_in = ggml_mul_mat(
+            ctx, const_cast<struct ggml_tensor *>(w.ffn_gate_inp_shexp), ffn_in);
+        struct ggml_tensor * sh_scale = ggml_sigmoid(ctx, sh_gate_in);
+        sh_out = ggml_mul(ctx, sh_out, sh_scale);
+    }
+    return sh_out;
+}
+
+// Sparse MoE FFN + optional (gated) Shared Expert on already-normalized input `ffn_in`
+// Exact numerical parity with llama.cpp build_moe_ffn() + Qwen2-MoE / Qwen3.5-MoE shared expert branch.
+struct ggml_tensor * build_moe_ffn(struct ggml_context * ctx,
+                                   struct ggml_cgraph *  graph,
+                                   const ModelConfig &   cfg,
+                                   const LayerWeights &  w,
+                                   struct ggml_tensor *  ffn_in,
+                                   int                   n_tokens,
+                                   bool                  use_swiglu) {
+    MoERouteTensors route = build_moe_router(ctx, graph, cfg, w, ffn_in, n_tokens);
+    struct ggml_tensor * moe_out = build_routed_experts_core(
+        ctx, graph, cfg.d_model,
+        w.ffn_gate_exps, w.ffn_up_exps, w.ffn_down_exps,
+        ffn_in, route.selected_experts, route.weights,
+        cfg.n_experts_used, n_tokens, use_swiglu);
+
+    struct ggml_tensor * sh_out = build_shared_expert(ctx, graph, w, ffn_in, use_swiglu);
+    return sh_out ? ggml_add(ctx, moe_out, sh_out) : moe_out;
+}
+
+// Unified Post-Attention/Post-SSM RMSNorm + (Dense or Sparse MoE) FFN + Residual 2
+struct ggml_tensor * build_ffn_residual(struct ggml_context * ctx,
+                                        struct ggml_cgraph *  graph,
+                                        const ModelConfig &   cfg,
+                                        const LayerWeights &  w,
+                                        struct ggml_tensor *  H_mid,
+                                        int                   n_tokens,
+                                        bool                  use_swiglu) {
+    struct ggml_tensor * ffn_in  = rms_norm_weighted(ctx, H_mid, w.ffn_norm, cfg.rms_norm_eps);
+    struct ggml_tensor * ffn_out = (w.ffn_kind == FFNKind::SPARSE_MOE)
+                                       ? build_moe_ffn(ctx, graph, cfg, w, ffn_in, n_tokens, use_swiglu)
+                                       : build_dense_ffn(ctx, graph, w, ffn_in, use_swiglu);
     return ggml_add(ctx, H_mid, ffn_out);
 }
 
@@ -226,6 +407,24 @@ struct ggml_tensor * build_gated_deltanet_block(struct ggml_context * ctx,
 
 } // namespace
 
+GraphBudget estimate_graph_budget(const ModelConfig & cfg, size_t n_layers_in_graph) {
+    const size_t n = std::max<size_t>(1, n_layers_in_graph);
+    size_t nodes_per_layer   = 96;
+    size_t tensors_per_layer = 112;
+    if (cfg.is_moe()) {
+        const size_t k = static_cast<size_t>(std::max<int32_t>(1, cfg.n_experts_used));
+        nodes_per_layer   = 112 + 3 * k;
+        tensors_per_layer = 144 + 4 * k;
+    }
+
+    GraphBudget b;
+    b.graph_nodes = std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, n * nodes_per_layer + 64);
+    const size_t n_tensors = std::max<size_t>(256, n * tensors_per_layer + 128);
+    b.ctx_bytes = ggml_tensor_overhead() * n_tensors +
+                  ggml_graph_overhead_custom(b.graph_nodes, /*grads=*/false);
+    return b;
+}
+
 LayerGraphIO build_layer_graph(struct ggml_context *      ctx,
                                const ModelConfig &        cfg,
                                const LayerWeights &       w,
@@ -242,7 +441,8 @@ LayerGraphIO build_layer_graph(struct ggml_context *      ctx,
     ggml_set_name(io.H_in, "H_in");
     ggml_set_input(io.H_in);
 
-    io.graph = ggml_new_graph(ctx);
+    const GraphBudget budget = estimate_graph_budget(cfg, 1);
+    io.graph = ggml_new_graph_custom(ctx, budget.graph_nodes, /*grads=*/false);
 
     struct ggml_tensor * H_mid = nullptr;
     if (w.kind == LayerKind::GATED_DELTANET_SSM) {
@@ -260,7 +460,7 @@ LayerGraphIO build_layer_graph(struct ggml_context *      ctx,
                                       io.H_in, io.pos_ids, io.kq_mask, layer_idx, n_tokens, n_past);
     }
 
-    io.H_out = build_swiglu_residual(ctx, H_mid, w, cfg.rms_norm_eps);
+    io.H_out = build_ffn_residual(ctx, io.graph, cfg, w, H_mid, n_tokens, /*use_swiglu=*/false);
     ggml_set_name(io.H_out, "H_out");
     ggml_set_output(io.H_out);
     ggml_build_forward_expand(io.graph, io.H_out);
@@ -283,6 +483,110 @@ FinalNormGraphIO build_final_norm_graph(struct ggml_context *      ctx,
 
     io.graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(io.graph, io.H_out);
+    return io;
+}
+
+PreMoEGraphIO build_layer_pre_moe_graph(struct ggml_context *      ctx,
+                                        const ModelConfig &        cfg,
+                                        const LayerWeights &       w,
+                                        const struct ggml_tensor * rope_freqs,
+                                        KVCache &                  kv,
+                                        RecurrentStateCache *      recurrent_cache,
+                                        int                        layer_idx,
+                                        int                        n_tokens,
+                                        int                        n_past,
+                                        bool                       use_swiglu) {
+    PreMoEGraphIO io;
+    const int n_total = n_past + n_tokens;
+
+    io.H_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cfg.d_model, n_tokens);
+    ggml_set_name(io.H_in, "H_in");
+    ggml_set_input(io.H_in);
+
+    const GraphBudget budget = estimate_graph_budget(cfg, 1);
+    io.graph = ggml_new_graph_custom(ctx, budget.graph_nodes, /*grads=*/false);
+
+    struct ggml_tensor * H_mid = nullptr;
+    if (w.kind == LayerKind::GATED_DELTANET_SSM) {
+        H_mid = build_gated_deltanet_block(ctx, io.graph, cfg, w, recurrent_cache, io.H_in, layer_idx, n_tokens);
+    } else {
+        io.pos_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+        ggml_set_name(io.pos_ids, "pos_ids");
+        ggml_set_input(io.pos_ids);
+
+        io.kq_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_total, n_tokens);
+        ggml_set_name(io.kq_mask, "kq_mask");
+        ggml_set_input(io.kq_mask);
+
+        H_mid = build_attention_block(ctx, io.graph, cfg, w, rope_freqs, kv,
+                                      io.H_in, io.pos_ids, io.kq_mask, layer_idx, n_tokens, n_past);
+    }
+
+    struct ggml_tensor * ffn_in = rms_norm_weighted(ctx, H_mid, w.ffn_norm, cfg.rms_norm_eps);
+    MoERouteTensors route       = build_moe_router(ctx, io.graph, cfg, w, ffn_in, n_tokens);
+
+    struct ggml_tensor * sh_out = build_shared_expert(ctx, io.graph, w, ffn_in, use_swiglu);
+    struct ggml_tensor * H_base = sh_out ? ggml_add(ctx, H_mid, sh_out) : H_mid;
+
+    // Materialize contiguous outputs so host readback via ggml_backend_tensor_get is exact for any K <= E
+    io.H_base          = ggml_is_contiguous(H_base) ? H_base : ggml_cont(ctx, H_base);
+    io.ffn_in          = ggml_is_contiguous(ffn_in) ? ffn_in : ggml_cont(ctx, ffn_in);
+    io.selected_ids    = ggml_is_contiguous(route.selected_experts)
+                             ? route.selected_experts
+                             : ggml_cont(ctx, route.selected_experts);
+    io.routing_weights = ggml_is_contiguous(route.weights)
+                             ? route.weights
+                             : ggml_cont(ctx, route.weights);
+
+    ggml_set_name(io.H_base,          "H_base");
+    ggml_set_name(io.ffn_in,          "ffn_in");
+    ggml_set_name(io.selected_ids,    "selected_ids");
+    ggml_set_name(io.routing_weights, "routing_weights");
+    ggml_set_output(io.H_base);
+    ggml_set_output(io.ffn_in);
+    ggml_set_output(io.selected_ids);
+    ggml_set_output(io.routing_weights);
+
+    ggml_build_forward_expand(io.graph, io.H_base);
+    ggml_build_forward_expand(io.graph, io.ffn_in);
+    ggml_build_forward_expand(io.graph, io.selected_ids);
+    ggml_build_forward_expand(io.graph, io.routing_weights);
+    return io;
+}
+
+RoutedExpertsGraphIO build_routed_experts_graph(struct ggml_context *      ctx,
+                                                const ModelConfig &        cfg,
+                                                const struct ggml_tensor * gate_bank,
+                                                const struct ggml_tensor * up_bank,
+                                                const struct ggml_tensor * down_bank,
+                                                int                        k_len,
+                                                int                        n_tokens,
+                                                bool                       use_swiglu) {
+    RoutedExpertsGraphIO io;
+    io.ffn_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cfg.d_model, n_tokens);
+    ggml_set_name(io.ffn_in, "wave_ffn_in");
+    ggml_set_input(io.ffn_in);
+
+    io.expert_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k_len, n_tokens);
+    ggml_set_name(io.expert_ids, "wave_expert_ids");
+    ggml_set_input(io.expert_ids);
+
+    io.routing_weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, k_len, n_tokens);
+    ggml_set_name(io.routing_weights, "wave_routing_weights");
+    ggml_set_input(io.routing_weights);
+
+    const GraphBudget budget = estimate_graph_budget(cfg, 1);
+    io.graph = ggml_new_graph_custom(ctx, budget.graph_nodes, /*grads=*/false);
+
+    io.moe_out = build_routed_experts_core(
+        ctx, io.graph, cfg.d_model,
+        gate_bank, up_bank, down_bank,
+        io.ffn_in, io.expert_ids, io.routing_weights,
+        k_len, n_tokens, use_swiglu);
+
+    ggml_set_name(io.moe_out, "wave_moe_out");
+    ggml_set_output(io.moe_out);
+    ggml_build_forward_expand(io.graph, io.moe_out);
     return io;
 }
 
@@ -342,8 +646,8 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
         }
     }
 
-    const size_t graph_cap = std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, n_fused * 96 + 64);
-    io.graph = ggml_new_graph_custom(ctx, graph_cap, /*grads=*/false);
+    const GraphBudget budget = estimate_graph_budget(cfg, n_fused);
+    io.graph = ggml_new_graph_custom(ctx, budget.graph_nodes, /*grads=*/false);
 
     struct ggml_tensor * rf    = const_cast<struct ggml_tensor *>(rope_freqs);
     const float          scale = 1.0f / std::sqrt(static_cast<float>(cfg.d_head_k));
@@ -467,19 +771,9 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
             H_mid = ggml_add(ctx, H_cur, attn_out);
         }
 
-        // 9. Post-Attention / Post-SSM RMSNorm + SwiGLU FFN
-        struct ggml_tensor * ffn_in    = rms_norm_weighted(ctx, H_mid, w.ffn_norm, cfg.rms_norm_eps);
-        struct ggml_tensor * gate_proj = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_gate), ffn_in);
-        struct ggml_tensor * up_proj   = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_up), ffn_in);
-        ggml_build_forward_expand(io.graph, gate_proj);
-        ggml_build_forward_expand(io.graph, up_proj);
-        struct ggml_tensor * ffn_act   = opts.use_swiglu
-                                             ? ggml_swiglu_split(ctx, gate_proj, up_proj)
-                                             : ggml_mul(ctx, ggml_silu(ctx, gate_proj), up_proj);
-        struct ggml_tensor * ffn_out   = ggml_mul_mat(ctx, const_cast<struct ggml_tensor *>(w.w_down), ffn_act);
-
-        // 10. Residual 2 (expand per layer to keep topological ordering strict across state writes)
-        H_cur = ggml_add(ctx, H_mid, ffn_out);
+        // 9-10. Post-Attention / Post-SSM RMSNorm + (Dense or Sparse MoE) FFN + Residual 2
+        // Expand per layer to keep topological ordering strict across state writes
+        H_cur = build_ffn_residual(ctx, io.graph, cfg, w, H_mid, n_tokens, opts.use_swiglu);
         ggml_build_forward_expand(io.graph, H_cur);
     }
 

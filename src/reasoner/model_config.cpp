@@ -42,15 +42,106 @@ float read_gguf_float(const struct gguf_context * gctx, const std::string & key,
     }
 }
 
-bool arch_uses_neox_rope(const std::string & arch) {
-    std::string lower = arch;
+bool read_gguf_bool(const struct gguf_context * gctx, const std::string & key, bool fallback, bool * found = nullptr) {
+    int64_t idx = gguf_find_key(gctx, key.c_str());
+    if (idx < 0) {
+        if (found) *found = false;
+        return fallback;
+    }
+    if (found) *found = true;
+    switch (gguf_get_kv_type(gctx, idx)) {
+        case GGUF_TYPE_BOOL:   return gguf_get_val_bool(gctx, idx);
+        case GGUF_TYPE_UINT8:  return gguf_get_val_u8(gctx, idx) != 0;
+        case GGUF_TYPE_INT8:   return gguf_get_val_i8(gctx, idx) != 0;
+        case GGUF_TYPE_UINT32: return gguf_get_val_u32(gctx, idx) != 0;
+        case GGUF_TYPE_INT32:  return gguf_get_val_i32(gctx, idx) != 0;
+        default:               return fallback;
+    }
+}
+
+int32_t read_gguf_int_or_uniform_arr(const struct gguf_context * gctx,
+                                     const std::string &         key,
+                                     int32_t                     n_layers,
+                                     int32_t                     fallback,
+                                     bool *                      non_uniform = nullptr) {
+    if (non_uniform) *non_uniform = false;
+    int64_t idx = gguf_find_key(gctx, key.c_str());
+    if (idx < 0) return fallback;
+
+    enum gguf_type kv_type = gguf_get_kv_type(gctx, idx);
+    if (kv_type != GGUF_TYPE_ARRAY) {
+        return read_gguf_int(gctx, key, fallback);
+    }
+
+    const size_t n = gguf_get_arr_n(gctx, idx);
+    if (n == 0) return fallback;
+    const size_t check_n = (n_layers > 0 && static_cast<size_t>(n_layers) < n)
+                               ? static_cast<size_t>(n_layers)
+                               : n;
+
+    enum gguf_type arr_type = gguf_get_arr_type(gctx, idx);
+    const void *   raw      = gguf_get_arr_data(gctx, idx);
+    if (!raw) return fallback;
+
+    auto read_elem = [&](size_t i, int32_t & out) -> bool {
+        switch (arr_type) {
+            case GGUF_TYPE_UINT32: out = static_cast<int32_t>(static_cast<const uint32_t *>(raw)[i]); return true;
+            case GGUF_TYPE_INT32:  out = static_cast<const int32_t *>(raw)[i]; return true;
+            case GGUF_TYPE_UINT64: out = static_cast<int32_t>(static_cast<const uint64_t *>(raw)[i]); return true;
+            case GGUF_TYPE_INT64:  out = static_cast<int32_t>(static_cast<const int64_t *>(raw)[i]); return true;
+            case GGUF_TYPE_UINT16: out = static_cast<int32_t>(static_cast<const uint16_t *>(raw)[i]); return true;
+            case GGUF_TYPE_INT16:  out = static_cast<int32_t>(static_cast<const int16_t *>(raw)[i]); return true;
+            default:               return false;
+        }
+    };
+
+    int32_t first = fallback;
+    if (!read_elem(0, first)) return fallback;
+    for (size_t i = 1; i < check_n; ++i) {
+        int32_t val = 0;
+        if (!read_elem(i, val)) return fallback;
+        if (val != first) {
+            if (non_uniform) *non_uniform = true;
+            return first;
+        }
+    }
+    return first;
+}
+
+std::string to_lower_ascii(const std::string & s) {
+    std::string lower = s;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
-    return lower == "qwen2" || lower == "qwen3" || lower == "qwen3moe" || lower == "qwen35" ||
-           lower == "gemma" || lower == "gemma2" || lower == "gemma3" ||
-           lower == "phi3"  || lower == "falcon" || lower == "starcoder2" ||
-           lower == "olmo2" || lower == "internlm2";
+    return lower;
+}
+
+bool arch_uses_neox_rope(const std::string & arch) {
+    const std::string lower = to_lower_ascii(arch);
+    return lower == "qwen2"    || lower == "qwen2moe" ||
+           lower == "qwen3"    || lower == "qwen3moe" ||
+           lower == "qwen35"   || lower == "qwen35moe" ||
+           lower == "gemma"    || lower == "gemma2"   || lower == "gemma3" ||
+           lower == "phi3"     || lower == "falcon"   || lower == "starcoder2" ||
+           lower == "olmo2"    || lower == "internlm2";
+}
+
+bool arch_default_expert_weights_norm(const std::string & arch) {
+    const std::string lower = to_lower_ascii(arch);
+    if (lower == "qwen2moe") {
+        return false; // Matches llama.cpp qwen2moe.cpp (norm_w = false)
+    }
+    // Qwen3-MoE, Qwen3.5-MoE, Mixtral, OLMoE, etc. renormalize selected top-k weights
+    return true;
+}
+
+const char * expert_gating_func_name(ExpertGatingFunc fn) {
+    switch (fn) {
+        case ExpertGatingFunc::SOFTMAX:        return "softmax";
+        case ExpertGatingFunc::SIGMOID:        return "sigmoid";
+        case ExpertGatingFunc::SOFTMAX_WEIGHT: return "softmax_weight";
+    }
+    return "unknown";
 }
 
 } // namespace
@@ -105,6 +196,72 @@ bool ModelConfig::load_from_gguf(const struct gguf_context * gctx, const Reasoni
         }
     }
 
+    // Optional Mixture-of-Experts (MoE) metadata
+    n_experts = read_gguf_int(gctx, arch + ".expert_count", 0);
+    if (n_experts < 0 || n_experts > 1024) {
+        std::fprintf(stderr, "[-] ModelConfig: Invalid expert_count=%d for arch '%s'\n",
+                     n_experts, arch.c_str());
+        return false;
+    }
+
+    if (n_experts > 0) {
+        bool non_uniform_k   = false;
+        bool non_uniform_dff = false;
+        n_experts_used     = read_gguf_int_or_uniform_arr(gctx, arch + ".expert_used_count", n_layers, 0, &non_uniform_k);
+        d_ff_expert        = read_gguf_int_or_uniform_arr(gctx, arch + ".expert_feed_forward_length", n_layers, 0, &non_uniform_dff);
+        d_ff_shared_expert = read_gguf_int(gctx, arch + ".expert_shared_feed_forward_length", 0);
+        n_expert_shared    = read_gguf_int(gctx, arch + ".expert_shared_count", 0);
+        n_expert_groups    = read_gguf_int(gctx, arch + ".expert_group_count", 0);
+
+        if (non_uniform_k) {
+            std::fprintf(stderr, "[-] ModelConfig: Per-layer varying expert_used_count is not yet supported (arch '%s')\n",
+                         arch.c_str());
+            return false;
+        }
+        if (non_uniform_dff) {
+            // Allow per-layer validation against actual tensor shapes in WeightStore
+            d_ff_expert = 0;
+        }
+        if (n_experts_used < 1 || n_experts_used > n_experts) {
+            std::fprintf(stderr, "[-] ModelConfig: Invalid expert_used_count=%d for expert_count=%d (arch '%s')\n",
+                         n_experts_used, n_experts, arch.c_str());
+            return false;
+        }
+        if (n_expert_groups > 1) {
+            std::fprintf(stderr, "[-] ModelConfig: Grouped MoE routing (expert_group_count=%d) is not yet supported\n",
+                         n_expert_groups);
+            return false;
+        }
+
+        expert_weights_scale = read_gguf_float(gctx, arch + ".expert_weights_scale", 1.0f);
+        if (expert_weights_scale == 0.0f) {
+            expert_weights_scale = 1.0f;
+        }
+
+        bool has_norm_key = false;
+        bool norm_default = arch_default_expert_weights_norm(arch);
+        expert_weights_norm = read_gguf_bool(gctx, arch + ".expert_weights_norm", norm_default, &has_norm_key);
+        (void) has_norm_key;
+
+        int32_t gating_raw = read_gguf_int(gctx, arch + ".expert_gating_func", 0);
+        switch (gating_raw) {
+            case 0:
+            case 1:
+                expert_gating_func = ExpertGatingFunc::SOFTMAX;
+                break;
+            case 2:
+                expert_gating_func = ExpertGatingFunc::SIGMOID;
+                break;
+            case 3:
+                expert_gating_func = ExpertGatingFunc::SOFTMAX_WEIGHT;
+                break;
+            default:
+                std::fprintf(stderr, "[-] ModelConfig: Unsupported expert_gating_func=%d for arch '%s'\n",
+                             gating_raw, arch.c_str());
+                return false;
+        }
+    }
+
     if (opts.rope_type == RopeTypeOverride::NEOX) {
         rope_mode = kRopeTypeNeox;
     } else if (opts.rope_type == RopeTypeOverride::NORM) {
@@ -128,6 +285,13 @@ void ModelConfig::print_summary() const {
         std::printf("[ModelConfig] SSM : DeltaNet (conv=%d, d_state=%d, groups=%d, dt_rank=%d, inner=%d, attn_interval=%d)\n",
                     ssm_conv_kernel, ssm_state_size, ssm_group_count,
                     ssm_time_step_rank, ssm_inner_size, full_attention_interval);
+    }
+    if (is_moe()) {
+        std::printf("[ModelConfig] MoE : E=%d, K=%d, d_ff_exp=%d, d_ff_shexp=%d | gate=%s, norm_w=%s, scale=%.3f\n",
+                    n_experts, n_experts_used, d_ff_expert, d_ff_shared_expert,
+                    expert_gating_func_name(expert_gating_func),
+                    expert_weights_norm ? "true" : "false",
+                    expert_weights_scale);
     }
 }
 

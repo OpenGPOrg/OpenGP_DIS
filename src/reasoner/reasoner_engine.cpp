@@ -87,6 +87,7 @@ void ReasoningEngine::cleanup() {
         gallocr_ = nullptr;
     }
     // Release backend-owned buffers before freeing the backend itself
+    constrained_moe_.release();
     recurrent_cache_.release();
     kv_cache_.release();
     weights_.release();
@@ -109,9 +110,10 @@ void ReasoningEngine::cleanup() {
     gpu_use_flash_attn_ = false;
     gpu_use_swiglu_     = false;
     gpu_use_set_rows_   = false;
-    is_initialized_     = false;
-    active_ctx_size_    = 0;
-    peak_scratch_bytes_ = 0;
+    is_initialized_            = false;
+    active_ctx_size_           = 0;
+    active_prefill_chunk_size_ = 512;
+    peak_scratch_bytes_        = 0;
 }
 
 bool ReasoningEngine::init_backend() {
@@ -172,6 +174,9 @@ void ReasoningEngine::probe_gpu_fused_ops() {
     gpu_use_flash_attn_ = false;
     gpu_use_swiglu_     = false;
     gpu_use_set_rows_   = false;
+    if (weights_.has_constrained_moe_layers()) {
+        return;
+    }
     const int n_fused_candidates = is_gpu_ ? weights_.get_n_resident_layers() : layer_range_.count();
     if (!backend_ || layer_range_.count() <= 0 || n_fused_candidates <= 0) {
         return;
@@ -179,14 +184,22 @@ void ReasoningEngine::probe_gpu_fused_ops() {
 
     const int max_probe_tokens = (active_ctx_size_ >= 2) ? 2 : 1;
 
-    // Include prefix up to first attention layer (if any) so both SSM and attention ops are probed
-    // with accurate local layer indices for KV/recurrent caches.
+    // Include prefix covering the first attention layer and first sparse MoE layer (if any)
+    // so SSM, attention, and MoE ops are all probed with accurate local layer indices.
     int probe_count = 1;
+    bool found_attn = false;
+    bool found_moe  = !config_.is_moe();
     for (int l = 0; l < n_fused_candidates; ++l) {
-        if (weights_.prepare_layer(l).kind != LayerKind::GATED_DELTANET_SSM) {
-            probe_count = l + 1;
-            break;
+        const LayerWeights & lw = weights_.prepare_layer(l);
+        if (!found_attn && lw.kind != LayerKind::GATED_DELTANET_SSM) {
+            probe_count = std::max(probe_count, l + 1);
+            found_attn  = true;
         }
+        if (!found_moe && lw.ffn_kind == FFNKind::SPARSE_MOE) {
+            probe_count = std::max(probe_count, l + 1);
+            found_moe   = true;
+        }
+        if (found_attn && found_moe) break;
     }
     std::vector<const LayerWeights *> probe_layers;
     probe_layers.reserve(static_cast<size_t>(probe_count));
@@ -194,11 +207,8 @@ void ReasoningEngine::probe_gpu_fused_ops() {
         probe_layers.push_back(&weights_.prepare_layer(l));
     }
 
-    const size_t probe_graph_cap =
-        std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, static_cast<size_t>(probe_count) * 96 + 64);
-    const size_t probe_ctx_bytes =
-        ggml_tensor_overhead() * (static_cast<size_t>(probe_count) * 112 + 64) +
-        ggml_graph_overhead_custom(probe_graph_cap, /*grads=*/false);
+    const GraphBudget probe_budget = estimate_graph_budget(config_, static_cast<size_t>(probe_count));
+    const size_t probe_ctx_bytes   = probe_budget.ctx_bytes;
 
     auto probe_fused_variant = [&](bool try_fa, bool try_swiglu, bool try_set_rows) -> bool {
         for (int n_tok = 1; n_tok <= max_probe_tokens; ++n_tok) {
@@ -235,27 +245,50 @@ void ReasoningEngine::probe_gpu_fused_ops() {
     }
 }
 
-bool ReasoningEngine::preflight_vulkan_ops(std::string & unsupported_desc) {
-    if (backend_kind_ != GpuBackendKind::VULKAN || !backend_) {
+bool ReasoningEngine::preflight_gpu_ops(std::string & unsupported_desc) {
+    if (!backend_) {
+        return true;
+    }
+    if (constrained_moe_.is_active()) {
+        const int max_probe_tokens = (active_ctx_size_ >= 2) ? 2 : 1;
+        return constrained_moe_.preflight(
+            config_, weights_, backend_, kv_cache_, &recurrent_cache_,
+            /*use_swiglu=*/false, max_probe_tokens, unsupported_desc);
+    }
+    if (!is_gpu_) {
+        return true;
+    }
+    // Always preflight Vulkan (driver-dependent op/quant coverage) and any GPU backend running MoE
+    if (backend_kind_ != GpuBackendKind::VULKAN && !config_.is_moe()) {
         return true;
     }
 
     try {
         std::vector<int> layers_to_check;
-        if (layer_range_.count() > 0) {
+        const int n_local = layer_range_.count();
+        if (n_local > 0) {
             layers_to_check.push_back(0);
-            if (layer_range_.count() > 1) {
-                layers_to_check.push_back(layer_range_.count() - 1);
+            if (config_.is_moe()) {
+                for (int l = 1; l < n_local; ++l) {
+                    if (weights_.prepare_layer(l).ffn_kind == FFNKind::SPARSE_MOE) {
+                        layers_to_check.push_back(l);
+                        break;
+                    }
+                }
+            }
+            if (n_local > 1 &&
+                std::find(layers_to_check.begin(), layers_to_check.end(), n_local - 1) == layers_to_check.end()) {
+                layers_to_check.push_back(n_local - 1);
             }
         }
 
         const int max_probe_tokens = (active_ctx_size_ >= 2) ? 2 : 1;
+        const GraphBudget layer_budget = estimate_graph_budget(config_, 1);
 
         for (int local_l : layers_to_check) {
             const LayerWeights & lw = weights_.prepare_layer(local_l);
             for (int n_tok = 1; n_tok <= max_probe_tokens; ++n_tok) {
-                const size_t ctx_bytes = ggml_tensor_overhead() * 256 + ggml_graph_overhead();
-                struct ggml_context * gctx = ggml_init({ ctx_bytes, nullptr, true });
+                struct ggml_context * gctx = ggml_init({ layer_budget.ctx_bytes, nullptr, true });
                 if (!gctx) {
                     unsupported_desc = "preflight ggml_init failed";
                     return false;
@@ -292,7 +325,7 @@ bool ReasoningEngine::preflight_vulkan_ops(std::string & unsupported_desc) {
 
 void ReasoningEngine::warmup_gpu_backend() {
     if (backend_kind_ != GpuBackendKind::CUDA || !is_initialized_ ||
-        weights_.get_n_resident_layers() <= 0 || active_ctx_size_ < 1) {
+        constrained_moe_.is_active() || weights_.get_n_resident_layers() <= 0 || active_ctx_size_ < 1) {
         return;
     }
 
@@ -315,7 +348,7 @@ bool ReasoningEngine::initialize(const std::string &      gguf_filepath,
 
 bool ReasoningEngine::initialize_impl(const std::string &      gguf_filepath,
                                       const ReasoningOptions & options,
-                                      bool                     allow_vulkan_fallback) {
+                                      bool                     allow_gpu_fallback) {
     cleanup();
     options_ = options;
 
@@ -350,11 +383,11 @@ bool ReasoningEngine::initialize_impl(const std::string &      gguf_filepath,
     }
 
     auto fallback_to_cpu = [&](const std::string & reason) -> bool {
-        if (allow_vulkan_fallback && backend_kind_ == GpuBackendKind::VULKAN) {
+        if (allow_gpu_fallback && is_gpu_) {
             std::fprintf(stderr, "[!] ReasoningEngine: %s — re-initializing on CPU\n", reason.c_str());
             ReasoningOptions cpu_opts = options;
             cpu_opts.device = DevicePreference::CPU;
-            return initialize_impl(gguf_filepath, cpu_opts, /*allow_vulkan_fallback=*/false);
+            return initialize_impl(gguf_filepath, cpu_opts, /*allow_gpu_fallback=*/false);
         }
         cleanup();
         return false;
@@ -452,22 +485,27 @@ bool ReasoningEngine::initialize_impl(const std::string &      gguf_filepath,
             weight_vram_budget           = (usable_vram > scratch_reserve) ? (usable_vram - scratch_reserve) : (usable_vram / 2);
         }
 
-        if (!weights_.init(gguf_filepath, gctx_, config_, layer_range_, backend_, is_gpu_, weight_vram_budget)) {
-            return fallback_to_cpu("Vulkan weight allocation failed");
+        if (!weights_.init(gguf_filepath, gctx_, config_, layer_range_, backend_, is_gpu_,
+                           weight_vram_budget, options_.moe_mode)) {
+            return fallback_to_cpu("GPU weight allocation failed");
+        }
+
+        if (!constrained_moe_.init(config_, weights_, backend_, is_gpu_, options_, options_.n_threads)) {
+            return fallback_to_cpu("Constrained MoE executor init failed");
         }
 
         probe_gpu_fused_ops();
 
-        // Preflight check all ops on the actual model graph before committing to Vulkan
+        // Preflight check all ops on the actual model graph before committing to GPU
         std::string unsupported_desc;
-        if (!preflight_vulkan_ops(unsupported_desc)) {
-            if (backend_kind_ == GpuBackendKind::VULKAN && options_.device == DevicePreference::GPU) {
-                std::fprintf(stderr, "[-] ReasoningEngine: Vulkan preflight failed (%s)\n",
+        if (!preflight_gpu_ops(unsupported_desc)) {
+            if (is_gpu_ && options_.device == DevicePreference::GPU) {
+                std::fprintf(stderr, "[-] ReasoningEngine: GPU preflight failed (%s)\n",
                              unsupported_desc.c_str());
                 cleanup();
                 return false;
             }
-            return fallback_to_cpu("Vulkan preflight failed (" + unsupported_desc + ")");
+            return fallback_to_cpu("GPU preflight failed (" + unsupported_desc + ")");
         }
 
         gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
@@ -488,7 +526,7 @@ bool ReasoningEngine::initialize_impl(const std::string &      gguf_filepath,
 }
 
 void ReasoningEngine::reserve_fused_scratch() {
-    if (!gallocr_ || !backend_) return;
+    if (!gallocr_ || !backend_ || constrained_moe_.is_active()) return;
     const int n_fused = is_gpu_ ? weights_.get_n_resident_layers() : layer_range_.count();
     if (n_fused <= 0) return;
 
@@ -500,14 +538,20 @@ void ReasoningEngine::reserve_fused_scratch() {
 
     const bool apply_final_norm =
         (n_fused == layer_range_.count()) && layer_range_.should_apply_final_norm(config_.n_layers);
-    const size_t graph_cap = std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, static_cast<size_t>(n_fused) * 96 + 64);
-    const size_t ctx_bytes = ggml_tensor_overhead() * (static_cast<size_t>(n_fused) * 112 + 128) +
-                             ggml_graph_overhead_custom(graph_cap, /*grads=*/false);
+    const GraphBudget budget = estimate_graph_budget(config_, static_cast<size_t>(n_fused));
+    const size_t ctx_bytes   = budget.ctx_bytes;
 
-    // Try reserving worst-case chunked prefill scratchpad first; fall back to decode-only if tight
-    const size_t try_tokens[2] = { std::min<size_t>(active_ctx_size_, 512), 1 };
-    for (size_t n_tok : try_tokens) {
-        if (n_tok == 0) continue;
+    // Try reserving worst-case chunked prefill scratchpad first; step down smoothly if memory is tight
+    const size_t candidates[4] = {
+        std::min<size_t>(active_ctx_size_, 512),
+        std::min<size_t>(active_ctx_size_, 128),
+        std::min<size_t>(active_ctx_size_, 32),
+        1
+    };
+    size_t last_tried = 0;
+    for (size_t n_tok : candidates) {
+        if (n_tok == 0 || n_tok == last_tried) continue;
+        last_tried = n_tok;
         struct ggml_context * gctx = ggml_init({ ctx_bytes, nullptr, true });
         if (!gctx) continue;
 
@@ -525,7 +569,8 @@ void ReasoningEngine::reserve_fused_scratch() {
 
         const bool ok = ggml_gallocr_reserve(gallocr_, io.graph);
         if (ok) {
-            peak_scratch_bytes_ = std::max(peak_scratch_bytes_, ggml_gallocr_get_buffer_size(gallocr_, 0));
+            peak_scratch_bytes_        = std::max(peak_scratch_bytes_, ggml_gallocr_get_buffer_size(gallocr_, 0));
+            active_prefill_chunk_size_ = n_tok;
         }
         ggml_free(gctx);
         if (ok) return;
@@ -550,8 +595,17 @@ bool ReasoningEngine::forward_layer(int             local_layer_idx,
     }
 
     const LayerWeights & lw = weights_.prepare_layer(local_layer_idx);
-    const size_t layer_ctx_bytes = ggml_tensor_overhead() * 256 + ggml_graph_overhead();
-    struct ggml_context * gctx = ggml_init({ layer_ctx_bytes, nullptr, true });
+    if (constrained_moe_.is_active() && lw.ffn_kind == FFNKind::SPARSE_MOE && !lw.experts_on_gpu) {
+        decode_cache_.allocated = false;
+        return constrained_moe_.forward_layer(
+            local_layer_idx, config_, lw, weights_.get_host_layer(local_layer_idx),
+            weights_.get_rope_freqs(), kv_cache_, &recurrent_cache_,
+            backend_, gallocr_, /*use_swiglu=*/false,
+            H_in, pos_ids, kq_mask, n_tokens, n_past, H_out, peak_scratch_bytes_);
+    }
+
+    const GraphBudget layer_budget = estimate_graph_budget(config_, 1);
+    struct ggml_context * gctx = ggml_init({ layer_budget.ctx_bytes, nullptr, true });
     if (!gctx) return false;
 
     LayerGraphIO io = build_layer_graph(
@@ -652,9 +706,8 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
         return resident_layers;
     };
 
-    const size_t graph_cap = std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, static_cast<size_t>(n_fused) * 96 + 64);
-    const size_t ctx_bytes = ggml_tensor_overhead() * (static_cast<size_t>(n_fused) * 112 + 128) +
-                             ggml_graph_overhead_custom(graph_cap, /*grads=*/false);
+    const GraphBudget budget = estimate_graph_budget(config_, static_cast<size_t>(n_fused));
+    const size_t ctx_bytes   = budget.ctx_bytes;
 
     if (can_cache_decode) {
         const bool shape_match =
@@ -793,7 +846,7 @@ bool ReasoningEngine::forward(const float *     H_0,
         return false;
     }
 
-    constexpr size_t kPrefillChunkSize = 512;
+    const size_t kPrefillChunkSize = std::max<size_t>(1, active_prefill_chunk_size_);
     if (n_tokens <= kPrefillChunkSize) {
         return forward_batch(H_0, pos_ids, n_tokens, output);
     }
@@ -851,7 +904,9 @@ bool ReasoningEngine::forward_batch(const float *     H_0,
     // layers (Standard Attention, Gated Attention, and/or Gated DeltaNet SSM + final norm)
     // into a single graph compute to eliminate per-layer fence waits, graph rebuilds, and
     // ping-pong copies. Streamed GPU tail layers use forward_layer() below.
-    const int n_gpu_fused = is_gpu_ ? weights_.get_n_resident_layers() : n_local;
+    const int n_gpu_fused = constrained_moe_.is_active()
+                                ? 0
+                                : (is_gpu_ ? weights_.get_n_resident_layers() : n_local);
     if (n_gpu_fused > 0 && n_gpu_fused == n_local) {
         output.H_L.resize(n_tokens * d_model);
         output.layer_l2_norms.clear();
