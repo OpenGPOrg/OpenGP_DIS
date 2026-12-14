@@ -1010,6 +1010,10 @@ def main() -> int:
                                 log.error(f"[{w['name']}] Fail-fast triggered during inference: {reason}")
                                 if master_proc.poll() is None:
                                     master_proc.terminate()
+                                    try:
+                                        master_proc.wait(timeout=1.5)
+                                    except subprocess.TimeoutExpired:
+                                        master_proc.kill()
                                 stop_watchdog.set()
                                 return
 
