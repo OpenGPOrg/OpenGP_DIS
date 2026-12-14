@@ -507,7 +507,7 @@ def start_worker(
     log_file = "/tmp/opengp_worker.log"
 
     log.action(f"[{wname}] Stopping any previous opengp_executor worker...")
-    ssh_cmd(worker, "pkill -f 'opengp_executor.*--role worker' 2>/dev/null || true", dry_run=dry_run)
+    ssh_cmd(worker, "pkill -9 -f '[o]pengp_executor.*--role worker' 2>/dev/null || true", dry_run=dry_run)
     if not dry_run:
         time.sleep(0.4)
 
@@ -560,7 +560,7 @@ def start_worker(
 def stop_workers(workers: List[Dict[str, Any]], log: ClusterLogger, dry_run: bool) -> None:
     for w in workers:
         log.action(f"[{w['name']}] Stopping remote worker...")
-        ssh_cmd(w, "pkill -f 'opengp_executor.*--role worker' 2>/dev/null || true", dry_run=dry_run)
+        ssh_cmd(w, "pkill -9 -f '[o]pengp_executor.*--role worker' 2>/dev/null || true", dry_run=dry_run)
 
 
 def dump_worker_logs(workers: List[Dict[str, Any]], log: ClusterLogger) -> None:
@@ -885,7 +885,11 @@ def main() -> int:
         log.close()
         return 1
 
-    # 3.5 Local Coordinator auto-start (if coordinator_type=local)
+    # 3.5 Stop any stale remote workers before starting Coordinator
+    if workers:
+        stop_workers(workers, log, args.dry_run)
+
+    # 3.6 Local Coordinator auto-start (if coordinator_type=local)
     local_coord_proc: Optional[subprocess.Popen] = None
     if coord_type == "local":
         coord_port = int(run_cfg.get("coordinator_local_port", 8765))
