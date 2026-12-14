@@ -1327,30 +1327,58 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             p_out.pos_ids.begin() + static_cast<std::ptrdiff_t>(prefix_len),
             p_out.pos_ids.end());
 
+        const std::string comp_id = "chatcmpl-opengp-" + std::to_string(++req_seq);
+        const int64_t     created = unix_now();
+
+        if (stream) {
+            if (!conn.begin_sse()) {
+                return;
+            }
+            if (!conn.send_sse_data(make_chunk_json(comp_id, created, popts.model_id, "assistant", "", ""))) {
+                return;
+            }
+        }
+
+        std::atomic<bool> pp_done{false};
+        std::thread pp_keepalive_thread;
+        if (stream) {
+            pp_keepalive_thread = std::thread([&]() {
+                int elapsed_ms = 0;
+                while (!pp_done.load() && !stop_requested_.load()) {
+                    ::poll(nullptr, 0, 200);
+                    elapsed_ms += 200;
+                    if (elapsed_ms >= 5000 && !pp_done.load() && !stop_requested_.load()) {
+                        elapsed_ms = 0;
+                        if (!conn.send_sse_comment("keepalive")) {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
         auto t_pp_start = std::chrono::high_resolution_clock::now();
         std::vector<float> h_last;
-        if (!run_distributed_step(delta_H, delta_pos, delta_tokens, 0, h_last)) {
+        const bool pp_ok = run_distributed_step(delta_H, delta_pos, delta_tokens, 0, h_last);
+        pp_done.store(true);
+        if (pp_keepalive_thread.joinable()) {
+            pp_keepalive_thread.join();
+        }
+        if (!pp_ok) {
             cached_tokens.clear();
-            conn.send_json(500, "Internal Server Error",
-                           make_error_json("Distributed prefill failed", "server_error"));
+            if (stream) {
+                conn.send_sse_data(make_error_json("Distributed prefill failed", "server_error"));
+                conn.send_sse_data("[DONE]");
+            } else {
+                conn.send_json(500, "Internal Server Error",
+                               make_error_json("Distributed prefill failed", "server_error"));
+            }
             return;
         }
         cached_tokens = p_out.token_ids;
         auto t_pp_end = std::chrono::high_resolution_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp_end - t_pp_start).count();
         const CommTrafficStats pp_net = comm_ ? comm_->get_traffic_stats() : CommTrafficStats{};
-
-        const std::string comp_id = "chatcmpl-opengp-" + std::to_string(++req_seq);
-        const int64_t     created = unix_now();
-
-        if (stream && !conn.begin_sse()) {
-            return;
-        }
-        if (stream) {
-            if (!conn.send_sse_data(make_chunk_json(comp_id, created, popts.model_id, "assistant", "", ""))) {
-                return;
-            }
-        }
 
         std::vector<int32_t> recent_tokens = p_out.token_ids;
         std::vector<float>   next_emb(d_model);

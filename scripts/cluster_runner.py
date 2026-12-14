@@ -1038,9 +1038,23 @@ def main() -> int:
                     watchdog = threading.Thread(target=watch_workers, daemon=True)
                     watchdog.start()
 
+                sig_count = [0]
+
                 def forward_sig(signum: int, _frame: Any) -> None:
+                    sig_count[0] += 1
+                    stop_watchdog.set()
                     if master_proc and master_proc.poll() is None:
-                        master_proc.send_signal(signum)
+                        if sig_count[0] >= 2:
+                            master_proc.kill()
+                        else:
+                            master_proc.send_signal(signum)
+
+                            def escalate_kill() -> None:
+                                time.sleep(1.5)
+                                if master_proc and master_proc.poll() is None:
+                                    master_proc.kill()
+
+                            threading.Thread(target=escalate_kill, daemon=True).start()
 
                 signal.signal(signal.SIGINT, forward_sig)
                 signal.signal(signal.SIGTERM, forward_sig)
@@ -1050,7 +1064,12 @@ def main() -> int:
                 decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                 line_buf = ""
                 while True:
-                    raw_bytes = os.read(fd, 256)
+                    try:
+                        raw_bytes = os.read(fd, 256)
+                    except InterruptedError:
+                        if sig_count[0] > 0 and master_proc.poll() is not None:
+                            break
+                        continue
                     if not raw_bytes:
                         tail = decoder.decode(b"", final=True)
                         if tail:
