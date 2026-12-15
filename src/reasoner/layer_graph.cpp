@@ -528,15 +528,16 @@ PreMoEGraphIO build_layer_pre_moe_graph(struct ggml_context *      ctx,
     struct ggml_tensor * sh_out = build_shared_expert(ctx, io.graph, w, ffn_in, use_swiglu);
     struct ggml_tensor * H_base = sh_out ? ggml_add(ctx, H_mid, sh_out) : H_mid;
 
-    // Materialize contiguous outputs so host readback via ggml_backend_tensor_get is exact for any K <= E
-    io.H_base          = ggml_is_contiguous(H_base) ? H_base : ggml_cont(ctx, H_base);
-    io.ffn_in          = ggml_is_contiguous(ffn_in) ? ffn_in : ggml_cont(ctx, ffn_in);
-    io.selected_ids    = ggml_is_contiguous(route.selected_experts)
-                             ? route.selected_experts
-                             : ggml_cont(ctx, route.selected_experts);
-    io.routing_weights = ggml_is_contiguous(route.weights)
-                             ? route.weights
-                             : ggml_cont(ctx, route.weights);
+    // Materialize contiguous non-view outputs so ggml_gallocr never frees a backing view_src
+    // (such as ARGSORT or DIV under reshape/view) before host readback via ggml_backend_tensor_get.
+    auto materialize_output = [&](struct ggml_tensor * t) -> struct ggml_tensor * {
+        return (t->view_src != nullptr || !ggml_is_contiguous(t)) ? ggml_cont(ctx, t) : t;
+    };
+
+    io.H_base          = materialize_output(H_base);
+    io.ffn_in          = materialize_output(ffn_in);
+    io.selected_ids    = materialize_output(route.selected_experts);
+    io.routing_weights = materialize_output(route.weights);
 
     ggml_set_name(io.H_base,          "H_base");
     ggml_set_name(io.ffn_in,          "ffn_in");
