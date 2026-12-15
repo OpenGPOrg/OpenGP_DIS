@@ -24,9 +24,12 @@ models/*
 /tmp/
 logs/
 
-# Cluster credentials (never commit real passwords/keys)
-scripts/cluster_config.json
+# Local workbench scripts & runtime configs (never commit)
+scripts/
 config/cluster_auto_*.json
+config/autotest_schedule.json
+config/dashboard_token.txt
+config/model_requests.json
 
 #pycache 
 __pycache__/
