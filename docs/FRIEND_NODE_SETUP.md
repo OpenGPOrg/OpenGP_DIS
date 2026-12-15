@@ -139,8 +139,8 @@ Use this when testing `libp2p` over WAN (works on both IPv6 and IPv4-only NAT). 
     "libp2p": {
       "listen_addrs": [],
       "relay_addrs": [
-        "/ip4/140.245.231.0/udp/4001/quic-v1/p2p/<RELAY_PEER_ID>",
-        "/ip4/140.245.231.0/tcp/4001/p2p/<RELAY_PEER_ID>"
+        "/ip4/140.245.231.0/udp/4001/quic-v1/p2p/12D3KooWHXiSn9ppqZgXbFNeZfzVZLmMAsNGD32EGi3LXzqZQmrT",
+        "/ip4/140.245.231.0/tcp/4001/p2p/12D3KooWHXiSn9ppqZgXbFNeZfzVZLmMAsNGD32EGi3LXzqZQmrT"
       ],
       "enable_hole_punching": true,
       "allow_loopback": false,
