@@ -39,6 +39,7 @@ struct Libp2pConfig {
     bool                     enable_hole_punching = true;
     bool                     allow_loopback       = false;
     bool                     enable_ipv4          = true;
+    bool                     force_relay          = false;
 };
 
 struct CommunicatorConfig {

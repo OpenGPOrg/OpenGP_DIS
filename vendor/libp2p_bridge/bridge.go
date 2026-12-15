@@ -38,6 +38,7 @@ type nodeInstance struct {
 	h             host.Host
 	allowLoopback bool
 	enableIPv4    bool
+	forceRelay    bool
 	relayAddrs    []string // reserved /p2p-circuit multiaddrs
 
 	mu      sync.Mutex
@@ -139,11 +140,13 @@ func isLinkLocalOrLoopback(addr ma.Multiaddr, allowLoopback bool) bool {
 }
 
 //export opengp_libp2p_init
-func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHolePunching C.int, allowLoopback C.int, enableIPv4 C.int) C.int {
+func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHolePunching C.int, allowLoopback C.int, enableIPv4 C.int, forceRelay C.int) C.int {
 	listenList := splitCSV(C.GoString(listenAddrsCSV))
 	relayList := splitCSV(C.GoString(relayAddrsCSV))
 	allowLo := allowLoopback != 0
 	useV4 := enableIPv4 != 0
+	strictRelay := forceRelay != 0
+	holePunch := enableHolePunching != 0 && !strictRelay
 
 	if len(listenList) == 0 {
 		listenList = append(listenList, "/ip6/::/udp/0/quic-v1", "/ip6/::/tcp/0")
@@ -172,9 +175,11 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 		libp2p.Transport(libp2pquic.NewTransport),
 		libp2p.Transport(tcp.NewTCPTransport),
 		libp2p.EnableRelay(),
-		libp2p.NATPortMap(),
 	}
-	if enableHolePunching != 0 {
+	if !strictRelay {
+		opts = append(opts, libp2p.NATPortMap())
+	}
+	if holePunch {
 		opts = append(opts, libp2p.EnableHolePunching())
 	}
 	if len(staticRelays) > 0 {
@@ -194,6 +199,7 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 		h:             h,
 		allowLoopback: allowLo,
 		enableIPv4:    useV4,
+		forceRelay:    strictRelay,
 		streams:       make(map[peer.ID]network.Stream),
 		inbox:         make(map[peer.ID]chan []byte),
 	}
@@ -221,6 +227,9 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 		fmt.Printf("[libp2p] Reserved Circuit Relay v2 slot on %s (expires=%s)\n",
 			rinfo.ID.String(), res.Expiration.Format(time.Kitchen))
 	}
+	if strictRelay && len(inst.relayAddrs) == 0 {
+		fmt.Printf("[libp2p] Warning: force_relay=true but no Circuit Relay v2 slots were reserved!\n")
+	}
 
 	instMu.Lock()
 	id := nextID
@@ -228,8 +237,8 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 	instMap[id] = inst
 	instMu.Unlock()
 
-	fmt.Printf("[libp2p] Host ready: peer_id=%s (quic-v1+tcp, hole_punch=%v, ipv4=%v, relays=%d)\n",
-		h.ID().String(), enableHolePunching != 0, useV4, len(inst.relayAddrs))
+	fmt.Printf("[libp2p] Host ready: peer_id=%s (quic-v1+tcp, hole_punch=%v, ipv4=%v, force_relay=%v, relays=%d)\n",
+		h.ID().String(), holePunch, useV4, strictRelay, len(inst.relayAddrs))
 	return C.int(id)
 }
 
@@ -252,27 +261,29 @@ func opengp_libp2p_get_addrs(handle C.int) *C.char {
 	seen := make(map[string]bool)
 	var ipv6Quic, ipv4Quic, otherDirect []string
 
-	for _, a := range inst.h.Addrs() {
-		if isLinkLocalOrLoopback(a, inst.allowLoopback) {
-			continue
-		}
-		if !inst.enableIPv4 {
-			if _, err := a.ValueForProtocol(ma.P_IP4); err == nil {
+	if !inst.forceRelay {
+		for _, a := range inst.h.Addrs() {
+			if isLinkLocalOrLoopback(a, inst.allowLoopback) {
 				continue
 			}
-		}
-		full := fmt.Sprintf("%s/p2p/%s", a.String(), pid)
-		if seen[full] {
-			continue
-		}
-		seen[full] = true
-		s := a.String()
-		if strings.HasPrefix(s, "/ip6/") && strings.Contains(s, "/quic") {
-			ipv6Quic = append(ipv6Quic, full)
-		} else if strings.HasPrefix(s, "/ip4/") && strings.Contains(s, "/quic") {
-			ipv4Quic = append(ipv4Quic, full)
-		} else {
-			otherDirect = append(otherDirect, full)
+			if !inst.enableIPv4 {
+				if _, err := a.ValueForProtocol(ma.P_IP4); err == nil {
+					continue
+				}
+			}
+			full := fmt.Sprintf("%s/p2p/%s", a.String(), pid)
+			if seen[full] {
+				continue
+			}
+			seen[full] = true
+			s := a.String()
+			if strings.HasPrefix(s, "/ip6/") && strings.Contains(s, "/quic") {
+				ipv6Quic = append(ipv6Quic, full)
+			} else if strings.HasPrefix(s, "/ip4/") && strings.Contains(s, "/quic") {
+				ipv4Quic = append(ipv4Quic, full)
+			} else {
+				otherDirect = append(otherDirect, full)
+			}
 		}
 	}
 
@@ -336,9 +347,9 @@ func opengp_libp2p_connect(handle C.int, peerAddrsCSV *C.char, timeoutMS C.int, 
 	}
 	tmo := time.Duration(timeoutMS) * time.Millisecond
 
-	// 1. Try direct addresses first (IPv6 QUIC -> IPv4 QUIC -> TCP)
+	// 1. Try direct addresses first (IPv6 QUIC -> IPv4 QUIC -> TCP) unless forceRelay is enabled
 	connected := false
-	if len(directAddrs) > 0 {
+	if !inst.forceRelay && len(directAddrs) > 0 {
 		dctx, dcancel := context.WithTimeout(inst.ctx, tmo)
 		err := inst.h.Connect(dctx, peer.AddrInfo{ID: targetPID, Addrs: directAddrs})
 		dcancel()
@@ -347,7 +358,7 @@ func opengp_libp2p_connect(handle C.int, peerAddrsCSV *C.char, timeoutMS C.int, 
 		}
 	}
 
-	// 2. Fallback to Circuit Relay v2 (+ automatic DCUtR direct hole-punch upgrade)
+	// 2. Fallback to Circuit Relay v2 (+ automatic DCUtR direct hole-punch upgrade when not forceRelay)
 	if !connected && len(relayAddrs) > 0 {
 		rctx, rcancel := context.WithTimeout(network.WithAllowLimitedConn(inst.ctx, "opengp"), tmo)
 		err := inst.h.Connect(rctx, peer.AddrInfo{ID: targetPID, Addrs: relayAddrs})
@@ -358,7 +369,9 @@ func opengp_libp2p_connect(handle C.int, peerAddrsCSV *C.char, timeoutMS C.int, 
 		}
 		connected = true
 		// Brief pause to let DCUtR upgrade from relayed to direct QUIC if possible
-		time.Sleep(300 * time.Millisecond)
+		if !inst.forceRelay {
+			time.Sleep(300 * time.Millisecond)
+		}
 	}
 
 	if !connected {

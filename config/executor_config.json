@@ -41,7 +41,8 @@
       ],
       "enable_hole_punching": true,
       "allow_loopback": false,
-      "enable_ipv4": true
+      "enable_ipv4": true,
+      "force_relay": false
     }
   }
 }

@@ -47,7 +47,8 @@ bool Libp2pCommunicator::ensure_host_started(const CommunicatorConfig & cfg) {
         const_cast<char *>(relay_csv.c_str()),
         cfg_.libp2p.enable_hole_punching ? 1 : 0,
         cfg_.libp2p.allow_loopback ? 1 : 0,
-        cfg_.libp2p.enable_ipv4 ? 1 : 0);
+        cfg_.libp2p.enable_ipv4 ? 1 : 0,
+        cfg_.libp2p.force_relay ? 1 : 0);
     if (h < 0) {
         std::fprintf(stderr, "[-] Libp2pCommunicator: opengp_libp2p_init failed\n");
         return false;

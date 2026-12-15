@@ -124,6 +124,8 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
                 read_bool(lp, "allow_loopback", out.communicator.libp2p.allow_loopback);
             out.communicator.libp2p.enable_ipv4 =
                 read_bool(lp, "enable_ipv4", out.communicator.libp2p.enable_ipv4);
+            out.communicator.libp2p.force_relay =
+                read_bool(lp, "force_relay", out.communicator.libp2p.force_relay);
         }
     }
 
