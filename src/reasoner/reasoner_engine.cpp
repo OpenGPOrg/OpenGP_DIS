@@ -174,7 +174,13 @@ void ReasoningEngine::probe_gpu_fused_ops() {
     gpu_use_flash_attn_ = false;
     gpu_use_swiglu_     = false;
     gpu_use_set_rows_   = false;
-    if (weights_.has_constrained_moe_layers()) {
+    if (constrained_moe_.is_active()) {
+        const int max_probe_tokens = (active_ctx_size_ >= 2) ? 2 : 1;
+        constrained_moe_.probe_ops(
+            config_, weights_, backend_, backend_kind_, kv_cache_, &recurrent_cache_, max_probe_tokens);
+        gpu_use_flash_attn_ = constrained_moe_.is_flash_attn_active();
+        gpu_use_swiglu_     = constrained_moe_.is_swiglu_active();
+        gpu_use_set_rows_   = constrained_moe_.is_set_rows_active();
         return;
     }
     const int n_fused_candidates = is_gpu_ ? weights_.get_n_resident_layers() : layer_range_.count();
@@ -253,7 +259,7 @@ bool ReasoningEngine::preflight_gpu_ops(std::string & unsupported_desc) {
         const int max_probe_tokens = (active_ctx_size_ >= 2) ? 2 : 1;
         return constrained_moe_.preflight(
             config_, weights_, backend_, kv_cache_, &recurrent_cache_,
-            /*use_swiglu=*/false, max_probe_tokens, unsupported_desc);
+            max_probe_tokens, unsupported_desc);
     }
     if (!is_gpu_) {
         return true;
@@ -600,7 +606,7 @@ bool ReasoningEngine::forward_layer(int             local_layer_idx,
         return constrained_moe_.forward_layer(
             local_layer_idx, config_, lw, weights_.get_host_layer(local_layer_idx),
             weights_.get_rope_freqs(), kv_cache_, &recurrent_cache_,
-            backend_, gallocr_, /*use_swiglu=*/false,
+            backend_, gallocr_,
             H_in, pos_ids, kq_mask, n_tokens, n_past, H_out, peak_scratch_bytes_);
     }
 
@@ -900,13 +906,33 @@ bool ReasoningEngine::forward_batch(const float *     H_0,
 
     const bool need_final_norm = layer_range_.should_apply_final_norm(config_.n_layers);
 
+    // Phase 2.2 constrained MoE zero-bounce fast path (GPU_CACHE + HOST_CPU)
+    if (constrained_moe_.is_active()) {
+        output.H_L.resize(n_tokens * d_model);
+        output.layer_l2_norms.clear();
+
+        decode_cache_.allocated = false;
+        if (!constrained_moe_.forward_batch(config_, weights_, kv_cache_, &recurrent_cache_,
+                                            backend_, gallocr_, need_final_norm,
+                                            H_0, pos_ids, n_tokens, n_past,
+                                            output.H_L.data(), peak_scratch_bytes_)) {
+            return false;
+        }
+
+        kv_cache_.advance(n_tokens);
+
+        auto t_end        = std::chrono::high_resolution_clock::now();
+        output.n_tokens   = n_tokens;
+        output.d_model    = d_model;
+        output.elapsed_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        return true;
+    }
+
     // Unified fused fast path (CUDA / Vulkan / Metal / CPU): fuse all consecutive resident
     // layers (Standard Attention, Gated Attention, and/or Gated DeltaNet SSM + final norm)
     // into a single graph compute to eliminate per-layer fence waits, graph rebuilds, and
     // ping-pong copies. Streamed GPU tail layers use forward_layer() below.
-    const int n_gpu_fused = constrained_moe_.is_active()
-                                ? 0
-                                : (is_gpu_ ? weights_.get_n_resident_layers() : n_local);
+    const int n_gpu_fused = is_gpu_ ? weights_.get_n_resident_layers() : n_local;
     if (n_gpu_fused > 0 && n_gpu_fused == n_local) {
         output.H_L.resize(n_tokens * d_model);
         output.layer_l2_norms.clear();

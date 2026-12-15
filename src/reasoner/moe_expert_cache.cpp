@@ -4,6 +4,10 @@
 #include <cstdio>
 #include <exception>
 #include <limits>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace opengp {
 namespace reasoner {
@@ -45,12 +49,33 @@ size_t exact_pool_alloc_bytes(ggml_backend_buffer_type_t buft,
     return total;
 }
 
-bool upload_expert_slice(struct ggml_tensor *       dst_bank,
+void prefetch_expert_slice(const struct ggml_tensor * src_bank, int32_t src_expert) {
+#ifdef __linux__
+    if (!src_bank || !src_bank->data || src_expert < 0 || src_expert >= src_bank->ne[2]) return;
+    if (!ggml_is_contiguous(src_bank)) return;
+    const size_t src_total = ggml_nbytes(src_bank);
+    const size_t slice_sz  = src_bank->nb[2];
+    const size_t src_off   = static_cast<size_t>(src_expert) * slice_sz;
+    if (slice_sz == 0 || src_off > src_total || slice_sz > src_total - src_off) return;
+
+    static const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t addr        = reinterpret_cast<uintptr_t>(src_bank->data) + src_off;
+    const uintptr_t aligned     = addr & ~(page_sz - 1);
+    const size_t    len         = slice_sz + static_cast<size_t>(addr - aligned);
+    (void) madvise(reinterpret_cast<void *>(aligned), len, MADV_WILLNEED);
+#else
+    (void) src_bank;
+    (void) src_expert;
+#endif
+}
+
+bool upload_expert_slice(ggml_backend_t             backend,
+                         struct ggml_tensor *       dst_bank,
                          int                        dst_slot,
                          const struct ggml_tensor * src_bank,
                          int32_t                    src_expert,
                          size_t &                   out_bytes) {
-    if (!dst_bank || !src_bank || !src_bank->data) return false;
+    if (!backend || !dst_bank || !src_bank || !src_bank->data) return false;
     if (dst_slot < 0 || dst_slot >= dst_bank->ne[2]) return false;
     if (src_expert < 0 || src_expert >= src_bank->ne[2]) return false;
     if (dst_bank->type != src_bank->type ||
@@ -70,8 +95,10 @@ bool upload_expert_slice(struct ggml_tensor *       dst_bank,
     if (src_off > src_total || slice_sz > src_total - src_off) return false;
     if (dst_off > dst_total || slice_sz > dst_total - dst_off) return false;
 
+    // Source points into immutable read-only mmap memory (alive for WeightStore lifetime),
+    // so async stream-ordered H2D copies eliminate per-slice host-device stalls.
     const uint8_t * src_ptr = static_cast<const uint8_t *>(src_bank->data) + src_off;
-    ggml_backend_tensor_set(dst_bank, src_ptr, dst_off, slice_sz);
+    ggml_backend_tensor_set_async(backend, dst_bank, src_ptr, dst_off, slice_sz);
     out_bytes = slice_sz;
     return true;
 }
@@ -395,8 +422,16 @@ bool MoEExpertCache::prepare_wave(ggml_backend_t         backend,
         }
     }
 
-    // Pass 2: Upload misses (fencing GPU once before any eviction overwrites a live slot)
+    // Pass 2: Prefetch + batch-upload misses (fencing GPU once before any eviction overwrites a live slot)
     if (!misses.empty()) {
+        if (misses.size() >= 2) {
+            for (int32_t eid : misses) {
+                prefetch_expert_slice(host_layer.ffn_gate_exps, eid);
+                prefetch_expert_slice(host_layer.ffn_up_exps,   eid);
+                prefetch_expert_slice(host_layer.ffn_down_exps, eid);
+            }
+        }
+
         size_t free_slots = 0;
         for (const auto & s : lp.slots) {
             if (!s.valid) ++free_slots;
@@ -434,9 +469,9 @@ bool MoEExpertCache::prepare_wave(ggml_backend_t         backend,
             size_t b_gate = 0, b_up = 0, b_down = 0;
             bool ok = false;
             try {
-                ok = upload_expert_slice(lp.gate_bank, victim, host_layer.ffn_gate_exps, eid, b_gate) &&
-                     upload_expert_slice(lp.up_bank,   victim, host_layer.ffn_up_exps,   eid, b_up) &&
-                     upload_expert_slice(lp.down_bank, victim, host_layer.ffn_down_exps, eid, b_down);
+                ok = upload_expert_slice(backend, lp.gate_bank, victim, host_layer.ffn_gate_exps, eid, b_gate) &&
+                     upload_expert_slice(backend, lp.up_bank,   victim, host_layer.ffn_up_exps,   eid, b_up) &&
+                     upload_expert_slice(backend, lp.down_bank, victim, host_layer.ffn_down_exps, eid, b_down);
             } catch (const std::exception & ex) {
                 std::fprintf(stderr, "[-] MoEExpertCache: Upload exception (layer=%d, expert=%d): %s\n",
                              local_layer_idx, eid, ex.what());
