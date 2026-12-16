@@ -733,8 +733,9 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
                 if (ggml_backend_graph_compute_async(primary_backend, pre.graph) != GGML_STATUS_SUCCESS) {
                     ok = false;
                 } else {
-                    // Synchronous readback of tiny [K, T] IDs also guarantees prior async wave completed
-                    ggml_backend_tensor_get(pre.selected_ids, ids_buf_.data(), 0, ids_buf_.size() * sizeof(int32_t));
+                    // Stream-ordered readback + backend sync guarantees pre.graph (and prior async wave) completed on CUDA
+                    ggml_backend_tensor_get_async(primary_backend, pre.selected_ids, ids_buf_.data(), 0, ids_buf_.size() * sizeof(int32_t));
+                    ggml_backend_synchronize(primary_backend);
                 }
             } catch (const std::exception & e) {
                 std::fprintf(stderr, "[-] ConstrainedMoEExecutor: Stage-1 exception at layer %d: %s\n", local_l, e.what());
