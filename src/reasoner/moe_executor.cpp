@@ -570,7 +570,9 @@ bool ConstrainedMoEExecutor::run_stage2_gpu_cache_multiwave(int                 
                 ggml_free(ctx2);
                 return false;
             }
-            ggml_backend_tensor_get(exp.moe_out, wave_out_buf_.data(), 0, wave_out_buf_.size() * sizeof(float));
+            ggml_backend_tensor_get_async(primary_backend, exp.moe_out, wave_out_buf_.data(),
+                                          0, wave_out_buf_.size() * sizeof(float));
+            ggml_backend_synchronize(primary_backend);
         } catch (const std::exception & e) {
             std::fprintf(stderr, "[-] ConstrainedMoEExecutor: Wave exception at layer %d: %s\n",
                          local_layer_idx, e.what());
@@ -783,8 +785,11 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
                 if (ggml_backend_graph_compute_async(primary_backend, pre.graph) != GGML_STATUS_SUCCESS) {
                     ok = false;
                 } else {
-                    // Synchronous readback of tiny [K, T] IDs also guarantees prior async wave completed
-                    ggml_backend_tensor_get(pre.selected_ids, ids_buf_.data(), 0, ids_buf_.size() * sizeof(int32_t));
+                    // Stream-ordered D2H copy + backend sync guarantees pre.graph (on non-blocking CUDA
+                    // stream) and prior async Stage-2 wave both finished before CPU inspects ids_buf_.
+                    ggml_backend_tensor_get_async(primary_backend, pre.selected_ids, ids_buf_.data(),
+                                                  0, ids_buf_.size() * sizeof(int32_t));
+                    ggml_backend_synchronize(primary_backend);
                     release_pending_after_sync();
                 }
             } catch (const std::exception & e) {
@@ -806,9 +811,10 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
             weights_buf_.resize(n_tokens * K);
             h_out_tmp_.resize(n_tokens * D);
 
-            ggml_backend_tensor_get(dev_h_base_,  h_base_buf_.data(),  0, h_base_buf_.size()  * sizeof(float));
-            ggml_backend_tensor_get(dev_ffn_in_,  ffn_in_buf_.data(),  0, ffn_in_buf_.size()  * sizeof(float));
-            ggml_backend_tensor_get(dev_weights_, weights_buf_.data(), 0, weights_buf_.size() * sizeof(float));
+            ggml_backend_tensor_get_async(primary_backend, dev_h_base_,  h_base_buf_.data(),  0, h_base_buf_.size()  * sizeof(float));
+            ggml_backend_tensor_get_async(primary_backend, dev_ffn_in_,  ffn_in_buf_.data(),  0, ffn_in_buf_.size()  * sizeof(float));
+            ggml_backend_tensor_get_async(primary_backend, dev_weights_, weights_buf_.data(), 0, weights_buf_.size() * sizeof(float));
+            ggml_backend_synchronize(primary_backend);
 
             if (!run_stage2_host_cpu(local_l, cfg, host_w, n_tokens, h_out_tmp_.data())) {
                 return false;
@@ -891,9 +897,10 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
             weights_buf_.resize(n_tokens * K);
             h_out_tmp_.resize(n_tokens * D);
 
-            ggml_backend_tensor_get(dev_h_base_,  h_base_buf_.data(),  0, h_base_buf_.size()  * sizeof(float));
-            ggml_backend_tensor_get(dev_ffn_in_,  ffn_in_buf_.data(),  0, ffn_in_buf_.size()  * sizeof(float));
-            ggml_backend_tensor_get(dev_weights_, weights_buf_.data(), 0, weights_buf_.size() * sizeof(float));
+            ggml_backend_tensor_get_async(primary_backend, dev_h_base_,  h_base_buf_.data(),  0, h_base_buf_.size()  * sizeof(float));
+            ggml_backend_tensor_get_async(primary_backend, dev_ffn_in_,  ffn_in_buf_.data(),  0, ffn_in_buf_.size()  * sizeof(float));
+            ggml_backend_tensor_get_async(primary_backend, dev_weights_, weights_buf_.data(), 0, weights_buf_.size() * sizeof(float));
+            ggml_backend_synchronize(primary_backend);
 
             if (!run_stage2_gpu_cache_multiwave(local_l, cfg, host_w, primary_backend, primary_gallocr,
                                                 n_tokens, h_out_tmp_.data(), peak_scratch_bytes)) {

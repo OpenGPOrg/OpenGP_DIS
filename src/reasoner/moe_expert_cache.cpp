@@ -425,15 +425,33 @@ bool MoEExpertCache::plan_waves(int                    local_layer_idx,
         return false;
     }
     const int n_slots = slots_for_layer(local_layer_idx);
-    if (n_slots <= 0) return false;
+    if (n_slots <= 0) {
+        std::fprintf(stderr, "[-] MoEExpertCache::plan_waves: invalid n_slots=%d at local layer %d\n",
+                     n_slots, local_layer_idx);
+        return false;
+    }
 
     // Validate IDs are strictly in range and duplicate-free per token
     for (int t = 0; t < n_tokens; ++t) {
         const int32_t * row = selected_ids + static_cast<size_t>(t) * k_used;
         for (int k = 0; k < k_used; ++k) {
-            if (row[k] < 0 || row[k] >= n_experts) return false;
+            if (row[k] < 0 || row[k] >= n_experts) {
+                std::fprintf(stderr,
+                             "[-] MoEExpertCache::plan_waves: out-of-range expert id=%d (E=%d) at layer=%d, tok=%d/%d, k=%d/%d\n",
+                             row[k], n_experts, local_layer_idx, t, n_tokens, k, k_used);
+                return false;
+            }
             for (int prev = 0; prev < k; ++prev) {
-                if (row[prev] == row[k]) return false;
+                if (row[prev] == row[k]) {
+                    std::fprintf(stderr,
+                                 "[-] MoEExpertCache::plan_waves: duplicate expert id=%d at layer=%d, tok=%d/%d (k=%d and k=%d; row=[",
+                                 row[k], local_layer_idx, t, n_tokens, prev, k);
+                    for (int j = 0; j < k_used; ++j) {
+                        std::fprintf(stderr, "%s%d", (j > 0 ? "," : ""), row[j]);
+                    }
+                    std::fprintf(stderr, "])\n");
+                    return false;
+                }
             }
         }
     }
