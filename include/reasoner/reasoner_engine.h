@@ -169,6 +169,8 @@ private:
     std::vector<int64_t>     kv_row_idx_buf_;
     std::vector<ggml_fp16_t> mask_f16_buf_;
     std::vector<float>       mask_f32_buf_;
+    std::vector<ggml_fp16_t> mask_swa_f16_buf_;
+    std::vector<float>       mask_swa_f32_buf_;
 
     WeightStore            weights_;
     ConstrainedMoEExecutor constrained_moe_;

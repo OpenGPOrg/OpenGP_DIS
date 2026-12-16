@@ -12,12 +12,13 @@ namespace opengp {
 namespace reasoner {
 
 struct LayerGraphIO {
-    struct ggml_tensor * H_in       = nullptr; // [d_model, n_tokens] (F32)
-    struct ggml_tensor * pos_ids    = nullptr; // [n_tokens] (I32)
-    struct ggml_tensor * kv_row_idx = nullptr; // [n_tokens] (I64, optional: populated when use_set_rows=true)
-    struct ggml_tensor * kq_mask    = nullptr; // [n_total, n_tokens] (F32 or F16)
-    struct ggml_tensor * H_out      = nullptr; // [d_model, n_tokens] (F32)
-    struct ggml_cgraph * graph      = nullptr;
+    struct ggml_tensor * H_in        = nullptr; // [d_model, n_tokens] (F32)
+    struct ggml_tensor * pos_ids     = nullptr; // [n_tokens] (I32)
+    struct ggml_tensor * kv_row_idx  = nullptr; // [n_tokens] (I64, optional: populated when use_set_rows=true)
+    struct ggml_tensor * kq_mask     = nullptr; // [n_kv_read, n_tokens] (F32 or F16, global causal mask)
+    struct ggml_tensor * kq_mask_swa = nullptr; // [n_kv_read, n_tokens] (F32 or F16, sliding-window causal mask)
+    struct ggml_tensor * H_out       = nullptr; // [d_model, n_tokens] (F32)
+    struct ggml_cgraph * graph       = nullptr;
 };
 
 // Safe node/tensor arena sizing for dense, hybrid SSM, and sparse MoE computation graphs
@@ -37,15 +38,17 @@ LayerGraphIO build_layer_graph(struct ggml_context *      ctx,
                                RecurrentStateCache *      recurrent_cache,
                                int                        layer_idx,
                                int                        n_tokens,
-                               int                        n_past);
+                               int                        n_past,
+                               int                        global_layer_idx = -1);
 
 // Options for optimized/fused graph construction (used by GPU backends: CUDA, Vulkan, Metal)
 struct FusedGraphOptions {
-    bool use_flash_attn   = false; // Use ggml_flash_attn_ext (eliminates V transpose + KQ buffer)
-    bool use_swiglu       = false; // Use fused ggml_swiglu_split instead of silu + mul
-    bool use_set_rows     = false; // Write KV via ggml_set_rows (RoPE+KV fusion + CUDA Graph invariance)
-    bool apply_final_norm = false; // Fuse output_norm RMSNorm at the tail of the graph
-    int  pad_kv_stride    = 0;     // Pad FlashAttention KV read length to multiple (e.g. 256 for CUDA fast path)
+    bool use_flash_attn      = false; // Use ggml_flash_attn_ext (eliminates V transpose + KQ buffer)
+    bool use_swiglu          = false; // Use fused ggml_swiglu_split / ggml_geglu_split
+    bool use_set_rows        = false; // Write KV via ggml_set_rows (RoPE+KV fusion + CUDA Graph invariance)
+    bool apply_final_norm    = false; // Fuse output_norm RMSNorm at the tail of the graph
+    int  pad_kv_stride       = 0;     // Pad FlashAttention KV read length to multiple (e.g. 256 for CUDA fast path)
+    int  global_layer_offset = 0;     // layer_range.start for per-layer SWA/head_dim lookup on sliced stages
 };
 
 // Build final RMSNorm graph (output_norm.weight) applied to residual stream H_{L}

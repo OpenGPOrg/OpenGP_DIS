@@ -31,11 +31,12 @@ bool parse_spm_hex_byte(const std::string & piece, uint8_t & out_byte) {
 
 void Detokenizer::init(const perception::TokenizerConfig & config,
                        const perception::BpeEngine &       bpe) {
-    type_             = config.tokenizer_type;
-    add_space_prefix_ = config.add_space_prefix;
-    first_token_      = true;
-    bpe_              = &bpe;
-    unicode_to_byte_  = bpe.unicode_to_byte();
+    type_               = config.tokenizer_type;
+    escape_whitespaces_ = config.escape_whitespaces;
+    add_space_prefix_   = config.add_space_prefix;
+    first_token_        = true;
+    bpe_                = &bpe;
+    unicode_to_byte_    = bpe.unicode_to_byte();
     pending_bytes_.clear();
 }
 
@@ -54,7 +55,7 @@ void Detokenizer::decode_piece_bytes(const std::string & piece, std::vector<uint
         return;
     }
 
-    if (type_ == perception::TokenizerType::SPM_UNIGRAM) {
+    if (type_ == perception::TokenizerType::SPM_UNIGRAM || escape_whitespaces_) {
         // Replace SentencePiece U+2581 ('▁', UTF-8 bytes E2 96 81) with ASCII space
         for (size_t i = 0; i < piece.size();) {
             if (i + 2 < piece.size() &&

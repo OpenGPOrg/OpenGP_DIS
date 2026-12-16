@@ -170,33 +170,7 @@ struct BpeCandidate {
     }
 };
 
-void BpeEngine::bpe_tournament(const std::string & chunk, std::vector<int32_t> & out_ids) const {
-    // Check if the chunk as a whole is already in vocab (e.g. control tokens, special headers)
-    auto it_direct = vocab_map_.find(chunk);
-    if (it_direct != vocab_map_.end()) {
-        out_ids.push_back(it_direct->second);
-        return;
-    }
-
-    // Step A: Convert chunk bytes to initial base Unicode pieces and Token IDs
-    std::vector<int32_t> initial_ids;
-    for (unsigned char c : chunk) {
-        auto it_u = byte_to_unicode_.find(c);
-        std::string u_str = (it_u != byte_to_unicode_.end()) ? it_u->second : std::string(1, (char)c);
-        auto it_v = vocab_map_.find(u_str);
-        if (it_v != vocab_map_.end()) {
-            initial_ids.push_back(it_v->second);
-        } else {
-            // Byte fallback token if directly formatted as <0x..>
-            char hex_buf[16];
-            std::snprintf(hex_buf, sizeof(hex_buf), "<0x%02X>", c);
-            auto it_hex = vocab_map_.find(hex_buf);
-            if (it_hex != vocab_map_.end()) {
-                initial_ids.push_back(it_hex->second);
-            }
-        }
-    }
-
+void BpeEngine::bpe_merge_ids(const std::vector<int32_t> & initial_ids, std::vector<int32_t> & out_ids) const {
     if (initial_ids.empty()) return;
     if (initial_ids.size() == 1) {
         out_ids.push_back(initial_ids[0]);
@@ -278,6 +252,36 @@ void BpeEngine::bpe_tournament(const std::string & chunk, std::vector<int32_t> &
         }
         curr = curr->next;
     }
+}
+
+void BpeEngine::bpe_tournament(const std::string & chunk, std::vector<int32_t> & out_ids) const {
+    // Check if the chunk as a whole is already in vocab (e.g. control tokens, special headers)
+    auto it_direct = vocab_map_.find(chunk);
+    if (it_direct != vocab_map_.end()) {
+        out_ids.push_back(it_direct->second);
+        return;
+    }
+
+    // Step A: Convert chunk bytes to initial base Unicode pieces and Token IDs
+    std::vector<int32_t> initial_ids;
+    for (unsigned char c : chunk) {
+        auto it_u = byte_to_unicode_.find(c);
+        std::string u_str = (it_u != byte_to_unicode_.end()) ? it_u->second : std::string(1, (char)c);
+        auto it_v = vocab_map_.find(u_str);
+        if (it_v != vocab_map_.end()) {
+            initial_ids.push_back(it_v->second);
+        } else {
+            // Byte fallback token if directly formatted as <0x..>
+            char hex_buf[16];
+            std::snprintf(hex_buf, sizeof(hex_buf), "<0x%02X>", c);
+            auto it_hex = vocab_map_.find(hex_buf);
+            if (it_hex != vocab_map_.end()) {
+                initial_ids.push_back(it_hex->second);
+            }
+        }
+    }
+
+    bpe_merge_ids(initial_ids, out_ids);
 }
 
 std::vector<int32_t> BpeEngine::tokenize_chunks(const std::vector<std::string> & chunks) const {
@@ -444,6 +448,111 @@ std::vector<int32_t> BpeEngine::tokenize_spm(const std::string & text, bool add_
 
     while (pos < text.size()) {
         int32_t matched_id = -1;
+        size_t  matched_len = 0;
+        for (const auto & sp : special_tokens_) {
+            if (pos + sp.first.size() <= text.size() &&
+                text.compare(pos, sp.first.size(), sp.first) == 0) {
+                matched_id  = sp.second;
+                matched_len = sp.first.size();
+                break;
+            }
+        }
+        if (matched_id >= 0) {
+            if (pos > seg_start) {
+                flush_raw(text.substr(seg_start, pos - seg_start), prepend_next);
+            }
+            out_ids.push_back(matched_id);
+            pos += matched_len;
+            seg_start = pos;
+            prepend_next = add_space_prefix;
+        } else {
+            ++pos;
+        }
+    }
+    if (seg_start < text.size()) {
+        flush_raw(text.substr(seg_start), prepend_next);
+    }
+
+    return out_ids;
+}
+
+std::vector<int32_t> BpeEngine::tokenize_escaped_bpe(const std::string & text, bool add_space_prefix) const {
+    std::vector<int32_t> out_ids;
+    if (text.empty()) return out_ids;
+
+    static const std::string kSpmSpace = "\xE2\x96\x81"; // U+2581 '▁'
+
+    auto run_bpe_on_utf8 = [&](const std::string & piece) {
+        if (piece.empty()) return;
+        std::vector<int32_t> initial_ids;
+        size_t offs = 0;
+        while (offs < piece.size()) {
+            const size_t len = std::min(spm_utf8_len(piece[offs]), piece.size() - offs);
+            std::string ch = piece.substr(offs, len);
+            auto it = vocab_map_.find(ch);
+            if (it != vocab_map_.end()) {
+                initial_ids.push_back(it->second);
+            } else {
+                for (size_t b = 0; b < len; ++b) {
+                    char hex_buf[16];
+                    std::snprintf(hex_buf, sizeof(hex_buf), "<0x%02X>", static_cast<uint8_t>(piece[offs + b]));
+                    auto it_hex = vocab_map_.find(hex_buf);
+                    if (it_hex != vocab_map_.end()) {
+                        initial_ids.push_back(it_hex->second);
+                    }
+                }
+            }
+            offs += len;
+        }
+        bpe_merge_ids(initial_ids, out_ids);
+    };
+
+    auto flush_raw = [&](const std::string & raw, bool prepend_space) {
+        if (raw.empty()) return;
+        // Match llama.cpp LLAMA_VOCAB_PRE_TYPE_GEMMA4: split into [^\n]+ and [\n]+ runs
+        size_t i = 0;
+        bool first_run = true;
+        while (i < raw.size()) {
+            if (raw[i] == '\n') {
+                size_t j = i;
+                while (j < raw.size() && raw[j] == '\n') ++j;
+                std::string nl_run = raw.substr(i, j - i);
+                auto it_direct = vocab_map_.find(nl_run);
+                if (it_direct != vocab_map_.end()) {
+                    out_ids.push_back(it_direct->second);
+                } else {
+                    run_bpe_on_utf8(nl_run);
+                }
+                i = j;
+                first_run = false;
+            } else {
+                size_t j = i;
+                while (j < raw.size() && raw[j] != '\n') ++j;
+                std::string escaped;
+                escaped.reserve((j - i) + 16);
+                if (first_run && prepend_space && raw[i] != ' ') {
+                    escaped += kSpmSpace;
+                }
+                for (size_t k = i; k < j; ++k) {
+                    if (raw[k] == ' ') {
+                        escaped += kSpmSpace;
+                    } else {
+                        escaped.push_back(raw[k]);
+                    }
+                }
+                run_bpe_on_utf8(escaped);
+                i = j;
+                first_run = false;
+            }
+        }
+    };
+
+    bool prepend_next = add_space_prefix;
+    size_t pos = 0;
+    size_t seg_start = 0;
+
+    while (pos < text.size()) {
+        int32_t matched_id  = -1;
         size_t  matched_len = 0;
         for (const auto & sp : special_tokens_) {
             if (pos + sp.first.size() <= text.size() &&

@@ -108,6 +108,75 @@ int32_t read_gguf_int_or_uniform_arr(const struct gguf_context * gctx,
     return first;
 }
 
+bool read_gguf_int_arr(const struct gguf_context * gctx,
+                       const std::string &         key,
+                       int32_t                     n_layers,
+                       std::vector<int32_t> &      out_arr) {
+    out_arr.clear();
+    int64_t idx = gguf_find_key(gctx, key.c_str());
+    if (idx < 0 || gguf_get_kv_type(gctx, idx) != GGUF_TYPE_ARRAY) return false;
+
+    const size_t n = gguf_get_arr_n(gctx, idx);
+    if (n == 0) return false;
+    const size_t count = (n_layers > 0 && static_cast<size_t>(n_layers) < n)
+                             ? static_cast<size_t>(n_layers)
+                             : n;
+
+    enum gguf_type arr_type = gguf_get_arr_type(gctx, idx);
+    const void *   raw      = gguf_get_arr_data(gctx, idx);
+    if (!raw) return false;
+
+    out_arr.resize(count, 0);
+    for (size_t i = 0; i < count; ++i) {
+        switch (arr_type) {
+            case GGUF_TYPE_UINT32: out_arr[i] = static_cast<int32_t>(static_cast<const uint32_t *>(raw)[i]); break;
+            case GGUF_TYPE_INT32:  out_arr[i] = static_cast<const int32_t *>(raw)[i]; break;
+            case GGUF_TYPE_UINT64: out_arr[i] = static_cast<int32_t>(static_cast<const uint64_t *>(raw)[i]); break;
+            case GGUF_TYPE_INT64:  out_arr[i] = static_cast<int32_t>(static_cast<const int64_t *>(raw)[i]); break;
+            case GGUF_TYPE_UINT16: out_arr[i] = static_cast<int32_t>(static_cast<const uint16_t *>(raw)[i]); break;
+            case GGUF_TYPE_INT16:  out_arr[i] = static_cast<int32_t>(static_cast<const int16_t *>(raw)[i]); break;
+            default:
+                out_arr.clear();
+                return false;
+        }
+    }
+    return true;
+}
+
+bool read_gguf_bool_arr(const struct gguf_context * gctx,
+                        const std::string &         key,
+                        int32_t                     n_layers,
+                        std::vector<uint8_t> &      out_arr) {
+    out_arr.clear();
+    int64_t idx = gguf_find_key(gctx, key.c_str());
+    if (idx < 0 || gguf_get_kv_type(gctx, idx) != GGUF_TYPE_ARRAY) return false;
+
+    const size_t n = gguf_get_arr_n(gctx, idx);
+    if (n == 0) return false;
+    const size_t count = (n_layers > 0 && static_cast<size_t>(n_layers) < n)
+                             ? static_cast<size_t>(n_layers)
+                             : n;
+
+    enum gguf_type arr_type = gguf_get_arr_type(gctx, idx);
+    const void *   raw      = gguf_get_arr_data(gctx, idx);
+    if (!raw) return false;
+
+    out_arr.resize(count, 0);
+    for (size_t i = 0; i < count; ++i) {
+        switch (arr_type) {
+            case GGUF_TYPE_BOOL:   out_arr[i] = static_cast<const uint8_t *>(raw)[i] ? 1 : 0; break;
+            case GGUF_TYPE_UINT8:  out_arr[i] = static_cast<const uint8_t *>(raw)[i] ? 1 : 0; break;
+            case GGUF_TYPE_INT8:   out_arr[i] = static_cast<const int8_t *>(raw)[i] ? 1 : 0; break;
+            case GGUF_TYPE_UINT32: out_arr[i] = static_cast<const uint32_t *>(raw)[i] ? 1 : 0; break;
+            case GGUF_TYPE_INT32:  out_arr[i] = static_cast<const int32_t *>(raw)[i] ? 1 : 0; break;
+            default:
+                out_arr.clear();
+                return false;
+        }
+    }
+    return true;
+}
+
 std::string to_lower_ascii(const std::string & s) {
     std::string lower = s;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
@@ -121,9 +190,14 @@ bool arch_uses_neox_rope(const std::string & arch) {
     return lower == "qwen2"    || lower == "qwen2moe" ||
            lower == "qwen3"    || lower == "qwen3moe" ||
            lower == "qwen35"   || lower == "qwen35moe" ||
-           lower == "gemma"    || lower == "gemma2"   || lower == "gemma3" ||
+           lower == "gemma"    || lower == "gemma2"   || lower == "gemma3" || lower == "gemma4" ||
            lower == "phi3"     || lower == "falcon"   || lower == "starcoder2" ||
            lower == "olmo2"    || lower == "internlm2";
+}
+
+bool arch_uses_geglu(const std::string & arch) {
+    const std::string lower = to_lower_ascii(arch);
+    return lower == "gemma" || lower == "gemma2" || lower == "gemma3" || lower == "gemma4";
 }
 
 bool arch_default_expert_weights_norm(const std::string & arch) {
@@ -148,6 +222,7 @@ const char * expert_gating_func_name(ExpertGatingFunc fn) {
 
 bool ModelConfig::load_from_gguf(const struct gguf_context * gctx, const ReasoningOptions & opts) {
     if (!gctx) return false;
+    *this = ModelConfig{};
 
     int64_t arch_key = gguf_find_key(gctx, "general.architecture");
     if (arch_key < 0 || gguf_get_kv_type(gctx, arch_key) != GGUF_TYPE_STRING) {
@@ -158,10 +233,21 @@ bool ModelConfig::load_from_gguf(const struct gguf_context * gctx, const Reasoni
 
     n_layers       = read_gguf_int(gctx, arch + ".block_count", 0);
     d_model        = read_gguf_int(gctx, arch + ".embedding_length", 0);
-    d_ff           = read_gguf_int(gctx, arch + ".feed_forward_length", 0);
     n_heads        = read_gguf_int(gctx, arch + ".attention.head_count", 0);
-    n_kv_heads     = read_gguf_int(gctx, arch + ".attention.head_count_kv", n_heads);
     context_length = read_gguf_int(gctx, arch + ".context_length", 0);
+
+    // feed_forward_length & attention.head_count_kv may be scalar or per-layer arrays (e.g. Gemma 4)
+    if (read_gguf_int_arr(gctx, arch + ".feed_forward_length", n_layers, d_ff_per_layer) && !d_ff_per_layer.empty()) {
+        d_ff = *std::max_element(d_ff_per_layer.begin(), d_ff_per_layer.end());
+    } else {
+        d_ff = read_gguf_int(gctx, arch + ".feed_forward_length", 0);
+    }
+
+    if (read_gguf_int_arr(gctx, arch + ".attention.head_count_kv", n_layers, n_kv_heads_per_layer) && !n_kv_heads_per_layer.empty()) {
+        n_kv_heads = *std::max_element(n_kv_heads_per_layer.begin(), n_kv_heads_per_layer.end());
+    } else {
+        n_kv_heads = read_gguf_int(gctx, arch + ".attention.head_count_kv", n_heads);
+    }
 
     if (n_layers <= 0 || d_model <= 0 || n_heads <= 0 || n_kv_heads <= 0) {
         std::fprintf(stderr, "[-] ModelConfig: Invalid core dimensions for arch '%s'\n", arch.c_str());
@@ -299,17 +385,86 @@ bool ModelConfig::load_from_gguf(const struct gguf_context * gctx, const Reasoni
         rope_mode = arch_uses_neox_rope(arch) ? kRopeTypeNeox : kRopeTypeNorm;
     }
 
+    // Activation, logit softcapping, and interleaved SWA / heterogeneous attention fields
+    ffn_activation          = arch_uses_geglu(arch) ? FFNActivation::GEGLU : FFNActivation::SWIGLU;
+    final_logit_softcapping = read_gguf_float(gctx, arch + ".final_logit_softcapping", 0.0f);
+    sliding_window          = read_gguf_int(gctx, arch + ".attention.sliding_window", 0);
+    read_gguf_bool_arr(gctx, arch + ".attention.sliding_window_pattern", n_layers, is_swa_layer);
+    if (!is_swa_layer.empty() && static_cast<int32_t>(is_swa_layer.size()) > n_layers) {
+        is_swa_layer.resize(static_cast<size_t>(n_layers));
+    }
+    if (!n_kv_heads_per_layer.empty() && static_cast<int32_t>(n_kv_heads_per_layer.size()) > n_layers) {
+        n_kv_heads_per_layer.resize(static_cast<size_t>(n_layers));
+    }
+    if (!d_ff_per_layer.empty() && static_cast<int32_t>(d_ff_per_layer.size()) > n_layers) {
+        d_ff_per_layer.resize(static_cast<size_t>(n_layers));
+    }
+
+    d_head_k_swa       = read_gguf_int(gctx, arch + ".attention.key_length_swa", d_head_k);
+    d_head_v_swa       = read_gguf_int(gctx, arch + ".attention.value_length_swa", d_head_k_swa);
+    rope_dim_swa       = read_gguf_int(gctx, arch + ".rope.dimension_count_swa", -1);
+    if (rope_dim_swa <= 0) {
+        rope_dim_swa = (rope_dim <= d_head_k_swa) ? rope_dim : d_head_k_swa;
+    }
+    rope_freq_base_swa = read_gguf_float(gctx, arch + ".rope.freq_base_swa", rope_freq_base);
+
+    const std::string lower_arch = to_lower_ascii(arch);
+    if (lower_arch == "gemma4") {
+        attention_scale = 1.0f; // Gemma 4 uses self.scaling = 1.0 (no 1/sqrt(d_head) scaling)
+        attn_v_norm     = true; // Weightless RMSNorm on V before KV cache write
+
+        const int32_t shared_kv_layers = read_gguf_int(gctx, arch + ".attention.shared_kv_layers", 0);
+        if (shared_kv_layers > 0) {
+            std::fprintf(stderr,
+                         "[-] ModelConfig: Gemma 4 shared KV layers (shared_kv_layers=%d, e.g. E2B/E4B) "
+                         "are not yet supported (Tier 1 Dense 12B/31B supported)\n",
+                         shared_kv_layers);
+            return false;
+        }
+        const int32_t ple_dim = read_gguf_int(gctx, arch + ".embedding_length_per_layer_input", 0);
+        if (ple_dim > 0) {
+            std::fprintf(stderr,
+                         "[-] ModelConfig: Gemma 4 per-layer input embeddings (dim=%d, e.g. E2B/E4B) "
+                         "are not yet supported (Tier 1 Dense 12B/31B supported)\n",
+                         ple_dim);
+            return false;
+        }
+        if (is_moe()) {
+            std::fprintf(stderr,
+                         "[-] ModelConfig: Gemma 4 MoE (E=%d, e.g. 26B-A4B dual-branch router) "
+                         "is not yet supported (Tier 1 Dense 12B/31B supported)\n",
+                         n_experts);
+            return false;
+        }
+    }
+
     return true;
 }
 
 void ModelConfig::print_summary() const {
     const char * attn_type = (n_kv_heads == n_heads) ? "MHA" : (n_kv_heads == 1 ? "MQA" : "GQA");
-    std::printf("[ModelConfig] Arch=%s | Layers=%d | d_model=%d | d_ff=%d\n",
-                arch.c_str(), n_layers, d_model, d_ff);
+    std::printf("[ModelConfig] Arch=%s | Layers=%d | d_model=%d | d_ff=%d%s\n",
+                arch.c_str(), n_layers, d_model, d_ff,
+                (ffn_activation == FFNActivation::GEGLU ? " (GeGLU)" : ""));
     std::printf("[ModelConfig] Attn=%s (Q_heads=%d, KV_heads=%d, d_head=%d/%d) | rms_eps=%.1e\n",
                 attn_type, n_heads, n_kv_heads, d_head_k, d_head_v, rms_norm_eps);
     std::printf("[ModelConfig] RoPE: dim=%d, freq_base=%.1f, mode=%s | GGUF train_ctx=%d (uncapped)\n",
                 rope_dim, rope_freq_base, (rope_mode == kRopeTypeNeox ? "NEOX" : "NORM"), context_length);
+    if (has_swa()) {
+        int n_swa_cnt = 0;
+        for (uint8_t f : is_swa_layer) {
+            if (f != 0) ++n_swa_cnt;
+        }
+        std::printf("[ModelConfig] SWA : window=%d (%d SWA / %d Global layers) | d_head_swa=%d/%d | rope_swa=(dim=%d, base=%.1f)",
+                    sliding_window, n_swa_cnt, n_layers - n_swa_cnt,
+                    d_head_k_swa, d_head_v_swa, rope_dim_swa, rope_freq_base_swa);
+        if (final_logit_softcapping > 0.0f) {
+            std::printf(" | softcap=%.1f", final_logit_softcapping);
+        }
+        std::printf("\n");
+    } else if (final_logit_softcapping > 0.0f) {
+        std::printf("[ModelConfig] Logit Softcap: %.1f\n", final_logit_softcapping);
+    }
     if (is_hybrid_ssm()) {
         std::printf("[ModelConfig] SSM : DeltaNet (conv=%d, d_state=%d, groups=%d, dt_rank=%d, inner=%d, attn_interval=%d)\n",
                     ssm_conv_kernel, ssm_state_size, ssm_group_count,
