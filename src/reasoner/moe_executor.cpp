@@ -244,12 +244,15 @@ void ConstrainedMoEExecutor::probe_ops(const ModelConfig &   cfg,
     };
 
     try {
+        const bool sample_has_attn = (host_w.kind != LayerKind::GATED_DELTANET_SSM);
         bool use_fa = false;
-        if ((cfg.d_head_k % 8 == 0) && (cfg.d_head_v % 8 == 0)) {
+        if (sample_has_attn && (cfg.d_head_k % 8 == 0) && (cfg.d_head_v % 8 == 0)) {
             use_fa = probe_stage1(/*try_fa=*/true, /*try_swiglu=*/false, /*try_set_rows=*/false);
         }
         const bool use_s1_swiglu = probe_stage1(use_fa, /*try_swiglu=*/true, /*try_set_rows=*/false);
-        const bool use_set_rows  = probe_stage1(use_fa, use_s1_swiglu, /*try_set_rows=*/true);
+        const bool use_set_rows  = sample_has_attn
+                                       ? probe_stage1(use_fa, use_s1_swiglu, /*try_set_rows=*/true)
+                                       : false;
 
         stage1_opts_.use_flash_attn = use_fa;
         stage1_opts_.use_swiglu     = use_s1_swiglu;
@@ -258,25 +261,26 @@ void ConstrainedMoEExecutor::probe_ops(const ModelConfig &   cfg,
                                           ? 256
                                           : ((backend_kind == GpuBackendKind::VULKAN && use_fa && use_set_rows) ? 64 : 0);
 
-        // Probe fused SwiGLU (ggml_swiglu_split -> CUDA MMVQ/MMQ+GLU fusion) on Stage-2 expert backend
+        // Probe fused SwiGLU (ggml_swiglu / ggml_swiglu_split -> CUDA MMVQ/MMQ+GLU fusion) on Stage-2 expert backend
         if (active_mode_ == MoEExecutionMode::GPU_CACHE) {
             auto bank = cache_.get_bank_for_layer(sample_moe);
-            if (bank.gate && bank.up && bank.down && bank.n_slots > 0) {
+            if (bank.valid()) {
+                ExpertBankView bv{ bank.gate_up, bank.gate, bank.up, bank.down };
                 const int k_probe = std::min(cfg.n_experts_used, bank.n_slots);
                 bool ok = true;
                 for (int n_tok = 1; n_tok <= max_probe_tokens && ok; ++n_tok) {
                     struct ggml_context * gctx = ggml_init({ budget.ctx_bytes, nullptr, true });
                     if (!gctx) { ok = false; break; }
                     RoutedExpertsGraphIO exp = build_routed_experts_graph(
-                        gctx, cfg, bank.gate, bank.up, bank.down, k_probe, n_tok, /*use_swiglu=*/true, nullptr);
+                        gctx, cfg, bv, k_probe, n_tok, /*use_swiglu=*/true, nullptr);
                     ok = check_graph_ops(primary_backend, exp.graph, "constrained stage2 swiglu probe", nullptr);
                     ggml_free(gctx);
                 }
                 use_swiglu_experts_ = ok;
             }
         } else {
-            (void) host_w;
-            use_swiglu_experts_ = false;
+            // On HOST_CPU, fused gate_up_exps uses ggml_swiglu directly (avoids 2 cont copies)
+            use_swiglu_experts_ = host_w.has_fused_gate_up_exps();
         }
     } catch (...) {
         stage1_opts_        = FusedGraphOptions{};
@@ -295,17 +299,35 @@ bool ConstrainedMoEExecutor::preflight(const ModelConfig &   cfg,
 
     const int n_local = weights.get_n_local_layers();
     std::vector<int> sample_layers;
-    for (int l = 0; l < n_local; ++l) {
-        if (weights.get_host_layer(l).ffn_kind == FFNKind::SPARSE_MOE) {
+    auto add_sample = [&](int l) {
+        if (std::find(sample_layers.begin(), sample_layers.end(), l) == sample_layers.end()) {
             sample_layers.push_back(l);
-            break;
+        }
+    };
+    bool found_ssm_moe  = false;
+    bool found_attn_moe = false;
+    std::vector<int> seen_pools;
+    for (int l = 0; l < n_local; ++l) {
+        const LayerWeights & hw = weights.get_host_layer(l);
+        if (hw.ffn_kind != FFNKind::SPARSE_MOE) continue;
+        if (hw.kind == LayerKind::GATED_DELTANET_SSM && !found_ssm_moe) {
+            add_sample(l);
+            found_ssm_moe = true;
+        } else if (hw.kind != LayerKind::GATED_DELTANET_SSM && !found_attn_moe) {
+            add_sample(l);
+            found_attn_moe = true;
+        }
+        if (active_mode_ == MoEExecutionMode::GPU_CACHE) {
+            const int pi = cache_.pool_index_for_layer(l);
+            if (pi >= 0 && std::find(seen_pools.begin(), seen_pools.end(), pi) == seen_pools.end()) {
+                seen_pools.push_back(pi);
+                add_sample(l);
+            }
         }
     }
     for (int l = n_local - 1; l >= 0; --l) {
         if (weights.get_host_layer(l).ffn_kind == FFNKind::SPARSE_MOE) {
-            if (std::find(sample_layers.begin(), sample_layers.end(), l) == sample_layers.end()) {
-                sample_layers.push_back(l);
-            }
+            add_sample(l);
             break;
         }
     }
@@ -330,20 +352,20 @@ bool ConstrainedMoEExecutor::preflight(const ModelConfig &   cfg,
             if (!ok1) return false;
 
             ggml_backend_t exp_backend = (active_mode_ == MoEExecutionMode::HOST_CPU) ? cpu_backend_ : primary_backend;
-            const struct ggml_tensor * g_bank = nullptr;
-            const struct ggml_tensor * u_bank = nullptr;
-            const struct ggml_tensor * d_bank = nullptr;
+            ExpertBankView bv;
             int k_probe = cfg.n_experts_used;
             if (active_mode_ == MoEExecutionMode::GPU_CACHE) {
                 auto bank = cache_.get_bank_for_layer(local_l);
-                g_bank  = bank.gate;
-                u_bank  = bank.up;
-                d_bank  = bank.down;
-                k_probe = std::min(cfg.n_experts_used, bank.n_slots);
+                bv.gate_up = bank.gate_up;
+                bv.gate    = bank.gate;
+                bv.up      = bank.up;
+                bv.down    = bank.down;
+                k_probe    = std::min(cfg.n_experts_used, bank.n_slots);
             } else {
-                g_bank = host_w.ffn_gate_exps;
-                u_bank = host_w.ffn_up_exps;
-                d_bank = host_w.ffn_down_exps;
+                bv.gate_up = host_w.ffn_gate_up_exps;
+                bv.gate    = host_w.ffn_gate_exps;
+                bv.up      = host_w.ffn_up_exps;
+                bv.down    = host_w.ffn_down_exps;
             }
 
             struct ggml_context * ctx2 = ggml_init({ budget.ctx_bytes, nullptr, true });
@@ -352,7 +374,7 @@ bool ConstrainedMoEExecutor::preflight(const ModelConfig &   cfg,
                 return false;
             }
             RoutedExpertsGraphIO exp = build_routed_experts_graph(
-                ctx2, cfg, g_bank, u_bank, d_bank, k_probe, n_tok, use_swiglu_experts_, nullptr);
+                ctx2, cfg, bv, k_probe, n_tok, use_swiglu_experts_, nullptr);
             const bool ok2 = check_graph_ops(exp_backend, exp.graph, "routed-experts graph", &unsupported_desc);
             ggml_free(ctx2);
             if (!ok2) return false;
@@ -429,10 +451,11 @@ bool ConstrainedMoEExecutor::run_stage2_host_cpu(int                  local_laye
     struct ggml_context * ctx2 = ggml_init({ budget.ctx_bytes, nullptr, true });
     if (!ctx2) return false;
 
+    ExpertBankView bv{ host_w.ffn_gate_up_exps, host_w.ffn_gate_exps, host_w.ffn_up_exps, host_w.ffn_down_exps };
     RoutedExpertsGraphIO exp = build_routed_experts_graph(
-        ctx2, cfg,
-        host_w.ffn_gate_exps, host_w.ffn_up_exps, host_w.ffn_down_exps,
-        static_cast<int>(K), static_cast<int>(n_tokens), /*use_swiglu=*/false, nullptr);
+        ctx2, cfg, bv,
+        static_cast<int>(K), static_cast<int>(n_tokens),
+        /*use_swiglu=*/host_w.has_fused_gate_up_exps(), nullptr);
 
     if (!ggml_gallocr_alloc_graph(cpu_gallocr_, exp.graph)) {
         std::fprintf(stderr, "[-] ConstrainedMoEExecutor: HOST_CPU gallocr alloc failed at local layer %d\n",
@@ -485,9 +508,10 @@ bool ConstrainedMoEExecutor::run_stage2_gpu_cache_multiwave(int                 
     const GraphBudget budget = estimate_graph_budget(cfg, 1);
 
     const MoEExpertCache::BankTensors bank = cache_.get_bank_for_layer(local_layer_idx);
-    if (!bank.gate || !bank.up || !bank.down || bank.n_slots <= 0) {
+    if (!bank.valid()) {
         return false;
     }
+    const ExpertBankView bv{ bank.gate_up, bank.gate, bank.up, bank.down };
 
     moe_accum_buf_.assign(n_tokens * D, 0.0f);
 
@@ -523,7 +547,7 @@ bool ConstrainedMoEExecutor::run_stage2_gpu_cache_multiwave(int                 
         if (!ctx2) return false;
 
         RoutedExpertsGraphIO exp = build_routed_experts_graph(
-            ctx2, cfg, bank.gate, bank.up, bank.down,
+            ctx2, cfg, bv,
             static_cast<int>(k_len), static_cast<int>(T_wave), use_swiglu_experts_, nullptr);
 
         if (!ggml_gallocr_alloc_graph(primary_gallocr, exp.graph)) {
@@ -652,6 +676,27 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
          (n_tokens == 1 && !warmed_decode_));
     ids_buf_.resize(n_tokens * K);
 
+    // Keep any async-submitted graph's ggml_context alive until the backend synchronizes
+    // (ggml-vulkan holds raw ggml_tensor* pointers in unsynced_nodes_* until sync).
+    struct ggml_context * pending_async_ctx = nullptr;
+    auto release_pending_after_sync = [&]() {
+        if (pending_async_ctx) {
+            ggml_free(pending_async_ctx);
+            pending_async_ctx = nullptr;
+        }
+    };
+    struct PendingCtxGuard {
+        ggml_backend_t         backend;
+        struct ggml_context *& ctx;
+        ~PendingCtxGuard() {
+            if (ctx) {
+                if (backend) ggml_backend_synchronize(backend);
+                ggml_free(ctx);
+                ctx = nullptr;
+            }
+        }
+    } pending_guard{ primary_backend, pending_async_ctx };
+
     for (int local_l = 0; local_l < n_local; ++local_l) {
         const LayerWeights & active_w = weights.prepare_layer(local_l);
         const LayerWeights & host_w   = weights.get_host_layer(local_l);
@@ -680,14 +725,18 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
                 v_in, v_pos, v_row, v_mask, v_out);
 
             ggml_backend_synchronize(primary_backend);
+            release_pending_after_sync();
             if (!ggml_gallocr_alloc_graph(primary_gallocr, gf)) {
                 ggml_free(ctx);
                 return false;
             }
             peak_scratch_bytes = std::max(peak_scratch_bytes, ggml_gallocr_get_buffer_size(primary_gallocr, 0));
             const bool ok = (ggml_backend_graph_compute_async(primary_backend, gf) == GGML_STATUS_SUCCESS);
-            ggml_free(ctx);
-            if (!ok) return false;
+            if (!ok) {
+                ggml_free(ctx);
+                return false;
+            }
+            pending_async_ctx = ctx;
             continue;
         }
 
@@ -720,6 +769,7 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
 
             if (needs_alloc_sync) {
                 ggml_backend_synchronize(primary_backend);
+                release_pending_after_sync();
             }
             if (!ggml_gallocr_alloc_graph(primary_gallocr, pre.graph)) {
                 std::fprintf(stderr, "[-] ConstrainedMoEExecutor: Stage-1 gallocr alloc failed at local layer %d\n", local_l);
@@ -735,6 +785,7 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
                 } else {
                     // Synchronous readback of tiny [K, T] IDs also guarantees prior async wave completed
                     ggml_backend_tensor_get(pre.selected_ids, ids_buf_.data(), 0, ids_buf_.size() * sizeof(int32_t));
+                    release_pending_after_sync();
                 }
             } catch (const std::exception & e) {
                 std::fprintf(stderr, "[-] ConstrainedMoEExecutor: Stage-1 exception at layer %d: %s\n", local_l, e.what());
@@ -787,7 +838,8 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
                 return false;
             }
             const MoEExpertCache::BankTensors bank = cache_.get_bank_for_layer(local_l);
-            if (!bank.gate || !bank.up || !bank.down || bank.n_slots <= 0) return false;
+            if (!bank.valid()) return false;
+            const ExpertBankView bv{ bank.gate_up, bank.gate, bank.up, bank.down };
 
             struct ggml_context * ctx2 = ggml_init({ budget.ctx_bytes, nullptr, true });
             if (!ctx2) return false;
@@ -800,11 +852,12 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
             ext2.H_out_dst = ggml_view_2d(ctx2, dev_next,    cfg.d_model, static_cast<int64_t>(n_tokens), dev_next->nb[1],    0);
 
             RoutedExpertsGraphIO exp = build_routed_experts_graph(
-                ctx2, cfg, bank.gate, bank.up, bank.down,
+                ctx2, cfg, bv,
                 static_cast<int>(K), static_cast<int>(n_tokens), use_swiglu_experts_, &ext2);
 
             if (needs_alloc_sync) {
                 ggml_backend_synchronize(primary_backend);
+                release_pending_after_sync();
             }
             if (!ggml_gallocr_alloc_graph(primary_gallocr, exp.graph)) {
                 std::fprintf(stderr, "[-] ConstrainedMoEExecutor: Stage-2 gallocr alloc failed at local layer %d\n", local_l);
@@ -826,8 +879,11 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
             } catch (...) {
                 ok = false;
             }
-            ggml_free(ctx2);
-            if (!ok) return false;
+            if (!ok) {
+                ggml_free(ctx2);
+                return false;
+            }
+            pending_async_ctx = ctx2;
         } else {
             // Multi-wave fallback (tight N_slots < K or large prefill touching > N_slots unique experts)
             h_base_buf_.resize(n_tokens * D);
@@ -861,6 +917,7 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
 
         if (needs_alloc_sync) {
             ggml_backend_synchronize(primary_backend);
+            release_pending_after_sync();
         }
         if (!ggml_gallocr_alloc_graph(primary_gallocr, f_io.graph)) {
             ggml_free(gctx);
@@ -872,6 +929,7 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
             } else {
                 ggml_backend_tensor_get_async(primary_backend, f_io.H_out, H_out, 0, n_tokens * D * sizeof(float));
                 ggml_backend_synchronize(primary_backend);
+                release_pending_after_sync();
             }
         } catch (...) {
             tail_ok = false;
@@ -880,6 +938,7 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
     } else {
         ggml_backend_tensor_get_async(primary_backend, dev_final, H_out, 0, n_tokens * D * sizeof(float));
         ggml_backend_synchronize(primary_backend);
+        release_pending_after_sync();
     }
 
     if (tail_ok) {

@@ -12,16 +12,18 @@
 namespace opengp {
 namespace reasoner {
 
-// Distinct routed-expert tensor signature (supports mixed quantizations across layers, e.g. Q4_K + Q6_K)
+// Distinct routed-expert tensor signature (supports mixed quantizations & fused/split gate+up across layers)
 struct ExpertLayoutKey {
-    int64_t        d_model   = 0;
-    int64_t        d_ff_exp  = 0;
-    enum ggml_type type_gate = GGML_TYPE_COUNT;
-    enum ggml_type type_up   = GGML_TYPE_COUNT;
-    enum ggml_type type_down = GGML_TYPE_COUNT;
+    int64_t        d_model       = 0;
+    int64_t        d_ff_exp      = 0;
+    bool           fused_gate_up = false; // True when layer uses fused ffn_gate_up_exps [d_model, 2*d_ff_exp, E]
+    enum ggml_type type_gate     = GGML_TYPE_COUNT; // gate_exps or fused gate_up_exps
+    enum ggml_type type_up       = GGML_TYPE_COUNT; // up_exps (GGML_TYPE_COUNT when fused_gate_up)
+    enum ggml_type type_down     = GGML_TYPE_COUNT;
 
     bool operator==(const ExpertLayoutKey & o) const {
         return d_model == o.d_model && d_ff_exp == o.d_ff_exp &&
+               fused_gate_up == o.fused_gate_up &&
                type_gate == o.type_gate && type_up == o.type_up && type_down == o.type_down;
     }
 };
@@ -90,10 +92,16 @@ public:
 
     // Fixed-address slot bank tensors for `local_layer_idx` (stable for lifetime of cache)
     struct BankTensors {
-        struct ggml_tensor * gate = nullptr; // [d_model, d_ff_exp, n_slots]
-        struct ggml_tensor * up   = nullptr; // [d_model, d_ff_exp, n_slots]
-        struct ggml_tensor * down = nullptr; // [d_ff_exp, d_model, n_slots]
+        struct ggml_tensor * gate_up = nullptr; // [d_model, 2*d_ff_exp, n_slots] when fused_gate_up
+        struct ggml_tensor * gate    = nullptr; // [d_model, d_ff_exp, n_slots]   when split
+        struct ggml_tensor * up      = nullptr; // [d_model, d_ff_exp, n_slots]   when split
+        struct ggml_tensor * down    = nullptr; // [d_ff_exp, d_model, n_slots]
         int                  n_slots = 0;
+
+        bool valid() const {
+            return down != nullptr && n_slots > 0 &&
+                   (gate_up != nullptr || (gate != nullptr && up != nullptr));
+        }
     };
     BankTensors get_bank_for_layer(int local_layer_idx) const;
 
@@ -119,11 +127,12 @@ private:
         ExpertLayoutKey              key;
         int                          n_slots     = 0;
         size_t                       slot_bytes  = 0; // Unaligned sum of 3 expert slices
-        struct ggml_context *        ctx         = nullptr;
-        ggml_backend_buffer_t        buf         = nullptr;
-        struct ggml_tensor *         gate_bank   = nullptr;
-        struct ggml_tensor *         up_bank     = nullptr;
-        struct ggml_tensor *         down_bank   = nullptr;
+        struct ggml_context *        ctx          = nullptr;
+        ggml_backend_buffer_t        buf          = nullptr;
+        struct ggml_tensor *         gate_up_bank = nullptr;
+        struct ggml_tensor *         gate_bank    = nullptr;
+        struct ggml_tensor *         up_bank      = nullptr;
+        struct ggml_tensor *         down_bank    = nullptr;
         std::vector<SlotEntry>       slots;
         std::unordered_map<uint64_t, int32_t> key_to_slot;
         uint64_t                     clock       = 0;

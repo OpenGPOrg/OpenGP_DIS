@@ -173,7 +173,32 @@ bool ModelConfig::load_from_gguf(const struct gguf_context * gctx, const Reasoni
     d_head_v = read_gguf_int(gctx, arch + ".attention.value_length", d_head_k);
 
     rms_norm_eps   = read_gguf_float(gctx, arch + ".attention.layer_norm_rms_epsilon", 1e-5f);
-    rope_dim       = read_gguf_int(gctx, arch + ".rope.dimension_count", d_head_k);
+    rope_dim       = read_gguf_int(gctx, arch + ".rope.dimension_count", -1);
+    if (rope_dim <= 0) {
+        // Fallback for IMRoPE/MRoPE architectures (e.g. qwen35moe) that store rope.dimension_sections
+        int64_t sec_idx = gguf_find_key(gctx, (arch + ".rope.dimension_sections").c_str());
+        if (sec_idx >= 0 && gguf_get_kv_type(gctx, sec_idx) == GGUF_TYPE_ARRAY) {
+            const size_t n_sec    = gguf_get_arr_n(gctx, sec_idx);
+            const auto   arr_type = gguf_get_arr_type(gctx, sec_idx);
+            const void * raw      = gguf_get_arr_data(gctx, sec_idx);
+            int32_t      sec_sum  = 0;
+            for (size_t i = 0; raw && i < n_sec; ++i) {
+                switch (arr_type) {
+                    case GGUF_TYPE_UINT32: sec_sum += static_cast<int32_t>(static_cast<const uint32_t *>(raw)[i]); break;
+                    case GGUF_TYPE_INT32:  sec_sum += static_cast<const int32_t *>(raw)[i]; break;
+                    case GGUF_TYPE_UINT64: sec_sum += static_cast<int32_t>(static_cast<const uint64_t *>(raw)[i]); break;
+                    case GGUF_TYPE_INT64:  sec_sum += static_cast<int32_t>(static_cast<const int64_t *>(raw)[i]); break;
+                    default: break;
+                }
+            }
+            if (sec_sum > 0 && sec_sum * 2 <= d_head_k) {
+                rope_dim = sec_sum * 2;
+            }
+        }
+    }
+    if (rope_dim <= 0) {
+        rope_dim = d_head_k;
+    }
     rope_freq_base = read_gguf_float(gctx, arch + ".rope.freq_base", 10000.0f);
 
     // Optional Hybrid SSM / Gated DeltaNet fields
@@ -185,10 +210,14 @@ bool ModelConfig::load_from_gguf(const struct gguf_context * gctx, const Reasoni
     full_attention_interval = read_gguf_int(gctx, arch + ".full_attention_interval", 0);
     nextn_predict_layers    = read_gguf_int(gctx, arch + ".nextn_predict_layers", 0);
 
-    // Exclude trailing MTP (multi-token prediction) blocks if missing standard layer weights
+    // Exclude trailing MTP (multi-token prediction / NextN) blocks so only trunk layers run.
+    // Handles both GGUFs that omit MTP tensors and GGUFs (like qwen35moe) that include full MTP blocks.
     while (nextn_predict_layers > 0 && n_layers > 1) {
-        std::string last_norm = "blk." + std::to_string(n_layers - 1) + ".attn_norm.weight";
-        if (gguf_find_tensor(gctx, last_norm.c_str()) < 0) {
+        const std::string pfx               = "blk." + std::to_string(n_layers - 1) + ".";
+        const bool        missing_attn_norm = gguf_find_tensor(gctx, (pfx + "attn_norm.weight").c_str()) < 0;
+        const bool        is_nextn_block    = gguf_find_tensor(gctx, (pfx + "nextn.eh_proj.weight").c_str()) >= 0 ||
+                                              gguf_find_tensor(gctx, (pfx + "nextn.enorm.weight").c_str()) >= 0;
+        if (missing_attn_norm || is_nextn_block) {
             n_layers--;
             nextn_predict_layers--;
         } else {

@@ -21,11 +21,21 @@ size_t pad_up(size_t val, size_t align) {
 
 ExpertLayoutKey layout_key_of(const LayerWeights & lw) {
     ExpertLayoutKey k;
-    k.d_model   = lw.ffn_gate_exps->ne[0];
-    k.d_ff_exp  = lw.ffn_gate_exps->ne[1];
-    k.type_gate = lw.ffn_gate_exps->type;
-    k.type_up   = lw.ffn_up_exps->type;
-    k.type_down = lw.ffn_down_exps->type;
+    if (lw.ffn_gate_up_exps) {
+        k.d_model       = lw.ffn_gate_up_exps->ne[0];
+        k.d_ff_exp      = lw.ffn_gate_up_exps->ne[1] / 2;
+        k.fused_gate_up = true;
+        k.type_gate     = lw.ffn_gate_up_exps->type;
+        k.type_up       = GGML_TYPE_COUNT;
+        k.type_down     = lw.ffn_down_exps->type;
+    } else {
+        k.d_model       = lw.ffn_gate_exps->ne[0];
+        k.d_ff_exp      = lw.ffn_gate_exps->ne[1];
+        k.fused_gate_up = false;
+        k.type_gate     = lw.ffn_gate_exps->type;
+        k.type_up       = lw.ffn_up_exps->type;
+        k.type_down     = lw.ffn_down_exps->type;
+    }
     return k;
 }
 
@@ -37,14 +47,20 @@ size_t exact_pool_alloc_bytes(ggml_backend_buffer_type_t buft,
     struct ggml_context * tmp = ggml_init({ meta_bytes, nullptr, true });
     if (!tmp) return std::numeric_limits<size_t>::max();
 
-    struct ggml_tensor * g = ggml_new_tensor_3d(tmp, key.type_gate, key.d_model,  key.d_ff_exp, n_slots);
-    struct ggml_tensor * u = ggml_new_tensor_3d(tmp, key.type_up,   key.d_model,  key.d_ff_exp, n_slots);
-    struct ggml_tensor * d = ggml_new_tensor_3d(tmp, key.type_down, key.d_ff_exp, key.d_model,  n_slots);
-
     size_t total = align;
-    total += pad_up(ggml_backend_buft_get_alloc_size(buft, g), align);
-    total += pad_up(ggml_backend_buft_get_alloc_size(buft, u), align);
-    total += pad_up(ggml_backend_buft_get_alloc_size(buft, d), align);
+    if (key.fused_gate_up) {
+        struct ggml_tensor * gu = ggml_new_tensor_3d(tmp, key.type_gate, key.d_model,  key.d_ff_exp * 2, n_slots);
+        struct ggml_tensor * d  = ggml_new_tensor_3d(tmp, key.type_down, key.d_ff_exp, key.d_model,      n_slots);
+        total += pad_up(ggml_backend_buft_get_alloc_size(buft, gu), align);
+        total += pad_up(ggml_backend_buft_get_alloc_size(buft, d),  align);
+    } else {
+        struct ggml_tensor * g = ggml_new_tensor_3d(tmp, key.type_gate, key.d_model,  key.d_ff_exp, n_slots);
+        struct ggml_tensor * u = ggml_new_tensor_3d(tmp, key.type_up,   key.d_model,  key.d_ff_exp, n_slots);
+        struct ggml_tensor * d = ggml_new_tensor_3d(tmp, key.type_down, key.d_ff_exp, key.d_model,  n_slots);
+        total += pad_up(ggml_backend_buft_get_alloc_size(buft, g), align);
+        total += pad_up(ggml_backend_buft_get_alloc_size(buft, u), align);
+        total += pad_up(ggml_backend_buft_get_alloc_size(buft, d), align);
+    }
     ggml_free(tmp);
     return total;
 }
@@ -121,9 +137,10 @@ void MoEExpertCache::release() {
             ggml_free(p.ctx);
             p.ctx = nullptr;
         }
-        p.gate_bank = nullptr;
-        p.up_bank   = nullptr;
-        p.down_bank = nullptr;
+        p.gate_up_bank = nullptr;
+        p.gate_bank    = nullptr;
+        p.up_bank      = nullptr;
+        p.down_bank    = nullptr;
         p.slots.clear();
         p.key_to_slot.clear();
     }
@@ -152,7 +169,10 @@ bool MoEExpertCache::init(const std::vector<LayerWeights> & host_layers,
     for (size_t l = 0; l < n_layers; ++l) {
         if (!layer_constrained[l]) continue;
         const LayerWeights & lw = host_layers[l];
-        if (lw.ffn_kind != FFNKind::SPARSE_MOE || !lw.ffn_gate_exps || !lw.ffn_up_exps || !lw.ffn_down_exps) {
+        const bool has_experts =
+            lw.ffn_kind == FFNKind::SPARSE_MOE && lw.ffn_down_exps != nullptr &&
+            (lw.ffn_gate_up_exps != nullptr || (lw.ffn_gate_exps != nullptr && lw.ffn_up_exps != nullptr));
+        if (!has_experts) {
             continue;
         }
 
@@ -167,13 +187,15 @@ bool MoEExpertCache::init(const std::vector<LayerWeights> & host_layers,
         if (found < 0) {
             LayoutPool lp;
             lp.key = key;
-            lp.slot_bytes = lw.ffn_gate_exps->nb[2] + lw.ffn_up_exps->nb[2] + lw.ffn_down_exps->nb[2];
+            lp.slot_bytes = key.fused_gate_up
+                                ? (lw.ffn_gate_up_exps->nb[2] + lw.ffn_down_exps->nb[2])
+                                : (lw.ffn_gate_exps->nb[2] + lw.ffn_up_exps->nb[2] + lw.ffn_down_exps->nb[2]);
             pools_.push_back(std::move(lp));
             pool_max_experts.push_back(0);
             found = static_cast<int>(pools_.size()) - 1;
         }
         layer_to_pool_[l] = found;
-        pool_max_experts[found] += static_cast<size_t>(lw.ffn_gate_exps->ne[2]);
+        pool_max_experts[found] += static_cast<size_t>(lw.ffn_down_exps->ne[2]);
     }
 
     if (pools_.empty()) {
@@ -262,12 +284,19 @@ bool MoEExpertCache::init(const std::vector<LayerWeights> & host_layers,
             return false;
         }
 
-        lp.gate_bank = ggml_new_tensor_3d(lp.ctx, lp.key.type_gate, lp.key.d_model,  lp.key.d_ff_exp, lp.n_slots);
-        lp.up_bank   = ggml_new_tensor_3d(lp.ctx, lp.key.type_up,   lp.key.d_model,  lp.key.d_ff_exp, lp.n_slots);
-        lp.down_bank = ggml_new_tensor_3d(lp.ctx, lp.key.type_down, lp.key.d_ff_exp, lp.key.d_model,  lp.n_slots);
-        ggml_set_name(lp.gate_bank, "moe_cache_gate");
-        ggml_set_name(lp.up_bank,   "moe_cache_up");
-        ggml_set_name(lp.down_bank, "moe_cache_down");
+        if (lp.key.fused_gate_up) {
+            lp.gate_up_bank = ggml_new_tensor_3d(lp.ctx, lp.key.type_gate, lp.key.d_model,  lp.key.d_ff_exp * 2, lp.n_slots);
+            lp.down_bank    = ggml_new_tensor_3d(lp.ctx, lp.key.type_down, lp.key.d_ff_exp, lp.key.d_model,      lp.n_slots);
+            ggml_set_name(lp.gate_up_bank, "moe_cache_gate_up");
+            ggml_set_name(lp.down_bank,    "moe_cache_down");
+        } else {
+            lp.gate_bank = ggml_new_tensor_3d(lp.ctx, lp.key.type_gate, lp.key.d_model,  lp.key.d_ff_exp, lp.n_slots);
+            lp.up_bank   = ggml_new_tensor_3d(lp.ctx, lp.key.type_up,   lp.key.d_model,  lp.key.d_ff_exp, lp.n_slots);
+            lp.down_bank = ggml_new_tensor_3d(lp.ctx, lp.key.type_down, lp.key.d_ff_exp, lp.key.d_model,  lp.n_slots);
+            ggml_set_name(lp.gate_bank, "moe_cache_gate");
+            ggml_set_name(lp.up_bank,   "moe_cache_up");
+            ggml_set_name(lp.down_bank, "moe_cache_down");
+        }
 
         lp.buf = ggml_backend_alloc_ctx_tensors(lp.ctx, backend);
         if (!lp.buf) {
@@ -305,6 +334,7 @@ MoEExpertCache::BankTensors MoEExpertCache::get_bank_for_layer(int local_layer_i
     const int pi = pool_index_for_layer(local_layer_idx);
     if (pi < 0) return b;
     const LayoutPool & lp = pools_[static_cast<size_t>(pi)];
+    b.gate_up = lp.gate_up_bank;
     b.gate    = lp.gate_bank;
     b.up      = lp.up_bank;
     b.down    = lp.down_bank;
@@ -426,9 +456,14 @@ bool MoEExpertCache::prepare_wave(ggml_backend_t         backend,
     if (!misses.empty()) {
         if (misses.size() >= 2) {
             for (int32_t eid : misses) {
-                prefetch_expert_slice(host_layer.ffn_gate_exps, eid);
-                prefetch_expert_slice(host_layer.ffn_up_exps,   eid);
-                prefetch_expert_slice(host_layer.ffn_down_exps, eid);
+                if (lp.key.fused_gate_up) {
+                    prefetch_expert_slice(host_layer.ffn_gate_up_exps, eid);
+                    prefetch_expert_slice(host_layer.ffn_down_exps,    eid);
+                } else {
+                    prefetch_expert_slice(host_layer.ffn_gate_exps, eid);
+                    prefetch_expert_slice(host_layer.ffn_up_exps,   eid);
+                    prefetch_expert_slice(host_layer.ffn_down_exps, eid);
+                }
             }
         }
 
@@ -469,9 +504,14 @@ bool MoEExpertCache::prepare_wave(ggml_backend_t         backend,
             size_t b_gate = 0, b_up = 0, b_down = 0;
             bool ok = false;
             try {
-                ok = upload_expert_slice(backend, lp.gate_bank, victim, host_layer.ffn_gate_exps, eid, b_gate) &&
-                     upload_expert_slice(backend, lp.up_bank,   victim, host_layer.ffn_up_exps,   eid, b_up) &&
-                     upload_expert_slice(backend, lp.down_bank, victim, host_layer.ffn_down_exps, eid, b_down);
+                if (lp.key.fused_gate_up) {
+                    ok = upload_expert_slice(backend, lp.gate_up_bank, victim, host_layer.ffn_gate_up_exps, eid, b_gate) &&
+                         upload_expert_slice(backend, lp.down_bank,    victim, host_layer.ffn_down_exps,    eid, b_down);
+                } else {
+                    ok = upload_expert_slice(backend, lp.gate_bank, victim, host_layer.ffn_gate_exps, eid, b_gate) &&
+                         upload_expert_slice(backend, lp.up_bank,   victim, host_layer.ffn_up_exps,   eid, b_up) &&
+                         upload_expert_slice(backend, lp.down_bank, victim, host_layer.ffn_down_exps, eid, b_down);
+                }
             } catch (const std::exception & ex) {
                 std::fprintf(stderr, "[-] MoEExpertCache: Upload exception (layer=%d, expert=%d): %s\n",
                              local_layer_idx, eid, ex.what());

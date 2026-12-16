@@ -115,11 +115,17 @@ struct RoutedExpertsGraphIO {
     struct ggml_cgraph * graph           = nullptr;
 };
 
+// Routed expert bank view (supports either fused gate_up or separate gate + up banks)
+struct ExpertBankView {
+    const struct ggml_tensor * gate_up = nullptr; // [d_model, 2*d_ff_exp, N] (fused, optional)
+    const struct ggml_tensor * gate    = nullptr; // [d_model, d_ff_exp, N]   (split)
+    const struct ggml_tensor * up      = nullptr; // [d_model, d_ff_exp, N]   (split)
+    const struct ggml_tensor * down    = nullptr; // [d_ff_exp, d_model, N]
+};
+
 RoutedExpertsGraphIO build_routed_experts_graph(struct ggml_context *           ctx,
                                                 const ModelConfig &             cfg,
-                                                const struct ggml_tensor *      gate_bank,
-                                                const struct ggml_tensor *      up_bank,
-                                                const struct ggml_tensor *      down_bank,
+                                                const ExpertBankView &          banks,
                                                 int                             k_len,
                                                 int                             n_tokens,
                                                 bool                            use_swiglu,

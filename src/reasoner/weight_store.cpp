@@ -35,11 +35,13 @@ void visit_layer_tensors_impl(const LayerWeights & w, Fn && fn) {
     fn("w_up",               w.w_up,               is_dense);
     fn("w_down",             w.w_down,             is_dense);
 
-    // Sparse MoE FFN tensors (required when sparse MoE)
+    // Sparse MoE FFN tensors (required when sparse MoE: either fused gate_up_exps or split gate_exps + up_exps)
+    const bool has_fused_gu = (w.ffn_gate_up_exps != nullptr);
     fn("ffn_gate_inp",       w.ffn_gate_inp,       is_moe);
     fn("ffn_gate_inp_b",     w.ffn_gate_inp_b,     false);
-    fn("ffn_gate_exps",      w.ffn_gate_exps,      is_moe);
-    fn("ffn_up_exps",        w.ffn_up_exps,        is_moe);
+    fn("ffn_gate_up_exps",   w.ffn_gate_up_exps,   false);
+    fn("ffn_gate_exps",      w.ffn_gate_exps,      is_moe && !has_fused_gu);
+    fn("ffn_up_exps",        w.ffn_up_exps,        is_moe && !has_fused_gu);
     fn("ffn_down_exps",      w.ffn_down_exps,      is_moe);
 
     // Optional Shared Expert FFN tensors (validated as all-or-nothing triple in init)
@@ -88,6 +90,7 @@ void transform_layer_tensors(const LayerWeights & src, LayerWeights & dst, CopyF
     copy_fn(dst.w_down,             src.w_down);
     copy_fn(dst.ffn_gate_inp,       src.ffn_gate_inp);
     copy_fn(dst.ffn_gate_inp_b,     src.ffn_gate_inp_b);
+    copy_fn(dst.ffn_gate_up_exps,   src.ffn_gate_up_exps);
     copy_fn(dst.ffn_gate_exps,      src.ffn_gate_exps);
     copy_fn(dst.ffn_up_exps,        src.ffn_up_exps);
     copy_fn(dst.ffn_down_exps,      src.ffn_down_exps);
@@ -333,9 +336,8 @@ bool WeightStore::init(const std::string &   gguf_filepath,
         std::string  prefix   = "blk." + std::to_string(global_l) + ".";
         LayerWeights & lw     = host_layers_[local_l];
 
-        // Fail closed on unsupported MoE tensor layouts/biases so we never silently miscompute
+        // Fail closed on unsupported MoE biases/routing bias tensors so we never silently miscompute
         static const char * kUnsupportedMoETensors[] = {
-            "ffn_gate_up_exps.weight",
             "ffn_gate_up_exps.bias",
             "ffn_gate_exps.bias",
             "ffn_up_exps.bias",
@@ -361,13 +363,14 @@ bool WeightStore::init(const std::string &   gguf_filepath,
         }
 
         // Per-layer FFN kind detection (Dense SwiGLU vs Sparse MoE + optional Shared Expert)
-        lw.ffn_gate_inp   = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_inp.weight").c_str());
-        lw.ffn_gate_inp_b = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_inp.bias").c_str());
-        lw.ffn_gate_exps  = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_exps.weight").c_str());
-        lw.ffn_up_exps    = ggml_get_tensor(host_ctx_, (prefix + "ffn_up_exps.weight").c_str());
-        lw.ffn_down_exps  = ggml_get_tensor(host_ctx_, (prefix + "ffn_down_exps.weight").c_str());
+        lw.ffn_gate_inp     = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_inp.weight").c_str());
+        lw.ffn_gate_inp_b   = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_inp.bias").c_str());
+        lw.ffn_gate_up_exps = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_up_exps.weight").c_str());
+        lw.ffn_gate_exps    = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_exps.weight").c_str());
+        lw.ffn_up_exps      = ggml_get_tensor(host_ctx_, (prefix + "ffn_up_exps.weight").c_str());
+        lw.ffn_down_exps    = ggml_get_tensor(host_ctx_, (prefix + "ffn_down_exps.weight").c_str());
 
-        if (lw.ffn_gate_inp || lw.ffn_gate_exps || lw.ffn_up_exps || lw.ffn_down_exps) {
+        if (lw.ffn_gate_inp || lw.ffn_gate_up_exps || lw.ffn_gate_exps || lw.ffn_up_exps || lw.ffn_down_exps) {
             lw.ffn_kind           = FFNKind::SPARSE_MOE;
             lw.ffn_gate_inp_shexp = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_inp_shexp.weight").c_str());
             lw.ffn_gate_shexp     = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_shexp.weight").c_str());
@@ -430,7 +433,8 @@ bool WeightStore::init(const std::string &   gguf_filepath,
             if (t) {
                 const size_t nbytes = ggml_nbytes(t);
                 lw.total_bytes += nbytes;
-                if (t == lw.ffn_gate_exps || t == lw.ffn_up_exps || t == lw.ffn_down_exps) {
+                if (t == lw.ffn_gate_up_exps || t == lw.ffn_gate_exps ||
+                    t == lw.ffn_up_exps      || t == lw.ffn_down_exps) {
                     lw.expert_bytes += nbytes;
                 } else {
                     lw.fixed_bytes += nbytes;
@@ -463,15 +467,40 @@ bool WeightStore::init(const std::string &   gguf_filepath,
                 return false;
             }
 
-            const int64_t F_exp = lw.ffn_gate_exps->ne[1];
-            if (F_exp <= 0 ||
-                lw.ffn_gate_exps->ne[0] != D || lw.ffn_gate_exps->ne[2] != E || lw.ffn_gate_exps->ne[3] != 1 ||
-                lw.ffn_up_exps->ne[0]   != D || lw.ffn_up_exps->ne[1]   != F_exp || lw.ffn_up_exps->ne[2]   != E || lw.ffn_up_exps->ne[3]   != 1 ||
-                lw.ffn_down_exps->ne[0] != F_exp || lw.ffn_down_exps->ne[1] != D || lw.ffn_down_exps->ne[2] != E || lw.ffn_down_exps->ne[3] != 1) {
-                std::fprintf(stderr, "[-] WeightStore: Invalid routed expert tensor shapes in global layer %d (D=%lld, E=%lld, F_exp=%lld)\n",
-                             global_l, (long long) D, (long long) E, (long long) F_exp);
-                cleanup();
-                return false;
+            int64_t F_exp = 0;
+            if (lw.ffn_gate_up_exps) {
+                if (lw.ffn_gate_exps || lw.ffn_up_exps) {
+                    std::fprintf(stderr, "[-] WeightStore: Ambiguous fused + split expert gate/up tensors in global layer %d\n",
+                                 global_l);
+                    cleanup();
+                    return false;
+                }
+                if ((lw.ffn_gate_up_exps->ne[1] % 2) != 0) {
+                    std::fprintf(stderr, "[-] WeightStore: Fused ffn_gate_up_exps ne[1]=%lld is odd in global layer %d\n",
+                                 (long long) lw.ffn_gate_up_exps->ne[1], global_l);
+                    cleanup();
+                    return false;
+                }
+                F_exp = lw.ffn_gate_up_exps->ne[1] / 2;
+                if (F_exp <= 0 ||
+                    lw.ffn_gate_up_exps->ne[0] != D || lw.ffn_gate_up_exps->ne[2] != E || lw.ffn_gate_up_exps->ne[3] != 1 ||
+                    lw.ffn_down_exps->ne[0] != F_exp || lw.ffn_down_exps->ne[1] != D || lw.ffn_down_exps->ne[2] != E || lw.ffn_down_exps->ne[3] != 1) {
+                    std::fprintf(stderr, "[-] WeightStore: Invalid fused routed expert tensor shapes in global layer %d (D=%lld, E=%lld, F_exp=%lld)\n",
+                                 global_l, (long long) D, (long long) E, (long long) F_exp);
+                    cleanup();
+                    return false;
+                }
+            } else {
+                F_exp = lw.ffn_gate_exps->ne[1];
+                if (F_exp <= 0 ||
+                    lw.ffn_gate_exps->ne[0] != D || lw.ffn_gate_exps->ne[2] != E || lw.ffn_gate_exps->ne[3] != 1 ||
+                    lw.ffn_up_exps->ne[0]   != D || lw.ffn_up_exps->ne[1]   != F_exp || lw.ffn_up_exps->ne[2]   != E || lw.ffn_up_exps->ne[3]   != 1 ||
+                    lw.ffn_down_exps->ne[0] != F_exp || lw.ffn_down_exps->ne[1] != D || lw.ffn_down_exps->ne[2] != E || lw.ffn_down_exps->ne[3] != 1) {
+                    std::fprintf(stderr, "[-] WeightStore: Invalid routed expert tensor shapes in global layer %d (D=%lld, E=%lld, F_exp=%lld)\n",
+                                 global_l, (long long) D, (long long) E, (long long) F_exp);
+                    cleanup();
+                    return false;
+                }
             }
             if (config.d_ff_expert > 0 && F_exp != config.d_ff_expert) {
                 std::fprintf(stderr, "[-] WeightStore: Expert FFN width mismatch in global layer %d (tensor=%lld, metadata=%d)\n",
@@ -563,7 +592,8 @@ bool WeightStore::init(const std::string &   gguf_filepath,
             alloc += sz;
             ++cnt;
             const bool is_routed_exp =
-                (t == lw.ffn_gate_exps || t == lw.ffn_up_exps || t == lw.ffn_down_exps);
+                (t == lw.ffn_gate_up_exps || t == lw.ffn_gate_exps ||
+                 t == lw.ffn_up_exps      || t == lw.ffn_down_exps);
             if (!is_routed_exp) {
                 fixed_alloc += sz;
                 ++fixed_cnt;
@@ -655,8 +685,9 @@ bool WeightStore::init(const std::string &   gguf_filepath,
                                     [&](struct ggml_tensor *& out_ptr, const struct ggml_tensor * in_ptr) {
                                         if (!in_ptr) return;
                                         const bool is_routed_exp =
-                                            (in_ptr == src.ffn_gate_exps ||
-                                             in_ptr == src.ffn_up_exps   ||
+                                            (in_ptr == src.ffn_gate_up_exps ||
+                                             in_ptr == src.ffn_gate_exps    ||
+                                             in_ptr == src.ffn_up_exps      ||
                                              in_ptr == src.ffn_down_exps);
                                         if (is_routed_exp) {
                                             // Keep zero-copy host mmap pointer (0 VRAM)

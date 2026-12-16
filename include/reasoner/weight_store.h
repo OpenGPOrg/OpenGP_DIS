@@ -38,11 +38,13 @@ struct LayerWeights {
     struct ggml_tensor * w_down    = nullptr; // blk.l.ffn_down.weight
 
     // Routed MoE FFN weights (used when ffn_kind == SPARSE_MOE)
-    struct ggml_tensor * ffn_gate_inp   = nullptr; // blk.l.ffn_gate_inp.weight   [d_model, E]
-    struct ggml_tensor * ffn_gate_inp_b = nullptr; // blk.l.ffn_gate_inp.bias     [E] (optional)
-    struct ggml_tensor * ffn_gate_exps  = nullptr; // blk.l.ffn_gate_exps.weight  [d_model, d_ff_exp, E]
-    struct ggml_tensor * ffn_up_exps    = nullptr; // blk.l.ffn_up_exps.weight    [d_model, d_ff_exp, E]
-    struct ggml_tensor * ffn_down_exps  = nullptr; // blk.l.ffn_down_exps.weight  [d_ff_exp, d_model, E]
+    // Supports either separate (ffn_gate_exps + ffn_up_exps) or fused (ffn_gate_up_exps) layouts.
+    struct ggml_tensor * ffn_gate_inp     = nullptr; // blk.l.ffn_gate_inp.weight     [d_model, E]
+    struct ggml_tensor * ffn_gate_inp_b   = nullptr; // blk.l.ffn_gate_inp.bias       [E] (optional)
+    struct ggml_tensor * ffn_gate_up_exps = nullptr; // blk.l.ffn_gate_up_exps.weight [d_model, 2*d_ff_exp, E] (fused)
+    struct ggml_tensor * ffn_gate_exps    = nullptr; // blk.l.ffn_gate_exps.weight    [d_model, d_ff_exp, E]
+    struct ggml_tensor * ffn_up_exps      = nullptr; // blk.l.ffn_up_exps.weight      [d_model, d_ff_exp, E]
+    struct ggml_tensor * ffn_down_exps    = nullptr; // blk.l.ffn_down_exps.weight    [d_ff_exp, d_model, E]
 
     // Optional Shared Expert FFN weights (e.g. Qwen2-MoE, Qwen3.5-MoE)
     struct ggml_tensor * ffn_gate_inp_shexp = nullptr; // blk.l.ffn_gate_inp_shexp.weight [d_model]
@@ -81,6 +83,9 @@ struct LayerWeights {
 
     bool has_shared_expert() const {
         return ffn_gate_shexp != nullptr && ffn_up_shexp != nullptr && ffn_down_shexp != nullptr;
+    }
+    bool has_fused_gate_up_exps() const {
+        return ffn_gate_up_exps != nullptr;
     }
 };
 

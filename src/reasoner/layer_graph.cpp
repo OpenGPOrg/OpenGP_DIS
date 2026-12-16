@@ -113,29 +113,49 @@ MoERouteTensors build_moe_router(struct ggml_context * ctx,
 }
 
 // Shared indexed routed-expert SwiGLU + weighted canonical reduction over [k_len, n_tokens]
-struct ggml_tensor * build_routed_experts_core(struct ggml_context *      ctx,
-                                               struct ggml_cgraph *       graph,
-                                               int64_t                    d_model,
-                                               const struct ggml_tensor * gate_exps,
-                                               const struct ggml_tensor * up_exps,
-                                               const struct ggml_tensor * down_exps,
-                                               struct ggml_tensor *       ffn_in,
-                                               struct ggml_tensor *       expert_ids,
-                                               struct ggml_tensor *       weights,
-                                               int64_t                    k_len,
-                                               int                        n_tokens,
-                                               bool                       use_swiglu) {
+// Supports both fused gate_up_exps ([d_model, 2*F_exp, N]) and separate gate_exps + up_exps.
+struct ggml_tensor * build_routed_experts_core(struct ggml_context *  ctx,
+                                               struct ggml_cgraph *   graph,
+                                               int64_t                d_model,
+                                               const ExpertBankView & banks,
+                                               struct ggml_tensor *   ffn_in,
+                                               struct ggml_tensor *   expert_ids,
+                                               struct ggml_tensor *   weights,
+                                               int64_t                k_len,
+                                               int                    n_tokens,
+                                               bool                   use_swiglu) {
     struct ggml_tensor * cur_3d = ggml_reshape_3d(ctx, ffn_in, d_model, 1, n_tokens);
-    struct ggml_tensor * up     = ggml_mul_mat_id(ctx, const_cast<struct ggml_tensor *>(up_exps),   cur_3d, expert_ids);
-    struct ggml_tensor * gate   = ggml_mul_mat_id(ctx, const_cast<struct ggml_tensor *>(gate_exps), cur_3d, expert_ids);
-    ggml_build_forward_expand(graph, up);
-    ggml_build_forward_expand(graph, gate);
+    struct ggml_tensor * act    = nullptr;
 
-    struct ggml_tensor * act = use_swiglu
-                                   ? ggml_swiglu_split(ctx, gate, up)
-                                   : ggml_mul(ctx, ggml_silu(ctx, gate), up);
+    if (banks.gate_up) {
+        struct ggml_tensor * gate_up = ggml_mul_mat_id(
+            ctx, const_cast<struct ggml_tensor *>(banks.gate_up), cur_3d, expert_ids);
+        ggml_build_forward_expand(graph, gate_up);
+        if (use_swiglu) {
+            act = ggml_swiglu(ctx, gate_up);
+        } else {
+            const int64_t f_exp = gate_up->ne[0] / 2;
+            struct ggml_tensor * gate = ggml_cont(ctx, ggml_view_3d(
+                ctx, gate_up, f_exp, gate_up->ne[1], gate_up->ne[2],
+                gate_up->nb[1], gate_up->nb[2], 0));
+            struct ggml_tensor * up   = ggml_cont(ctx, ggml_view_3d(
+                ctx, gate_up, f_exp, gate_up->ne[1], gate_up->ne[2],
+                gate_up->nb[1], gate_up->nb[2], static_cast<size_t>(f_exp) * gate_up->nb[0]));
+            act = ggml_mul(ctx, ggml_silu(ctx, gate), up);
+        }
+    } else {
+        struct ggml_tensor * up   = ggml_mul_mat_id(ctx, const_cast<struct ggml_tensor *>(banks.up),   cur_3d, expert_ids);
+        struct ggml_tensor * gate = ggml_mul_mat_id(ctx, const_cast<struct ggml_tensor *>(banks.gate), cur_3d, expert_ids);
+        ggml_build_forward_expand(graph, up);
+        ggml_build_forward_expand(graph, gate);
 
-    struct ggml_tensor * experts = ggml_mul_mat_id(ctx, const_cast<struct ggml_tensor *>(down_exps), act, expert_ids);
+        act = use_swiglu
+                  ? ggml_swiglu_split(ctx, gate, up)
+                  : ggml_mul(ctx, ggml_silu(ctx, gate), up);
+    }
+
+    struct ggml_tensor * experts = ggml_mul_mat_id(
+        ctx, const_cast<struct ggml_tensor *>(banks.down), act, expert_ids);
 
     // Weight and reduce across k_len selected slots in canonical slot order
     experts = ggml_mul(ctx, experts, weights);
@@ -196,9 +216,15 @@ struct ggml_tensor * build_moe_ffn(struct ggml_context * ctx,
                                    int                   n_tokens,
                                    bool                  use_swiglu) {
     MoERouteTensors route = build_moe_router(ctx, graph, cfg, w, ffn_in, n_tokens);
+    ExpertBankView banks;
+    banks.gate_up = w.ffn_gate_up_exps;
+    banks.gate    = w.ffn_gate_exps;
+    banks.up      = w.ffn_up_exps;
+    banks.down    = w.ffn_down_exps;
+
     struct ggml_tensor * moe_out = build_routed_experts_core(
         ctx, graph, cfg.d_model,
-        w.ffn_gate_exps, w.ffn_up_exps, w.ffn_down_exps,
+        banks,
         ffn_in, route.selected_experts, route.weights,
         cfg.n_experts_used, n_tokens, use_swiglu);
 
@@ -665,9 +691,7 @@ PreMoEGraphIO build_layer_pre_moe_graph(struct ggml_context *      ctx,
 
 RoutedExpertsGraphIO build_routed_experts_graph(struct ggml_context *           ctx,
                                                 const ModelConfig &             cfg,
-                                                const struct ggml_tensor *      gate_bank,
-                                                const struct ggml_tensor *      up_bank,
-                                                const struct ggml_tensor *      down_bank,
+                                                const ExpertBankView &          banks,
                                                 int                             k_len,
                                                 int                             n_tokens,
                                                 bool                            use_swiglu,
@@ -699,7 +723,7 @@ RoutedExpertsGraphIO build_routed_experts_graph(struct ggml_context *           
 
     struct ggml_tensor * moe_out = build_routed_experts_core(
         ctx, io.graph, cfg.d_model,
-        gate_bank, up_bank, down_bank,
+        banks,
         ffn_in, io.expert_ids, weights,
         k_len, n_tokens, use_swiglu);
 
