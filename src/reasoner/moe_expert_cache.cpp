@@ -1,6 +1,7 @@
 #include "reasoner/moe_expert_cache.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <limits>
@@ -164,8 +165,9 @@ bool MoEExpertCache::init(const std::vector<LayerWeights> & host_layers,
     const size_t n_layers = host_layers.size();
     layer_to_pool_.assign(n_layers, -1);
 
-    // 1. Discover distinct ExpertLayoutKeys and count total unique experts per layout pool
+    // 1. Discover distinct ExpertLayoutKeys and count total unique experts & layers per layout pool
     std::vector<size_t> pool_max_experts;
+    std::vector<size_t> pool_layer_counts;
     for (size_t l = 0; l < n_layers; ++l) {
         if (!layer_constrained[l]) continue;
         const LayerWeights & lw = host_layers[l];
@@ -192,10 +194,12 @@ bool MoEExpertCache::init(const std::vector<LayerWeights> & host_layers,
                                 : (lw.ffn_gate_exps->nb[2] + lw.ffn_up_exps->nb[2] + lw.ffn_down_exps->nb[2]);
             pools_.push_back(std::move(lp));
             pool_max_experts.push_back(0);
+            pool_layer_counts.push_back(0);
             found = static_cast<int>(pools_.size()) - 1;
         }
         layer_to_pool_[l] = found;
         pool_max_experts[found] += static_cast<size_t>(lw.ffn_down_exps->ne[2]);
+        pool_layer_counts[found] += 1;
     }
 
     if (pools_.empty()) {
@@ -230,48 +234,105 @@ bool MoEExpertCache::init(const std::vector<LayerWeights> & host_layers,
             release();
             return false;
         }
-        // Admit minimum slots per pool first
+        // Step A: Admit minimum floor slots per pool first (strict OOM admission check)
+        std::vector<int>    pool_caps(pools_.size(), 1);
+        std::vector<size_t> pool_bytes(pools_.size(), 0);
         size_t used = 0;
         for (size_t p = 0; p < pools_.size(); ++p) {
-            const int cap_slots = static_cast<int>(std::min<size_t>(
+            pool_caps[p] = static_cast<int>(std::min<size_t>(
                 pool_max_experts[p], static_cast<size_t>(std::numeric_limits<int>::max())));
-            const int init_s = std::min(min_slots_per_pool, std::max(1, cap_slots));
+            const int init_s = std::min(min_slots_per_pool, std::max(1, pool_caps[p]));
             const size_t need = exact_pool_alloc_bytes(buft, pools_[p].key, init_s);
             if (need == std::numeric_limits<size_t>::max() || used + need > budget_bytes) {
                 release();
                 return false;
             }
             pool_slots[p] = init_s;
+            pool_bytes[p] = need;
             used += need;
         }
 
-        // Proportionally grow slots per pool (capped at total unique experts in that pool)
-        // using exact padded allocator size checks so we never exceed budget_bytes.
-        size_t total_weight = 0;
-        for (size_t p = 0; p < pools_.size(); ++p) total_weight += pool_max_experts[p];
+        // Step B: Closed-form equal-coverage proportional jump (binary-searched scale factor `f`)
+        // Ensures mixed-quant pools (e.g. UD-Q4_K_M Q6_K + Q4_K) receive equal expert coverage %
+        // instead of letting a smaller high-quant pool saturate to 100% and starve the main pool.
+        double lo = 0.0;
+        double hi = 1.0;
+        std::vector<int>    best_slots = pool_slots;
+        std::vector<size_t> best_bytes = pool_bytes;
+        size_t              best_used  = used;
 
-        bool grew = true;
-        while (grew && used < budget_bytes) {
-            grew = false;
+        for (int iter = 0; iter < 14; ++iter) {
+            const double mid = (iter == 0) ? 1.0 : 0.5 * (lo + hi);
+            std::vector<int>    cand_slots(pools_.size(), 0);
+            std::vector<size_t> cand_bytes(pools_.size(), 0);
+            size_t              cand_used = 0;
+            bool                fits      = true;
+
             for (size_t p = 0; p < pools_.size(); ++p) {
-                if (static_cast<size_t>(pool_slots[p]) >= pool_max_experts[p]) continue;
-                const size_t cur_sz  = exact_pool_alloc_bytes(buft, pools_[p].key, pool_slots[p]);
-                const size_t next_sz = exact_pool_alloc_bytes(buft, pools_[p].key, pool_slots[p] + 1);
-                if (next_sz == std::numeric_limits<size_t>::max()) continue;
-                const size_t delta = (next_sz > cur_sz) ? (next_sz - cur_sz) : 0;
-                if (used + delta <= budget_bytes) {
-                    pool_slots[p] += 1;
-                    used += delta;
-                    grew = true;
+                const int target = static_cast<int>(mid * static_cast<double>(pool_max_experts[p]));
+                cand_slots[p] = std::clamp(target, pool_slots[p], pool_caps[p]);
+                cand_bytes[p] = exact_pool_alloc_bytes(buft, pools_[p].key, cand_slots[p]);
+                if (cand_bytes[p] == std::numeric_limits<size_t>::max() ||
+                    cand_bytes[p] > budget_bytes ||
+                    cand_used > budget_bytes - cand_bytes[p]) {
+                    fits = false;
+                    break;
                 }
+                cand_used += cand_bytes[p];
+            }
+
+            if (fits) {
+                best_slots = std::move(cand_slots);
+                best_bytes = std::move(cand_bytes);
+                best_used  = cand_used;
+                lo = mid;
+                if (iter == 0) break; // Entire model fits at 100% coverage!
+            } else {
+                hi = mid;
             }
         }
-        (void) total_weight;
+
+        pool_slots = std::move(best_slots);
+        pool_bytes = std::move(best_bytes);
+        used       = best_used;
+
+        // Step C: Pack any remaining budget greedily by lowest coverage fraction (pool_slots / max_experts)
+        while (used < budget_bytes) {
+            int    best_p     = -1;
+            double best_cov   = std::numeric_limits<double>::max();
+            size_t best_next  = 0;
+            size_t best_delta = std::numeric_limits<size_t>::max();
+
+            for (size_t p = 0; p < pools_.size(); ++p) {
+                if (pool_slots[p] >= pool_caps[p]) continue;
+                const size_t next_sz = exact_pool_alloc_bytes(buft, pools_[p].key, pool_slots[p] + 1);
+                if (next_sz == std::numeric_limits<size_t>::max()) continue;
+                const size_t delta = (next_sz > pool_bytes[p]) ? (next_sz - pool_bytes[p]) : 0;
+                if (delta > budget_bytes || used > budget_bytes - delta) continue;
+
+                const double cov = static_cast<double>(pool_slots[p]) /
+                                   static_cast<double>(std::max<size_t>(1, pool_max_experts[p]));
+                if (cov < best_cov - 1e-12 ||
+                    (std::abs(cov - best_cov) <= 1e-12 && delta < best_delta)) {
+                    best_p     = static_cast<int>(p);
+                    best_cov   = cov;
+                    best_next  = next_sz;
+                    best_delta = delta;
+                }
+            }
+            if (best_p < 0) break;
+            pool_slots[best_p] += 1;
+            pool_bytes[best_p]  = best_next;
+            used               += best_delta;
+        }
     }
 
     // 3. Allocate fixed-address slot bank tensors & backend buffers per pool
-    size_t total_vram  = 0;
-    size_t total_slots = 0;
+    size_t total_vram    = 0;
+    size_t total_slots   = 0;
+    size_t total_experts = 0;
+    stats_.pools.clear();
+    stats_.pools.reserve(pools_.size());
     for (size_t p = 0; p < pools_.size(); ++p) {
         LayoutPool & lp = pools_[p];
         lp.n_slots = pool_slots[p];
@@ -306,14 +367,25 @@ bool MoEExpertCache::init(const std::vector<LayerWeights> & host_layers,
             return false;
         }
         ggml_backend_buffer_set_usage(lp.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        total_vram  += ggml_backend_buffer_get_size(lp.buf);
-        total_slots += static_cast<size_t>(lp.n_slots);
+        const size_t pool_vram = ggml_backend_buffer_get_size(lp.buf);
+        total_vram    += pool_vram;
+        total_slots   += static_cast<size_t>(lp.n_slots);
+        total_experts += pool_max_experts[p];
+
+        MoECachePoolSummary ps;
+        ps.n_layers      = pool_layer_counts[p];
+        ps.n_slots       = lp.n_slots;
+        ps.max_experts   = pool_max_experts[p];
+        ps.vram_bytes    = pool_vram;
+        ps.fused_gate_up = lp.key.fused_gate_up;
+        stats_.pools.push_back(ps);
     }
 
-    stats_.num_pools   = pools_.size();
-    stats_.total_slots = total_slots;
-    stats_.vram_bytes  = total_vram;
-    initialized_       = true;
+    stats_.num_pools     = pools_.size();
+    stats_.total_slots   = total_slots;
+    stats_.total_experts = total_experts;
+    stats_.vram_bytes    = total_vram;
+    initialized_         = true;
     return true;
 }
 
@@ -452,9 +524,11 @@ bool MoEExpertCache::prepare_wave(ggml_backend_t         backend,
         }
     }
 
-    // Pass 2: Prefetch + batch-upload misses (fencing GPU once before any eviction overwrites a live slot)
+    // Pass 2: Sort misses by ascending expert ID (monotonic file offsets for HDD/readahead),
+    // prefetch, and batch-upload misses (fencing GPU once before any eviction overwrites a live slot).
     if (!misses.empty()) {
         if (misses.size() >= 2) {
+            std::sort(misses.begin(), misses.end());
             for (int32_t eid : misses) {
                 if (lp.key.fused_gate_up) {
                     prefetch_expert_slice(host_layer.ffn_gate_up_exps, eid);

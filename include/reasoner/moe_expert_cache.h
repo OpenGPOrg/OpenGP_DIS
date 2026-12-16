@@ -28,6 +28,14 @@ struct ExpertLayoutKey {
     }
 };
 
+struct MoECachePoolSummary {
+    size_t n_layers      = 0;
+    int    n_slots       = 0;
+    size_t max_experts   = 0;
+    size_t vram_bytes    = 0;
+    bool   fused_gate_up = false;
+};
+
 struct MoECacheStats {
     uint64_t hits           = 0;
     uint64_t misses         = 0;
@@ -35,8 +43,10 @@ struct MoECacheStats {
     uint64_t waves          = 0;
     uint64_t bytes_uploaded = 0;
     size_t   total_slots    = 0;
+    size_t   total_experts  = 0;
     size_t   num_pools      = 0;
     size_t   vram_bytes     = 0;
+    std::vector<MoECachePoolSummary> pools;
 };
 
 // One bounded execution wave guaranteed to touch <= pool.n_slots unique experts
