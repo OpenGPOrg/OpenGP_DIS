@@ -20,7 +20,7 @@
     "listen_host": "0.0.0.0",
     "listen_port": 9001,
     "advertise_host": "",
-    "connect_timeout_ms": 5000,
+    "connect_timeout_ms": 15000,
     "io_timeout_ms": 600000,
     "tcp_nodelay": true,
     "max_message_mb": 128,
@@ -42,7 +42,8 @@
       "enable_hole_punching": true,
       "allow_loopback": false,
       "enable_ipv4": true,
-      "force_relay": false
+      "force_relay": false,
+      "strict_direct_udp": true
     }
   }
 }

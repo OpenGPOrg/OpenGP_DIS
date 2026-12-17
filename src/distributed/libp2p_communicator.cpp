@@ -48,7 +48,8 @@ bool Libp2pCommunicator::ensure_host_started(const CommunicatorConfig & cfg) {
         cfg_.libp2p.enable_hole_punching ? 1 : 0,
         cfg_.libp2p.allow_loopback ? 1 : 0,
         cfg_.libp2p.enable_ipv4 ? 1 : 0,
-        cfg_.libp2p.force_relay ? 1 : 0);
+        cfg_.libp2p.force_relay ? 1 : 0,
+        cfg_.libp2p.strict_direct_udp ? 1 : 0);
     if (h < 0) {
         std::fprintf(stderr, "[-] Libp2pCommunicator: opengp_libp2p_init failed\n");
         return false;
