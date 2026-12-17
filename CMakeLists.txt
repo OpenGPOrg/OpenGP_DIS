@@ -43,6 +43,8 @@ add_library(opengp_reasoner_core STATIC
     src/reasoner/backend_selector.cpp
     src/reasoner/model_config.cpp
     src/reasoner/weight_store.cpp
+    src/reasoner/moe_expert_cache.cpp
+    src/reasoner/moe_executor.cpp
     src/reasoner/kv_cache.cpp
     src/reasoner/recurrent_cache.cpp
     src/reasoner/layer_graph.cpp

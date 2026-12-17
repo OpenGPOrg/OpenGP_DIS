@@ -14,6 +14,7 @@ using opengp::perception::PerceptionOutput;
 using opengp::perception::PerceptionPipeline;
 using opengp::reasoner::DevicePreference;
 using opengp::reasoner::KVPrecision;
+using opengp::reasoner::MoEExecutionMode;
 using opengp::reasoner::ReasoningEngine;
 using opengp::reasoner::ReasoningOptions;
 using opengp::reasoner::ReasoningOutput;
@@ -41,6 +42,9 @@ void print_usage(const char * prog) {
               << "  --kv-precision <type>    KV cache: f16|f32|q8_0|q4_0 (default: f16)\n"
               << "  --ctx-size <N>           Fixed context window size (default: 512; halved on init if VRAM low)\n"
               << "  --vram-util <0.1-0.95>   Max fraction of free VRAM to use (default: 0.80)\n"
+              << "  --moe-mode <mode>        MoE policy: auto|resident|gpu-cache|host-cpu (default: auto)\n"
+              << "  --moe-cache-mb <N>       Cap MoE expert cache budget in MiB (default: 0 = auto)\n"
+              << "  --moe-cache-slots <N>    Force exact MoE cache slots per layout pool (default: 0 = auto)\n"
               << "  --rope-type auto|norm|neox  Override RoPE layout (default: auto)\n\n"
               << "Sampling:\n"
               << "  --temp <f>               Temperature (<= 0 = greedy argmax, default: 0.7)\n"
@@ -190,6 +194,16 @@ int main(int argc, char ** argv) {
         }
         else if (arg == "--ctx-size")       r_opts.ctx_size         = static_cast<size_t>(std::atoll(need_val("--ctx-size")));
         else if (arg == "--vram-util")      r_opts.vram_utilization = static_cast<float>(std::atof(need_val("--vram-util")));
+        else if (arg == "--moe-cache-mb")    r_opts.moe_cache_bytes = static_cast<size_t>(std::atoll(need_val("--moe-cache-mb"))) * 1024ULL * 1024ULL;
+        else if (arg == "--moe-cache-slots") r_opts.moe_cache_slots = std::atoi(need_val("--moe-cache-slots"));
+        else if (arg == "--moe-mode") {
+            std::string m = need_val("--moe-mode");
+            if      (m == "auto")      r_opts.moe_mode = MoEExecutionMode::AUTO;
+            else if (m == "resident")  r_opts.moe_mode = MoEExecutionMode::RESIDENT;
+            else if (m == "gpu-cache") r_opts.moe_mode = MoEExecutionMode::GPU_CACHE;
+            else if (m == "host-cpu")  r_opts.moe_mode = MoEExecutionMode::HOST_CPU;
+            else { std::fprintf(stderr, "Unknown --moe-mode '%s'\n", m.c_str()); return 1; }
+        }
         else if (arg == "--temp")           p3_opts.sampler.temperature    = static_cast<float>(std::atof(need_val("--temp")));
         else if (arg == "--top-k")          p3_opts.sampler.top_k          = std::atoi(need_val("--top-k"));
         else if (arg == "--top-p")          p3_opts.sampler.top_p          = static_cast<float>(std::atof(need_val("--top-p")));
@@ -312,6 +326,17 @@ int main(int argc, char ** argv) {
         std::cout << "[SSM State]  Memory : " << (reasoning.is_gpu_active() ? "Device VRAM" : "Host RAM")
                   << " | allocated=" << std::setprecision(2) << (ssm.total_bytes() / (1024.0 * 1024.0))
                   << " MB (" << ssm.get_n_ssm_layers() << " SSM layers, fixed O(1))\n";
+    }
+    if (ws.has_constrained_moe_layers()) {
+        const auto mode = reasoning.get_active_moe_mode();
+        const auto & cs = reasoning.get_moe_cache_stats();
+        if (mode == MoEExecutionMode::GPU_CACHE) {
+            std::cout << "[MoE Policy] Mode   : GPU_CACHE (pools=" << cs.num_pools
+                      << ", total_slots=" << cs.total_slots
+                      << ", cache_mem=" << std::setprecision(1) << (cs.vram_bytes / (1024.0 * 1024.0)) << " MB)\n";
+        } else if (mode == MoEExecutionMode::HOST_CPU) {
+            std::cout << "[MoE Policy] Mode   : HOST_CPU (0.0 MB expert VRAM, zero-copy mmap host experts)\n";
+        }
     }
     std::cout << "[LM Head]    Device : " << lm.get_backend_name()
               << (lm.is_tied() ? " (tied token_embd)" : "")

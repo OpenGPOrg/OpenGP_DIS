@@ -1,0 +1,519 @@
+#include "reasoner/moe_expert_cache.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <exception>
+#include <limits>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace opengp {
+namespace reasoner {
+
+namespace {
+
+size_t pad_up(size_t val, size_t align) {
+    if (align == 0) return val;
+    return ((val + align - 1) / align) * align;
+}
+
+ExpertLayoutKey layout_key_of(const LayerWeights & lw) {
+    ExpertLayoutKey k;
+    k.d_model   = lw.ffn_gate_exps->ne[0];
+    k.d_ff_exp  = lw.ffn_gate_exps->ne[1];
+    k.type_gate = lw.ffn_gate_exps->type;
+    k.type_up   = lw.ffn_up_exps->type;
+    k.type_down = lw.ffn_down_exps->type;
+    return k;
+}
+
+size_t exact_pool_alloc_bytes(ggml_backend_buffer_type_t buft,
+                              const ExpertLayoutKey &    key,
+                              int                        n_slots) {
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    const size_t meta_bytes = ggml_tensor_overhead() * 4 + 1024;
+    struct ggml_context * tmp = ggml_init({ meta_bytes, nullptr, true });
+    if (!tmp) return std::numeric_limits<size_t>::max();
+
+    struct ggml_tensor * g = ggml_new_tensor_3d(tmp, key.type_gate, key.d_model,  key.d_ff_exp, n_slots);
+    struct ggml_tensor * u = ggml_new_tensor_3d(tmp, key.type_up,   key.d_model,  key.d_ff_exp, n_slots);
+    struct ggml_tensor * d = ggml_new_tensor_3d(tmp, key.type_down, key.d_ff_exp, key.d_model,  n_slots);
+
+    size_t total = align;
+    total += pad_up(ggml_backend_buft_get_alloc_size(buft, g), align);
+    total += pad_up(ggml_backend_buft_get_alloc_size(buft, u), align);
+    total += pad_up(ggml_backend_buft_get_alloc_size(buft, d), align);
+    ggml_free(tmp);
+    return total;
+}
+
+void prefetch_expert_slice(const struct ggml_tensor * src_bank, int32_t src_expert) {
+#ifdef __linux__
+    if (!src_bank || !src_bank->data || src_expert < 0 || src_expert >= src_bank->ne[2]) return;
+    if (!ggml_is_contiguous(src_bank)) return;
+    const size_t src_total = ggml_nbytes(src_bank);
+    const size_t slice_sz  = src_bank->nb[2];
+    const size_t src_off   = static_cast<size_t>(src_expert) * slice_sz;
+    if (slice_sz == 0 || src_off > src_total || slice_sz > src_total - src_off) return;
+
+    static const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t addr        = reinterpret_cast<uintptr_t>(src_bank->data) + src_off;
+    const uintptr_t aligned     = addr & ~(page_sz - 1);
+    const size_t    len         = slice_sz + static_cast<size_t>(addr - aligned);
+    (void) madvise(reinterpret_cast<void *>(aligned), len, MADV_WILLNEED);
+#else
+    (void) src_bank;
+    (void) src_expert;
+#endif
+}
+
+bool upload_expert_slice(ggml_backend_t             backend,
+                         struct ggml_tensor *       dst_bank,
+                         int                        dst_slot,
+                         const struct ggml_tensor * src_bank,
+                         int32_t                    src_expert,
+                         size_t &                   out_bytes) {
+    if (!backend || !dst_bank || !src_bank || !src_bank->data) return false;
+    if (dst_slot < 0 || dst_slot >= dst_bank->ne[2]) return false;
+    if (src_expert < 0 || src_expert >= src_bank->ne[2]) return false;
+    if (dst_bank->type != src_bank->type ||
+        dst_bank->ne[0] != src_bank->ne[0] ||
+        dst_bank->ne[1] != src_bank->ne[1]) {
+        return false;
+    }
+    if (!ggml_is_contiguous(dst_bank) || !ggml_is_contiguous(src_bank)) return false;
+
+    const size_t src_total = ggml_nbytes(src_bank);
+    const size_t dst_total = ggml_nbytes(dst_bank);
+    const size_t slice_sz  = src_bank->nb[2];
+    if (slice_sz == 0 || dst_bank->nb[2] != slice_sz) return false;
+
+    const size_t src_off = static_cast<size_t>(src_expert) * slice_sz;
+    const size_t dst_off = static_cast<size_t>(dst_slot) * slice_sz;
+    if (src_off > src_total || slice_sz > src_total - src_off) return false;
+    if (dst_off > dst_total || slice_sz > dst_total - dst_off) return false;
+
+    // Source points into immutable read-only mmap memory (alive for WeightStore lifetime),
+    // so async stream-ordered H2D copies eliminate per-slice host-device stalls.
+    const uint8_t * src_ptr = static_cast<const uint8_t *>(src_bank->data) + src_off;
+    ggml_backend_tensor_set_async(backend, dst_bank, src_ptr, dst_off, slice_sz);
+    out_bytes = slice_sz;
+    return true;
+}
+
+} // namespace
+
+MoEExpertCache::MoEExpertCache() = default;
+
+MoEExpertCache::~MoEExpertCache() {
+    release();
+}
+
+void MoEExpertCache::release() {
+    for (auto & p : pools_) {
+        if (p.buf) {
+            ggml_backend_buffer_free(p.buf);
+            p.buf = nullptr;
+        }
+        if (p.ctx) {
+            ggml_free(p.ctx);
+            p.ctx = nullptr;
+        }
+        p.gate_bank = nullptr;
+        p.up_bank   = nullptr;
+        p.down_bank = nullptr;
+        p.slots.clear();
+        p.key_to_slot.clear();
+    }
+    pools_.clear();
+    layer_to_pool_.clear();
+    stats_       = MoECacheStats{};
+    initialized_ = false;
+}
+
+bool MoEExpertCache::init(const std::vector<LayerWeights> & host_layers,
+                          const std::vector<bool> &         layer_constrained,
+                          ggml_backend_t                    backend,
+                          size_t                            budget_bytes,
+                          int                               forced_slots_per_pool,
+                          int                               min_slots_per_pool) {
+    release();
+    if (!backend || host_layers.size() != layer_constrained.size() || min_slots_per_pool < 1) {
+        return false;
+    }
+
+    const size_t n_layers = host_layers.size();
+    layer_to_pool_.assign(n_layers, -1);
+
+    // 1. Discover distinct ExpertLayoutKeys and count total unique experts per layout pool
+    std::vector<size_t> pool_max_experts;
+    for (size_t l = 0; l < n_layers; ++l) {
+        if (!layer_constrained[l]) continue;
+        const LayerWeights & lw = host_layers[l];
+        if (lw.ffn_kind != FFNKind::SPARSE_MOE || !lw.ffn_gate_exps || !lw.ffn_up_exps || !lw.ffn_down_exps) {
+            continue;
+        }
+
+        const ExpertLayoutKey key = layout_key_of(lw);
+        int found = -1;
+        for (size_t p = 0; p < pools_.size(); ++p) {
+            if (pools_[p].key == key) {
+                found = static_cast<int>(p);
+                break;
+            }
+        }
+        if (found < 0) {
+            LayoutPool lp;
+            lp.key = key;
+            lp.slot_bytes = lw.ffn_gate_exps->nb[2] + lw.ffn_up_exps->nb[2] + lw.ffn_down_exps->nb[2];
+            pools_.push_back(std::move(lp));
+            pool_max_experts.push_back(0);
+            found = static_cast<int>(pools_.size()) - 1;
+        }
+        layer_to_pool_[l] = found;
+        pool_max_experts[found] += static_cast<size_t>(lw.ffn_gate_exps->ne[2]);
+    }
+
+    if (pools_.empty()) {
+        return false;
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+
+    // 2. Compute bounded slot counts per pool within budget_bytes
+    std::vector<int> pool_slots(pools_.size(), 0);
+    if (forced_slots_per_pool > 0) {
+        size_t total_req = 0;
+        for (size_t p = 0; p < pools_.size(); ++p) {
+            pool_slots[p] = forced_slots_per_pool;
+            const size_t need = exact_pool_alloc_bytes(buft, pools_[p].key, pool_slots[p]);
+            if (need == std::numeric_limits<size_t>::max()) {
+                release();
+                return false;
+            }
+            total_req += need;
+        }
+        if (budget_bytes > 0 && total_req > budget_bytes) {
+            std::fprintf(stderr,
+                         "[-] MoEExpertCache: Forced %d slots/pool requires %.1f MB > budget %.1f MB\n",
+                         forced_slots_per_pool, total_req / (1024.0 * 1024.0),
+                         budget_bytes / (1024.0 * 1024.0));
+            release();
+            return false;
+        }
+    } else {
+        if (budget_bytes == 0) {
+            release();
+            return false;
+        }
+        // Admit minimum slots per pool first
+        size_t used = 0;
+        for (size_t p = 0; p < pools_.size(); ++p) {
+            const int cap_slots = static_cast<int>(std::min<size_t>(
+                pool_max_experts[p], static_cast<size_t>(std::numeric_limits<int>::max())));
+            const int init_s = std::min(min_slots_per_pool, std::max(1, cap_slots));
+            const size_t need = exact_pool_alloc_bytes(buft, pools_[p].key, init_s);
+            if (need == std::numeric_limits<size_t>::max() || used + need > budget_bytes) {
+                release();
+                return false;
+            }
+            pool_slots[p] = init_s;
+            used += need;
+        }
+
+        // Proportionally grow slots per pool (capped at total unique experts in that pool)
+        // using exact padded allocator size checks so we never exceed budget_bytes.
+        size_t total_weight = 0;
+        for (size_t p = 0; p < pools_.size(); ++p) total_weight += pool_max_experts[p];
+
+        bool grew = true;
+        while (grew && used < budget_bytes) {
+            grew = false;
+            for (size_t p = 0; p < pools_.size(); ++p) {
+                if (static_cast<size_t>(pool_slots[p]) >= pool_max_experts[p]) continue;
+                const size_t cur_sz  = exact_pool_alloc_bytes(buft, pools_[p].key, pool_slots[p]);
+                const size_t next_sz = exact_pool_alloc_bytes(buft, pools_[p].key, pool_slots[p] + 1);
+                if (next_sz == std::numeric_limits<size_t>::max()) continue;
+                const size_t delta = (next_sz > cur_sz) ? (next_sz - cur_sz) : 0;
+                if (used + delta <= budget_bytes) {
+                    pool_slots[p] += 1;
+                    used += delta;
+                    grew = true;
+                }
+            }
+        }
+        (void) total_weight;
+    }
+
+    // 3. Allocate fixed-address slot bank tensors & backend buffers per pool
+    size_t total_vram  = 0;
+    size_t total_slots = 0;
+    for (size_t p = 0; p < pools_.size(); ++p) {
+        LayoutPool & lp = pools_[p];
+        lp.n_slots = pool_slots[p];
+        lp.slots.assign(static_cast<size_t>(lp.n_slots), SlotEntry{});
+
+        const size_t meta_bytes = ggml_tensor_overhead() * 4 + 1024;
+        lp.ctx = ggml_init({ meta_bytes, nullptr, true });
+        if (!lp.ctx) {
+            release();
+            return false;
+        }
+
+        lp.gate_bank = ggml_new_tensor_3d(lp.ctx, lp.key.type_gate, lp.key.d_model,  lp.key.d_ff_exp, lp.n_slots);
+        lp.up_bank   = ggml_new_tensor_3d(lp.ctx, lp.key.type_up,   lp.key.d_model,  lp.key.d_ff_exp, lp.n_slots);
+        lp.down_bank = ggml_new_tensor_3d(lp.ctx, lp.key.type_down, lp.key.d_ff_exp, lp.key.d_model,  lp.n_slots);
+        ggml_set_name(lp.gate_bank, "moe_cache_gate");
+        ggml_set_name(lp.up_bank,   "moe_cache_up");
+        ggml_set_name(lp.down_bank, "moe_cache_down");
+
+        lp.buf = ggml_backend_alloc_ctx_tensors(lp.ctx, backend);
+        if (!lp.buf) {
+            std::fprintf(stderr, "[-] MoEExpertCache: Failed to allocate slot pool %zu (%d slots)\n",
+                         p, lp.n_slots);
+            release();
+            return false;
+        }
+        ggml_backend_buffer_set_usage(lp.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        total_vram  += ggml_backend_buffer_get_size(lp.buf);
+        total_slots += static_cast<size_t>(lp.n_slots);
+    }
+
+    stats_.num_pools   = pools_.size();
+    stats_.total_slots = total_slots;
+    stats_.vram_bytes  = total_vram;
+    initialized_       = true;
+    return true;
+}
+
+int MoEExpertCache::pool_index_for_layer(int local_layer_idx) const {
+    if (local_layer_idx < 0 || static_cast<size_t>(local_layer_idx) >= layer_to_pool_.size()) {
+        return -1;
+    }
+    return layer_to_pool_[static_cast<size_t>(local_layer_idx)];
+}
+
+int MoEExpertCache::slots_for_layer(int local_layer_idx) const {
+    const int pi = pool_index_for_layer(local_layer_idx);
+    return (pi >= 0) ? pools_[static_cast<size_t>(pi)].n_slots : 0;
+}
+
+MoEExpertCache::BankTensors MoEExpertCache::get_bank_for_layer(int local_layer_idx) const {
+    BankTensors b;
+    const int pi = pool_index_for_layer(local_layer_idx);
+    if (pi < 0) return b;
+    const LayoutPool & lp = pools_[static_cast<size_t>(pi)];
+    b.gate    = lp.gate_bank;
+    b.up      = lp.up_bank;
+    b.down    = lp.down_bank;
+    b.n_slots = lp.n_slots;
+    return b;
+}
+
+bool MoEExpertCache::plan_waves(int                    local_layer_idx,
+                                const int32_t *        selected_ids,
+                                int                    k_used,
+                                int                    n_tokens,
+                                int                    n_experts,
+                                std::vector<MoEWave> & out_waves) const {
+    out_waves.clear();
+    if (!initialized_ || !selected_ids || k_used <= 0 || n_tokens <= 0 || n_experts <= 0) {
+        return false;
+    }
+    const int n_slots = slots_for_layer(local_layer_idx);
+    if (n_slots <= 0) return false;
+
+    // Validate IDs are strictly in range and duplicate-free per token
+    for (int t = 0; t < n_tokens; ++t) {
+        const int32_t * row = selected_ids + static_cast<size_t>(t) * k_used;
+        for (int k = 0; k < k_used; ++k) {
+            if (row[k] < 0 || row[k] >= n_experts) return false;
+            for (int prev = 0; prev < k; ++prev) {
+                if (row[prev] == row[k]) return false;
+            }
+        }
+    }
+
+    const int k_step = std::min(k_used, n_slots);
+    std::vector<uint8_t> in_wave(static_cast<size_t>(n_experts), 0);
+
+    for (int k_start = 0; k_start < k_used; k_start += k_step) {
+        const int k_len = std::min(k_step, k_used - k_start);
+
+        MoEWave cur;
+        cur.k_start = k_start;
+        cur.k_len   = k_len;
+
+        auto flush_wave = [&]() {
+            if (cur.token_indices.empty()) return;
+            for (int32_t e : cur.unique_experts) {
+                in_wave[static_cast<size_t>(e)] = 0;
+            }
+            out_waves.push_back(std::move(cur));
+            cur = MoEWave{};
+            cur.k_start = k_start;
+            cur.k_len   = k_len;
+        };
+
+        for (int t = 0; t < n_tokens; ++t) {
+            const int32_t * row = selected_ids + static_cast<size_t>(t) * k_used + k_start;
+
+            int new_needed = 0;
+            for (int j = 0; j < k_len; ++j) {
+                if (!in_wave[static_cast<size_t>(row[j])]) {
+                    ++new_needed;
+                }
+            }
+
+            if (static_cast<int>(cur.unique_experts.size()) + new_needed > n_slots) {
+                flush_wave();
+            }
+
+            cur.token_indices.push_back(t);
+            for (int j = 0; j < k_len; ++j) {
+                const int32_t eid = row[j];
+                cur.model_ids.push_back(eid);
+                if (!in_wave[static_cast<size_t>(eid)]) {
+                    in_wave[static_cast<size_t>(eid)] = 1;
+                    cur.unique_experts.push_back(eid);
+                }
+            }
+        }
+        flush_wave();
+    }
+
+    return !out_waves.empty();
+}
+
+bool MoEExpertCache::prepare_wave(ggml_backend_t         backend,
+                                  int                    local_layer_idx,
+                                  const LayerWeights &   host_layer,
+                                  const MoEWave &        wave,
+                                  std::vector<int32_t> & out_slot_ids) {
+    if (!initialized_ || !backend) return false;
+    const int pi = pool_index_for_layer(local_layer_idx);
+    if (pi < 0) return false;
+
+    LayoutPool & lp = pools_[static_cast<size_t>(pi)];
+    if (static_cast<int>(wave.unique_experts.size()) > lp.n_slots) {
+        return false;
+    }
+
+    // Clear pins from previous wave
+    for (auto & s : lp.slots) {
+        s.pinned = false;
+    }
+
+    // Pass 1: Pin all hits for this wave so they cannot be evicted by misses in the same wave
+    std::vector<int32_t> misses;
+    misses.reserve(wave.unique_experts.size());
+    for (int32_t eid : wave.unique_experts) {
+        const uint64_t skey = make_slot_key(local_layer_idx, eid);
+        auto it = lp.key_to_slot.find(skey);
+        if (it != lp.key_to_slot.end()) {
+            const int32_t slot = it->second;
+            lp.slots[static_cast<size_t>(slot)].pinned   = true;
+            lp.slots[static_cast<size_t>(slot)].last_use = ++lp.clock;
+            stats_.hits++;
+        } else {
+            misses.push_back(eid);
+        }
+    }
+
+    // Pass 2: Prefetch + batch-upload misses (fencing GPU once before any eviction overwrites a live slot)
+    if (!misses.empty()) {
+        if (misses.size() >= 2) {
+            for (int32_t eid : misses) {
+                prefetch_expert_slice(host_layer.ffn_gate_exps, eid);
+                prefetch_expert_slice(host_layer.ffn_up_exps,   eid);
+                prefetch_expert_slice(host_layer.ffn_down_exps, eid);
+            }
+        }
+
+        size_t free_slots = 0;
+        for (const auto & s : lp.slots) {
+            if (!s.valid) ++free_slots;
+        }
+        if (misses.size() > free_slots) {
+            ggml_backend_synchronize(backend);
+        }
+
+        for (int32_t eid : misses) {
+            int victim = -1;
+            uint64_t oldest = std::numeric_limits<uint64_t>::max();
+            for (int s = 0; s < lp.n_slots; ++s) {
+                const SlotEntry & e = lp.slots[static_cast<size_t>(s)];
+                if (e.pinned) continue;
+                if (!e.valid) {
+                    victim = s;
+                    break;
+                }
+                if (e.last_use < oldest) {
+                    oldest = e.last_use;
+                    victim = s;
+                }
+            }
+            if (victim < 0) return false;
+
+            SlotEntry & v = lp.slots[static_cast<size_t>(victim)];
+            if (v.valid) {
+                lp.key_to_slot.erase(make_slot_key(v.local_layer, v.expert_id));
+                v.valid       = false;
+                v.local_layer = -1;
+                v.expert_id   = -1;
+                stats_.evictions++;
+            }
+
+            size_t b_gate = 0, b_up = 0, b_down = 0;
+            bool ok = false;
+            try {
+                ok = upload_expert_slice(backend, lp.gate_bank, victim, host_layer.ffn_gate_exps, eid, b_gate) &&
+                     upload_expert_slice(backend, lp.up_bank,   victim, host_layer.ffn_up_exps,   eid, b_up) &&
+                     upload_expert_slice(backend, lp.down_bank, victim, host_layer.ffn_down_exps, eid, b_down);
+            } catch (const std::exception & ex) {
+                std::fprintf(stderr, "[-] MoEExpertCache: Upload exception (layer=%d, expert=%d): %s\n",
+                             local_layer_idx, eid, ex.what());
+                ok = false;
+            } catch (...) {
+                ok = false;
+            }
+
+            if (!ok) {
+                // Rollback: leave victim marked invalid (never publish partial projections)
+                v.valid       = false;
+                v.pinned      = false;
+                v.local_layer = -1;
+                v.expert_id   = -1;
+                return false;
+            }
+
+            // Atomic commit after all 3 projections succeeded
+            v.local_layer = local_layer_idx;
+            v.expert_id   = eid;
+            v.valid       = true;
+            v.pinned      = true;
+            v.last_use    = ++lp.clock;
+            lp.key_to_slot[make_slot_key(local_layer_idx, eid)] = victim;
+
+            stats_.misses++;
+            stats_.bytes_uploaded += (b_gate + b_up + b_down);
+        }
+    }
+
+    // Pass 3: Remap model IDs to strictly valid local slot IDs [0 .. lp.n_slots - 1]
+    out_slot_ids.resize(wave.model_ids.size());
+    for (size_t i = 0; i < wave.model_ids.size(); ++i) {
+        const uint64_t skey = make_slot_key(local_layer_idx, wave.model_ids[i]);
+        auto it = lp.key_to_slot.find(skey);
+        if (it == lp.key_to_slot.end()) return false;
+        out_slot_ids[i] = it->second;
+    }
+
+    stats_.waves++;
+    return true;
+}
+
+} // namespace reasoner
+} // namespace opengp

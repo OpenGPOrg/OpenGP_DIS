@@ -28,6 +28,19 @@ enum class RopeTypeOverride {
     NEOX  // Split-half pairs (GGML_ROPE_TYPE_NEOX = 2)
 };
 
+enum class ExpertGatingFunc {
+    SOFTMAX        = 1, // Softmax over all E logits before top-k selection (Qwen2-MoE, Qwen3-MoE, Qwen3.5-MoE)
+    SIGMOID        = 2, // Sigmoid over all E logits before top-k selection
+    SOFTMAX_WEIGHT = 3  // Top-k over raw logits, then softmax over selected K weights
+};
+
+enum class MoEExecutionMode {
+    AUTO,      // Resident if full model fits; else GPU_CACHE (>= K slots/pool) or HOST_CPU
+    RESIDENT,  // Require full packed expert banks on active backend (Phase 1 behavior)
+    GPU_CACHE, // Keep fixed weights resident; bound routed experts in LRU slot pool
+    HOST_CPU   // Keep fixed weights resident; execute routed experts on CPU zero-copy mmap
+};
+
 // Contiguous slice of Transformer blocks owned by this engine instance [start, end)
 struct LayerRange {
     int start            = 0;  // Inclusive global layer index
@@ -53,6 +66,9 @@ struct ReasoningOptions {
     float            vram_utilization = 0.80f; // Fraction of free VRAM usable for resident weights + KV
     RopeTypeOverride rope_type        = RopeTypeOverride::AUTO;
     LayerRange       layers;                   // Subset of layers to load & execute (for modular/distributed nodes)
+    MoEExecutionMode moe_mode         = MoEExecutionMode::AUTO;
+    size_t           moe_cache_bytes  = 0;     // 0 = auto from remaining VRAM (GPU_CACHE only)
+    int              moe_cache_slots  = 0;     // 0 = auto; >0 forces exact slot cap per layout pool
     bool             verbose          = true;
 };
 
@@ -83,7 +99,19 @@ struct ModelConfig {
     int32_t full_attention_interval = 0;
     int32_t nextn_predict_layers    = 0;
 
+    // Mixture-of-Experts (MoE) parameters (0 if pure Dense FFN model)
+    int32_t          n_experts            = 0;
+    int32_t          n_experts_used       = 0;
+    int32_t          d_ff_expert          = 0;
+    int32_t          d_ff_shared_expert   = 0;
+    int32_t          n_expert_shared      = 0;
+    int32_t          n_expert_groups      = 0;
+    float            expert_weights_scale = 1.0f;
+    bool             expert_weights_norm  = false;
+    ExpertGatingFunc expert_gating_func   = ExpertGatingFunc::SOFTMAX;
+
     bool is_hybrid_ssm() const { return ssm_state_size > 0 && ssm_inner_size > 0; }
+    bool is_moe() const { return n_experts > 0; }
 
     bool load_from_gguf(const struct gguf_context * gctx, const ReasoningOptions & opts);
     void print_summary() const;

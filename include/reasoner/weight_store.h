@@ -20,16 +20,35 @@ enum class LayerKind {
     GATED_DELTANET_SSM
 };
 
-// Tensor descriptors for a single Transformer / Hybrid SSM block (blk.<l>.*)
-struct LayerWeights {
-    LayerKind kind = LayerKind::STANDARD_ATTENTION;
+enum class FFNKind {
+    DENSE_SWIGLU,
+    SPARSE_MOE
+};
 
-    // Shared layer norms & SwiGLU FFN weights
+// Tensor descriptors for a single Transformer / Hybrid SSM / MoE block (blk.<l>.*)
+struct LayerWeights {
+    LayerKind kind     = LayerKind::STANDARD_ATTENTION;
+    FFNKind   ffn_kind = FFNKind::DENSE_SWIGLU;
+
+    // Shared layer norms & Dense SwiGLU FFN weights (used when ffn_kind == DENSE_SWIGLU)
     struct ggml_tensor * attn_norm = nullptr; // blk.l.attn_norm.weight
     struct ggml_tensor * ffn_norm  = nullptr; // blk.l.ffn_norm.weight (or post_attention_norm.weight)
     struct ggml_tensor * w_gate    = nullptr; // blk.l.ffn_gate.weight
     struct ggml_tensor * w_up      = nullptr; // blk.l.ffn_up.weight
     struct ggml_tensor * w_down    = nullptr; // blk.l.ffn_down.weight
+
+    // Routed MoE FFN weights (used when ffn_kind == SPARSE_MOE)
+    struct ggml_tensor * ffn_gate_inp   = nullptr; // blk.l.ffn_gate_inp.weight   [d_model, E]
+    struct ggml_tensor * ffn_gate_inp_b = nullptr; // blk.l.ffn_gate_inp.bias     [E] (optional)
+    struct ggml_tensor * ffn_gate_exps  = nullptr; // blk.l.ffn_gate_exps.weight  [d_model, d_ff_exp, E]
+    struct ggml_tensor * ffn_up_exps    = nullptr; // blk.l.ffn_up_exps.weight    [d_model, d_ff_exp, E]
+    struct ggml_tensor * ffn_down_exps  = nullptr; // blk.l.ffn_down_exps.weight  [d_ff_exp, d_model, E]
+
+    // Optional Shared Expert FFN weights (e.g. Qwen2-MoE, Qwen3.5-MoE)
+    struct ggml_tensor * ffn_gate_inp_shexp = nullptr; // blk.l.ffn_gate_inp_shexp.weight [d_model]
+    struct ggml_tensor * ffn_gate_shexp     = nullptr; // blk.l.ffn_gate_shexp.weight     [d_model, d_ff_shexp]
+    struct ggml_tensor * ffn_up_shexp       = nullptr; // blk.l.ffn_up_shexp.weight       [d_model, d_ff_shexp]
+    struct ggml_tensor * ffn_down_shexp     = nullptr; // blk.l.ffn_down_shexp.weight     [d_ff_shexp, d_model]
 
     // Standard / Gated Attention weights
     struct ggml_tensor * wq          = nullptr; // blk.l.attn_q.weight
@@ -54,8 +73,15 @@ struct LayerWeights {
     struct ggml_tensor * ssm_norm    = nullptr; // blk.l.ssm_norm.weight
     struct ggml_tensor * ssm_out     = nullptr; // blk.l.ssm_out.weight
 
-    size_t total_bytes     = 0;
+    size_t fixed_bytes     = 0; // Norms + Attention/SSM + Router + Shared Expert
+    size_t expert_bytes    = 0; // Packed routed expert matrices (gate_exps + up_exps + down_exps)
+    size_t total_bytes     = 0; // fixed_bytes + expert_bytes
     bool   is_gpu_resident = false;
+    bool   experts_on_gpu  = false; // False when routed experts stay in host mmap (Phase 2 constrained MoE)
+
+    bool has_shared_expert() const {
+        return ffn_gate_shexp != nullptr && ffn_up_shexp != nullptr && ffn_down_shexp != nullptr;
+    }
 };
 
 // Zero-copy mmap GGUF weight loader with hybrid GPU resident + single-layer streaming
@@ -79,7 +105,8 @@ public:
               const LayerRange &    range,
               ggml_backend_t        backend,
               bool                  is_gpu,
-              size_t                available_vram_bytes);
+              size_t                available_vram_bytes,
+              MoEExecutionMode      moe_mode = MoEExecutionMode::AUTO);
 
     // Returns layer weights ready for compute on `backend` (local_layer_idx in [0 .. get_n_local_layers() - 1])
     const LayerWeights & prepare_layer(int local_layer_idx);
@@ -97,7 +124,13 @@ public:
     int    get_n_streamed_layers() const { return n_streamed_layers_; }
     size_t get_max_layer_bytes() const { return max_layer_bytes_; }
     size_t get_total_weight_bytes() const { return total_weight_bytes_; }
+    size_t get_total_fixed_bytes() const { return total_fixed_bytes_; }
+    size_t get_total_expert_bytes() const { return total_expert_bytes_; }
     size_t get_vram_used_bytes() const { return vram_used_bytes_; }
+    size_t get_remaining_vram_budget() const { return remaining_vram_budget_; }
+    bool   has_constrained_moe_layers() const { return has_constrained_moe_layers_; }
+    const std::vector<LayerWeights> & get_host_layers() const { return host_layers_; }
+    const LayerWeights &              get_host_layer(int local_layer_idx) const { return host_layers_[local_layer_idx]; }
 
 private:
     void cleanup();
@@ -139,9 +172,13 @@ private:
 
     int    n_resident_layers_  = 0;
     int    n_streamed_layers_  = 0;
-    size_t max_layer_bytes_    = 0;
-    size_t total_weight_bytes_ = 0;
-    size_t vram_used_bytes_    = 0;
+    size_t max_layer_bytes_            = 0;
+    size_t total_weight_bytes_         = 0;
+    size_t total_fixed_bytes_          = 0;
+    size_t total_expert_bytes_         = 0;
+    size_t vram_used_bytes_            = 0;
+    size_t remaining_vram_budget_      = 0;
+    bool   has_constrained_moe_layers_ = false;
 };
 
 } // namespace reasoner
