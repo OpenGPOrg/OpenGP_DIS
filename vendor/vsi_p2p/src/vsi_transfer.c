@@ -16,6 +16,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+/* macOS lacks ppoll(); emulate with poll() (sigmask unused by callers). */
+static int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *ts, const void *sigmask) {
+    (void)sigmask;
+    int ms = -1;
+    if (ts) {
+        long long t = (long long)ts->tv_sec * 1000LL + (ts->tv_nsec + 999999L) / 1000000L;
+        ms = t > 0x7fffffffLL ? 0x7fffffff : (int)t;
+    }
+    return poll(fds, nfds, ms);
+}
+#endif
+
 #define MAX_SLOT_RETRIES   40
 #define MAX_RETX_PER_PASS  8
 #define RTO_SCAN_INTERVAL  2000
