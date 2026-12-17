@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
-import time
 from pathlib import Path
 
 from ..types import BackendSummary, BenchmarkConfig, RunResult
-from ..utils import cooldown_sleep, get_iteration_prompt, read_cpu_temp_c, summarize_runs
+from ..utils import (
+    cooldown_sleep,
+    get_iteration_prompt,
+    read_cpu_temp_c,
+    run_guarded_subprocess,
+    summarize_runs,
+)
 from .base import BenchmarkBackend
 
 _PREFILL_RE = re.compile(
@@ -42,13 +46,22 @@ class IkLlamaCppBackend(BenchmarkBackend):
             "-fa", "on",
         ]
         env = os.environ.copy()
+        mode_note = ""
         if config.device == "cpu":
             base_cmd.extend(["-ngl", "0"])
             if config.ik_rtr:
                 base_cmd.append("-rtr")
+                mode_note = ", rtr=on"
         else:
             ngl = config.gpu_layers if config.gpu_layers is not None else 999
             base_cmd.extend(["-ngl", str(ngl)])
+            if config.ik_moe_cache_mb > 0:
+                # ik_llama.cpp forbids combining --fit with --moe-cache-mib
+                base_cmd.extend(["-cmoe", "--moe-cache-mib", str(config.ik_moe_cache_mb)])
+                mode_note = f", cmoe+cache={config.ik_moe_cache_mb}MiB"
+            elif config.auto_fit and config.gpu_layers is None:
+                base_cmd.append("--fit")
+                mode_note = ", fit=on"
             if config.gpu_id is not None:
                 base_cmd.extend(["-mg", str(config.gpu_id)])
                 env["CUDA_VISIBLE_DEVICES"] = str(config.gpu_id)
@@ -58,19 +71,22 @@ class IkLlamaCppBackend(BenchmarkBackend):
         if config.threads > 0:
             base_cmd.extend(["-t", str(config.threads), "-tb", str(config.threads)])
 
-        rtr_note = ", rtr=on" if (config.device == "cpu" and config.ik_rtr) else ""
-        print(f"\n>>> Benchmarking ik_llama.cpp ({binary}, device={config.device}{rtr_note})")
+        print(f"\n>>> Benchmarking ik_llama.cpp ({binary}, device={config.device}{mode_note})")
         for w in range(config.warmup):
             print(f"  [Warmup {w + 1}/{config.warmup}] running...", flush=True)
-            subprocess.run(
+            res = run_guarded_subprocess(
                 base_cmd + ["-p", "Hello", "-n", "4"],
                 env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                timeout_s=config.run_timeout_s,
+                min_free_ram_mb=config.min_free_ram_mb,
+                max_swap_growth_mb=config.max_swap_growth_mb,
             )
+            if res.abort_reason or res.returncode != 0:
+                detail = res.abort_reason or f"Warmup failed (exit={res.returncode})"
+                print(f"  [Warmup {w + 1}/{config.warmup}] ABORTED: {detail}", flush=True)
+                if config.verbose and res.stdout:
+                    print(res.stdout[-1200:])
+                return BackendSummary(backend=self.name, status="error", reason=detail)
 
         runs: list[RunResult] = []
         for i in range(1, config.iterations + 1):
@@ -79,19 +95,20 @@ class IkLlamaCppBackend(BenchmarkBackend):
             print(f"  [Run {i}/{config.iterations}] ", end="", flush=True)
             iter_prompt = get_iteration_prompt(config, i)
             cmd = base_cmd + ["-p", iter_prompt, "-n", str(config.max_tokens)]
-            t0 = time.perf_counter()
-            proc = subprocess.run(
+            proc = run_guarded_subprocess(
                 cmd,
                 env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                timeout_s=config.run_timeout_s,
+                min_free_ram_mb=config.min_free_ram_mb,
+                max_swap_growth_mb=config.max_swap_growth_mb,
             )
-            wall_ms = (time.perf_counter() - t0) * 1000.0
+            wall_ms = proc.wall_ms
             output = proc.stdout or ""
             temp_c = read_cpu_temp_c()
+
+            if proc.abort_reason:
+                print(f"ABORTED ({proc.abort_reason})")
+                return BackendSummary(backend=self.name, status="error", reason=proc.abort_reason)
 
             pm = _PREFILL_RE.search(output)
             dm = _DECODE_RE.search(output)

@@ -73,6 +73,14 @@ class BenchmarkConfig:
     llama_cpp_bin: Path = Path()
     ik_llama_cpp_bin: Path = Path()
     ik_rtr: bool = False
+    ik_moe_cache_mb: int = 0
+    llama_n_cpu_moe: int | None = None
+    vram_util: float = 0.85
+    moe_mode: str = "auto"
+    auto_fit: bool = True
+    run_timeout_s: float = 180.0
+    min_free_ram_mb: int = 3072
+    max_swap_growth_mb: int = 1024
     mesh_llm_bin: Path = Path()
     mesh_port: int = 19337
     json_out: Path | None = None

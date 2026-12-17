@@ -13,7 +13,13 @@ from typing import Any
 from .backends import DEFAULT_BACKEND_ORDER, get_backend
 from .dataset import load_dataset_prompts
 from .types import BackendSummary, BenchmarkConfig
-from .utils import cooldown_sleep, detect_gpu_flavor, detect_hardware_info
+from .utils import (
+    cooldown_sleep,
+    detect_gpu_flavor,
+    detect_hardware_info,
+    read_gpu_vram_mb,
+    read_meminfo_mb,
+)
 
 BENCH_DIR = Path(__file__).resolve().parent
 SCRIPTS_DIR = BENCH_DIR.parent
@@ -47,6 +53,12 @@ def print_summary(
     print("                           INFERENCE BACKEND BENCHMARK SUMMARY")
     print("=" * width)
     print(f"CPU         : {hw_info['cpu_model']} ({hw_info['logical_cpus']} logical CPUs)")
+    if hw_info.get("host_ram_total_mb"):
+        print(
+            f"Host RAM    : {hw_info['host_ram_avail_mb']} / {hw_info['host_ram_total_mb']} MiB available"
+            f" (guard: min_free={config.min_free_ram_mb} MiB, max_swap_growth={config.max_swap_growth_mb} MiB, "
+            f"timeout={config.run_timeout_s:.0f}s)"
+        )
     if hw_info.get("gpus"):
         print(f"GPU(s)      : {'; '.join(hw_info['gpus'])}")
     print(f"Model       : {config.model}")
@@ -62,7 +74,8 @@ def print_summary(
         flavor = detect_gpu_flavor() if config.gpu_flavor == "auto" else config.gpu_flavor
         ngl = config.gpu_layers if config.gpu_layers is not None else 999
         device_desc += (
-            f" (flavor={flavor}, ngl={ngl}"
+            f" (flavor={flavor}, ngl={ngl}, vram_util={config.vram_util:.2f}, "
+            f"moe={config.moe_mode}, auto_fit={'on' if config.auto_fit else 'off'}"
             + (f", gpu_id={config.gpu_id}" if config.gpu_id is not None else "")
             + ")"
         )
@@ -217,6 +230,53 @@ def parse_args(argv: list[str] | None = None) -> BenchmarkConfig:
         action="store_true",
         help="Enable runtime repacking (-rtr) for ik_llama.cpp on CPU (higher speed, disables mmap / higher RAM)",
     )
+    parser.add_argument(
+        "--ik-moe-cache-mb",
+        type=int,
+        default=0,
+        help="Enable ik_llama.cpp VRAM MoE cache (-cmoe --moe-cache-mib N) on GPU (0 = use --fit instead)",
+    )
+    parser.add_argument(
+        "--llama-n-cpu-moe",
+        type=int,
+        default=None,
+        help="Override llama.cpp MoE CPU offload on GPU: >0 passes -ncmoe N, <0 passes -cmoe (default: use --fit)",
+    )
+    parser.add_argument(
+        "--vram-util",
+        type=float,
+        default=0.85,
+        help="Max fraction of free VRAM for OpenGP and mesh-llm --max-vram (default: 0.85)",
+    )
+    parser.add_argument(
+        "--moe-mode",
+        default="auto",
+        choices=["auto", "resident", "gpu-cache", "host-cpu"],
+        help="OpenGP MoE execution policy on GPU (default: auto)",
+    )
+    parser.add_argument(
+        "--no-auto-fit",
+        action="store_true",
+        help="Disable native --fit auto-offload on llama.cpp and ik_llama.cpp when --device gpu/auto",
+    )
+    parser.add_argument(
+        "--run-timeout",
+        type=float,
+        default=180.0,
+        help="Hard per-iteration timeout in seconds before killing a hung backend process group (default: 180; 0 = off)",
+    )
+    parser.add_argument(
+        "--min-free-ram-mb",
+        type=int,
+        default=3072,
+        help="VM safety guard: abort backend if host MemAvailable drops below this MiB floor (default: 3072; 0 = off)",
+    )
+    parser.add_argument(
+        "--max-swap-growth-mb",
+        type=int,
+        default=1024,
+        help="VM safety guard: abort backend if host swap grows by more than this MiB during a run (default: 1024; 0 = off)",
+    )
     parser.add_argument("--mesh-llm-bin", type=Path, default=DEFAULT_MESH_LLM_BIN, help="Path to mesh-llm")
     parser.add_argument("--mesh-port", type=int, default=19337, help="Port for local mesh-llm server")
     parser.add_argument(
@@ -255,6 +315,14 @@ def parse_args(argv: list[str] | None = None) -> BenchmarkConfig:
         llama_cpp_bin=ns.llama_cpp_bin,
         ik_llama_cpp_bin=ns.ik_llama_cpp_bin,
         ik_rtr=ns.ik_rtr,
+        ik_moe_cache_mb=ns.ik_moe_cache_mb,
+        llama_n_cpu_moe=ns.llama_n_cpu_moe,
+        vram_util=ns.vram_util,
+        moe_mode=ns.moe_mode,
+        auto_fit=not ns.no_auto_fit,
+        run_timeout_s=ns.run_timeout,
+        min_free_ram_mb=ns.min_free_ram_mb,
+        max_swap_growth_mb=ns.max_swap_growth_mb,
         mesh_llm_bin=ns.mesh_llm_bin,
         mesh_port=ns.mesh_port,
         json_out=ns.json_out,
@@ -296,6 +364,32 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     hw_info = detect_hardware_info()
+    mem = read_meminfo_mb()
+    if mem:
+        print(
+            f"[*] Host RAM: {mem['avail_mb']} / {mem['total_mb']} MiB available "
+            f"(swap used: {mem['swap_used_mb']} MiB) | "
+            f"Safety guards: min_free={config.min_free_ram_mb} MiB, "
+            f"max_swap_growth={config.max_swap_growth_mb} MiB, timeout={config.run_timeout_s:.0f}s",
+            flush=True,
+        )
+    if config.device != "cpu":
+        vram = read_gpu_vram_mb(config.gpu_id)
+        if vram is not None:
+            free_mib, total_mib = vram
+            pct_free = (100.0 * free_mib / total_mib) if total_mib > 0 else 0.0
+            print(
+                f"[*] GPU VRAM: {free_mib} / {total_mib} MiB free ({pct_free:.1f}%)",
+                flush=True,
+            )
+            if pct_free < 70.0:
+                print(
+                    "[!] WARNING: Less than 70% GPU VRAM is free — another process may be using the GPU "
+                    "(benchmark results could be skewed or OOM).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
     summaries: list[BackendSummary] = []
     ran_any = False
 
@@ -343,6 +437,14 @@ def main(argv: list[str] | None = None) -> int:
                 "kv_precision": config.kv_precision,
                 "allow_prefix_cache": config.allow_prefix_cache,
                 "ik_rtr": config.ik_rtr,
+                "ik_moe_cache_mb": config.ik_moe_cache_mb,
+                "llama_n_cpu_moe": config.llama_n_cpu_moe,
+                "vram_util": config.vram_util,
+                "moe_mode": config.moe_mode,
+                "auto_fit": config.auto_fit,
+                "run_timeout_s": config.run_timeout_s,
+                "min_free_ram_mb": config.min_free_ram_mb,
+                "max_swap_growth_mb": config.max_swap_growth_mb,
                 "iter_cooldown": config.iter_cooldown,
                 "backend_cooldown": config.backend_cooldown,
                 "max_cpu_temp": config.max_cpu_temp,

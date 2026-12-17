@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
-import time
 from pathlib import Path
 
 from ..types import BackendSummary, BenchmarkConfig, RunResult
-from ..utils import cooldown_sleep, get_iteration_prompt, read_cpu_temp_c, summarize_runs
+from ..utils import (
+    cooldown_sleep,
+    get_iteration_prompt,
+    read_cpu_temp_c,
+    run_guarded_subprocess,
+    summarize_runs,
+)
 from .base import BenchmarkBackend
 
 _PREFILL_RE = re.compile(
@@ -44,11 +48,22 @@ class LlamaCppBackend(BenchmarkBackend):
             "--single-turn",
         ]
         env = os.environ.copy()
+        fit_note = ""
         if config.device == "cpu":
             base_cmd.extend(["-ngl", "0", "--device", "none"])
         else:
             ngl = config.gpu_layers if config.gpu_layers is not None else 999
             base_cmd.extend(["-ngl", str(ngl)])
+            if config.llama_n_cpu_moe is not None:
+                if config.llama_n_cpu_moe < 0:
+                    base_cmd.append("-cmoe")
+                    fit_note = ", cmoe=all"
+                elif config.llama_n_cpu_moe > 0:
+                    base_cmd.extend(["-ncmoe", str(config.llama_n_cpu_moe)])
+                    fit_note = f", ncmoe={config.llama_n_cpu_moe}"
+            elif config.auto_fit and config.gpu_layers is None:
+                base_cmd.extend(["--fit", "on", "--fit-target", "1024"])
+                fit_note = ", fit=on(1024MiB)"
             if config.gpu_id is not None:
                 base_cmd.extend(["-mg", str(config.gpu_id)])
                 env["CUDA_VISIBLE_DEVICES"] = str(config.gpu_id)
@@ -58,16 +73,22 @@ class LlamaCppBackend(BenchmarkBackend):
         if config.threads > 0:
             base_cmd.extend(["-t", str(config.threads), "-tb", str(config.threads)])
 
-        print(f"\n>>> Benchmarking llama.cpp ({binary}, device={config.device})")
+        print(f"\n>>> Benchmarking llama.cpp ({binary}, device={config.device}{fit_note})")
         for w in range(config.warmup):
             print(f"  [Warmup {w + 1}/{config.warmup}] running...", flush=True)
-            subprocess.run(
+            res = run_guarded_subprocess(
                 base_cmd + ["-p", "Hello", "-n", "4"],
                 env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
+                timeout_s=config.run_timeout_s,
+                min_free_ram_mb=config.min_free_ram_mb,
+                max_swap_growth_mb=config.max_swap_growth_mb,
             )
+            if res.abort_reason or res.returncode != 0:
+                detail = res.abort_reason or f"Warmup failed (exit={res.returncode})"
+                print(f"  [Warmup {w + 1}/{config.warmup}] ABORTED: {detail}", flush=True)
+                if config.verbose and res.stdout:
+                    print(res.stdout[-1200:])
+                return BackendSummary(backend=self.name, status="error", reason=detail)
 
         runs: list[RunResult] = []
         for i in range(1, config.iterations + 1):
@@ -76,14 +97,20 @@ class LlamaCppBackend(BenchmarkBackend):
             print(f"  [Run {i}/{config.iterations}] ", end="", flush=True)
             iter_prompt = get_iteration_prompt(config, i)
             cmd = base_cmd + ["-p", iter_prompt, "-n", str(config.max_tokens)]
-            t0 = time.perf_counter()
-            proc = subprocess.run(
-                cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
+            proc = run_guarded_subprocess(
+                cmd,
+                env=env,
+                timeout_s=config.run_timeout_s,
+                min_free_ram_mb=config.min_free_ram_mb,
+                max_swap_growth_mb=config.max_swap_growth_mb,
             )
-            wall_ms = (time.perf_counter() - t0) * 1000.0
+            wall_ms = proc.wall_ms
             output = proc.stdout or ""
             temp_c = read_cpu_temp_c()
+
+            if proc.abort_reason:
+                print(f"ABORTED ({proc.abort_reason})")
+                return BackendSummary(backend=self.name, status="error", reason=proc.abort_reason)
 
             pm = _PREFILL_RE.search(output)
             dm = _DECODE_RE.search(output)

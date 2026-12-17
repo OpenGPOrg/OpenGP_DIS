@@ -12,7 +12,16 @@ from pathlib import Path
 from typing import Any
 
 from ..types import BackendSummary, BenchmarkConfig, RunResult
-from ..utils import cooldown_sleep, get_iteration_prompt, read_cpu_temp_c, resolve_mesh_flavor, summarize_runs
+from ..utils import (
+    HostMemoryWatchdog,
+    cooldown_sleep,
+    get_iteration_prompt,
+    read_cpu_temp_c,
+    read_gpu_vram_mb,
+    read_meminfo_mb,
+    resolve_mesh_flavor,
+    summarize_runs,
+)
 from .base import BenchmarkBackend
 
 
@@ -166,6 +175,17 @@ class MeshLlmBackend(BenchmarkBackend):
                 reason=f"Binary not found: {binary}",
             )
 
+        mem_before = read_meminfo_mb()
+        if mem_before and config.min_free_ram_mb > 0 and mem_before["avail_mb"] < config.min_free_ram_mb:
+            return BackendSummary(
+                backend=self.name,
+                status="error",
+                reason=(
+                    f"Pre-launch RAM safety guard: MemAvailable={mem_before['avail_mb']} MiB "
+                    f"< floor {config.min_free_ram_mb} MiB"
+                ),
+            )
+
         abs_model = Path(config.model).resolve()
         flavor = resolve_mesh_flavor(config)
         cmd = [
@@ -174,9 +194,20 @@ class MeshLlmBackend(BenchmarkBackend):
             "--local-model-only",
             "--gguf", str(abs_model),
             "--port", str(config.mesh_port),
+            "--ctx-size", str(config.ctx_size),
+            "--parallel", "1",
         ]
         if flavor:
             cmd.extend(["--llama-flavor", flavor])
+
+        vram_note = ""
+        if config.device != "cpu":
+            vram = read_gpu_vram_mb(config.gpu_id)
+            if vram is not None:
+                free_mib, _ = vram
+                max_vram_gb = max(1.0, (free_mib / 1024.0) * config.vram_util)
+                cmd.extend(["--max-vram", f"{max_vram_gb:.2f}"])
+                vram_note = f", max_vram={max_vram_gb:.2f}GB"
 
         env = os.environ.copy()
         if config.gpu_id is not None and config.device != "cpu":
@@ -184,7 +215,10 @@ class MeshLlmBackend(BenchmarkBackend):
             env["HIP_VISIBLE_DEVICES"] = str(config.gpu_id)
 
         flavor_label = flavor or "auto"
-        print(f"\n>>> Benchmarking mesh-llm ({binary} --local-model-only --llama-flavor {flavor_label})")
+        print(
+            f"\n>>> Benchmarking mesh-llm ({binary} --local-model-only --llama-flavor {flavor_label}, "
+            f"ctx={config.ctx_size}, parallel=1{vram_note})"
+        )
         print(f"  [*] Starting local server on 127.0.0.1:{config.mesh_port}...", flush=True)
 
         log_path = Path(f"/tmp/mesh_llm_bench_{os.getpid()}.log")
@@ -197,10 +231,20 @@ class MeshLlmBackend(BenchmarkBackend):
             text=True,
             start_new_session=True,
         )
+        watchdog = HostMemoryWatchdog(
+            proc,
+            min_free_ram_mb=config.min_free_ram_mb,
+            max_swap_growth_mb=config.max_swap_growth_mb,
+        )
+        watchdog.start()
+        req_timeout = config.run_timeout_s if config.run_timeout_s > 0 else 300.0
+        ready_timeout = max(120.0, req_timeout)
 
         try:
-            model_id = _wait_for_http_model("127.0.0.1", config.mesh_port, timeout_s=120.0, proc=proc)
+            model_id = _wait_for_http_model("127.0.0.1", config.mesh_port, timeout_s=ready_timeout, proc=proc)
             if not model_id:
+                if watchdog.abort_reason:
+                    return BackendSummary(backend=self.name, status="error", reason=watchdog.abort_reason)
                 log_fh.flush()
                 tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
                 return BackendSummary(
@@ -213,20 +257,42 @@ class MeshLlmBackend(BenchmarkBackend):
             for w in range(config.warmup):
                 print(f"  [Warmup {w + 1}/{config.warmup}] running...", flush=True)
                 try:
-                    _stream_chat_completion("127.0.0.1", config.mesh_port, model_id, "Hello", 4)
+                    _stream_chat_completion(
+                        "127.0.0.1", config.mesh_port, model_id, "Hello", 4, timeout_s=req_timeout
+                    )
                 except Exception as exc:
-                    print(f"    warmup warning: {exc}")
+                    reason = watchdog.abort_reason or f"Warmup failed: {exc}"
+                    print(f"  [Warmup {w + 1}/{config.warmup}] ABORTED: {reason}", flush=True)
+                    return BackendSummary(backend=self.name, status="error", reason=reason)
+                if watchdog.abort_reason:
+                    print(f"  [Warmup {w + 1}/{config.warmup}] ABORTED: {watchdog.abort_reason}", flush=True)
+                    return BackendSummary(backend=self.name, status="error", reason=watchdog.abort_reason)
 
             runs: list[RunResult] = []
             for i in range(1, config.iterations + 1):
+                if watchdog.abort_reason:
+                    print(f"  [Run {i}/{config.iterations}] ABORTED ({watchdog.abort_reason})")
+                    return BackendSummary(backend=self.name, status="error", reason=watchdog.abort_reason)
+                if proc.poll() is not None:
+                    reason = watchdog.abort_reason or f"mesh-llm server exited unexpectedly (exit={proc.returncode})"
+                    print(f"  [Run {i}/{config.iterations}] ABORTED ({reason})")
+                    return BackendSummary(backend=self.name, status="error", reason=reason)
                 if i > 1 and config.iter_cooldown > 0:
                     cooldown_sleep(config.iter_cooldown, f"{self.name} iter {i}", max_cpu_temp=config.max_cpu_temp)
                 print(f"  [Run {i}/{config.iterations}] ", end="", flush=True)
                 iter_prompt = get_iteration_prompt(config, i)
                 try:
                     res = _stream_chat_completion(
-                        "127.0.0.1", config.mesh_port, model_id, iter_prompt, config.max_tokens
+                        "127.0.0.1",
+                        config.mesh_port,
+                        model_id,
+                        iter_prompt,
+                        config.max_tokens,
+                        timeout_s=req_timeout,
                     )
+                    if watchdog.abort_reason:
+                        print(f"ABORTED ({watchdog.abort_reason})")
+                        return BackendSummary(backend=self.name, status="error", reason=watchdog.abort_reason)
                     res.iteration = i
                     temp_str = f" | {res.cpu_temp_c:.0f}C" if res.cpu_temp_c is not None else ""
                     print(
@@ -236,10 +302,14 @@ class MeshLlmBackend(BenchmarkBackend):
                     )
                     runs.append(res)
                 except Exception as exc:
+                    if watchdog.abort_reason:
+                        print(f"ABORTED ({watchdog.abort_reason})")
+                        return BackendSummary(backend=self.name, status="error", reason=watchdog.abort_reason)
                     print(f"FAILED ({exc})")
 
             return summarize_runs(self.name, runs)
         finally:
+            watchdog.stop()
             if proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
