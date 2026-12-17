@@ -70,18 +70,20 @@ struct PreMoEExternalIO {
     struct ggml_tensor * pos_ids    = nullptr; // [n_tokens] (I32) external GPU view
     struct ggml_tensor * kv_row_idx = nullptr; // [n_tokens] (I64) external GPU view (when use_set_rows)
     struct ggml_tensor * kq_mask    = nullptr; // [n_kv_read, n_tokens] (F16 or F32) external GPU view
-    struct ggml_tensor * H_base_dst = nullptr; // [d_model, n_tokens] (F32) persistent GPU dst
+    struct ggml_tensor * H_base_dst = nullptr; // [d_model, n_tokens] (F32) persistent GPU dst (H_mid+sh_out, or cur_mlp for dual-branch MoE)
+    struct ggml_tensor * H_mid_dst  = nullptr; // [d_model, n_tokens] (F32) optional persistent GPU dst (residual H_mid for dual-branch MoE)
     struct ggml_tensor * ffn_in_dst = nullptr; // [d_model, n_tokens] (F32) persistent GPU dst
     struct ggml_tensor * w_dst      = nullptr; // [1, K, n_tokens] (F32) persistent GPU dst
 };
 
-// Phase 2 split Stage 1: Attention/SSM + KV/SSM update + FFN RMSNorm + MoE Router + Optional Shared Expert
+// Phase 2 split Stage 1: Attention/SSM + KV/SSM update + FFN RMSNorm + MoE Router + Optional Shared/Parallel MLP
 struct PreMoEGraphIO {
     struct ggml_tensor * H_in            = nullptr; // [d_model, n_tokens] (F32, null if ext->H_in)
     struct ggml_tensor * pos_ids         = nullptr; // [n_tokens] (I32, null if SSM or ext->pos_ids)
     struct ggml_tensor * kv_row_idx      = nullptr; // [n_tokens] (I64, null if !use_set_rows or ext->kv_row_idx)
     struct ggml_tensor * kq_mask         = nullptr; // [n_kv_read, n_tokens] (F16/F32, null if unmasked or ext->kq_mask)
     struct ggml_tensor * H_base          = nullptr; // [d_model, n_tokens] (F32, null if ext->H_base_dst)
+    struct ggml_tensor * H_mid           = nullptr; // [d_model, n_tokens] (F32, populated only for dual-branch MoE when !ext->H_mid_dst)
     struct ggml_tensor * ffn_in          = nullptr; // [d_model, n_tokens] (F32, null if ext->ffn_in_dst)
     struct ggml_tensor * selected_ids    = nullptr; // [K, n_tokens] (I32, contiguous non-view output)
     struct ggml_tensor * routing_weights = nullptr; // [1, K, n_tokens] (F32, null if ext->w_dst)
@@ -102,10 +104,14 @@ PreMoEGraphIO build_layer_pre_moe_graph(struct ggml_context *      ctx,
 
 // Optional persistent device tensors for zero-bounce Stage 2 routed-expert GPU execution
 struct RoutedExpertsExternalIO {
-    struct ggml_tensor * ffn_in    = nullptr; // [d_model, n_tokens] (F32) external GPU view
-    struct ggml_tensor * weights   = nullptr; // [1, k_len, n_tokens] (F32) external GPU view
-    struct ggml_tensor * H_base    = nullptr; // [d_model, n_tokens] (F32) external GPU view (adds residual on GPU)
-    struct ggml_tensor * H_out_dst = nullptr; // [d_model, n_tokens] (F32) persistent GPU dst (next layer H_in)
+    struct ggml_tensor *       ffn_in          = nullptr; // [d_model, n_tokens] (F32) external GPU view
+    struct ggml_tensor *       weights         = nullptr; // [1, k_len, n_tokens] (F32) external GPU view
+    struct ggml_tensor *       H_base          = nullptr; // [d_model, n_tokens] (F32) external GPU view (H_mid+sh_out, or cur_mlp for dual-branch)
+    struct ggml_tensor *       H_mid           = nullptr; // [d_model, n_tokens] (F32) optional GPU residual H_mid (dual-branch Gemma 4 MoE)
+    const struct ggml_tensor * ffn_post_norm_2 = nullptr; // [d_model] optional post-MoE norm (Gemma 4 MoE)
+    const struct ggml_tensor * ffn_post_norm   = nullptr; // [d_model] optional combined post-FFN norm (Gemma 4 MoE)
+    const struct ggml_tensor * layer_out_scale = nullptr; // [1] optional layer output scalar (Gemma 4)
+    struct ggml_tensor *       H_out_dst       = nullptr; // [d_model, n_tokens] (F32) persistent GPU dst (next layer H_in)
 };
 
 // Phase 2 split Stage 2: Stateless indexed routed-expert SwiGLU + canonical reduction

@@ -58,18 +58,25 @@ struct MoERouteTensors {
     struct ggml_tensor * weights          = nullptr; // [1, K, n_tokens] (F32)
 };
 
-// Shared MoE router: logits -> gating -> top-k -> gather -> optional renorm & scale
+// Shared MoE router: logits -> gating -> top-k -> gather -> optional renorm, global scale, & per-expert scale
 MoERouteTensors build_moe_router(struct ggml_context * ctx,
                                  struct ggml_cgraph *  graph,
                                  const ModelConfig &   cfg,
                                  const LayerWeights &  w,
-                                 struct ggml_tensor *  ffn_in,
+                                 struct ggml_tensor *  router_in,
                                  int                   n_tokens) {
     const int64_t E = cfg.n_experts;
     const int64_t K = cfg.n_experts_used;
 
     // 1. Router logits [E, n_tokens]
-    struct ggml_tensor * logits = linear_proj(ctx, ffn_in, w.ffn_gate_inp, w.ffn_gate_inp_b);
+    // Gemma 4 MoE router operates on weightless RMSNorm(H_mid) * (1/sqrt(d_model)) * ffn_gate_inp.scale
+    struct ggml_tensor * r_in = router_in;
+    if (w.ffn_gate_inp_s) {
+        r_in = ggml_rms_norm(ctx, r_in, cfg.rms_norm_eps);
+        r_in = ggml_scale(ctx, r_in, 1.0f / std::sqrt(static_cast<float>(cfg.d_model)));
+        r_in = ggml_mul(ctx, r_in, const_cast<struct ggml_tensor *>(w.ffn_gate_inp_s));
+    }
+    struct ggml_tensor * logits = linear_proj(ctx, r_in, w.ffn_gate_inp, w.ffn_gate_inp_b);
 
     // 2. Gating function
     struct ggml_tensor * probs = nullptr;
@@ -111,6 +118,17 @@ MoERouteTensors build_moe_router(struct ggml_context * ctx,
         weights = ggml_scale(ctx, weights, cfg.expert_weights_scale);
     }
 
+    // Optional per-expert scalar (Gemma 4 blk.l.ffn_down_exps.scale [E]): mathematically equivalent
+    // to scaling down_exps[e] output and commutes cleanly across GPU_CACHE slot remapping.
+    if (w.ffn_down_exps_s) {
+        struct ggml_tensor * scale_2d = ggml_reshape_2d(
+            ctx, const_cast<struct ggml_tensor *>(w.ffn_down_exps_s), 1, E);
+        struct ggml_tensor * ids_flat = ggml_cont_1d(ctx, selected_experts, K * n_tokens);
+        struct ggml_tensor * exp_s    = ggml_get_rows(ctx, scale_2d, ids_flat); // [1, K * n_tokens]
+        exp_s   = ggml_reshape_3d(ctx, exp_s, 1, K, n_tokens);
+        weights = ggml_mul(ctx, weights, exp_s);
+    }
+
     // Expand weights early so backend topk_moe fusion patterns can match cleanly
     ggml_build_forward_expand(graph, weights);
 
@@ -120,18 +138,20 @@ MoERouteTensors build_moe_router(struct ggml_context * ctx,
     return r;
 }
 
-// Shared indexed routed-expert SwiGLU + weighted canonical reduction over [k_len, n_tokens]
+// Shared indexed routed-expert SwiGLU/GeGLU + weighted canonical reduction over [k_len, n_tokens]
 // Supports both fused gate_up_exps ([d_model, 2*F_exp, N]) and separate gate_exps + up_exps.
 struct ggml_tensor * build_routed_experts_core(struct ggml_context *  ctx,
                                                struct ggml_cgraph *   graph,
-                                               int64_t                d_model,
+                                               const ModelConfig &    cfg,
                                                const ExpertBankView & banks,
                                                struct ggml_tensor *   ffn_in,
                                                struct ggml_tensor *   expert_ids,
                                                struct ggml_tensor *   weights,
                                                int64_t                k_len,
                                                int                    n_tokens,
-                                               bool                   use_swiglu) {
+                                               bool                   use_fused_glu) {
+    const int64_t d_model = cfg.d_model;
+    const bool    is_geglu = (cfg.ffn_activation == FFNActivation::GEGLU);
     struct ggml_tensor * cur_3d = ggml_reshape_3d(ctx, ffn_in, d_model, 1, n_tokens);
     struct ggml_tensor * act    = nullptr;
 
@@ -139,8 +159,8 @@ struct ggml_tensor * build_routed_experts_core(struct ggml_context *  ctx,
         struct ggml_tensor * gate_up = ggml_mul_mat_id(
             ctx, const_cast<struct ggml_tensor *>(banks.gate_up), cur_3d, expert_ids);
         ggml_build_forward_expand(graph, gate_up);
-        if (use_swiglu) {
-            act = ggml_swiglu(ctx, gate_up);
+        if (use_fused_glu) {
+            act = is_geglu ? ggml_geglu(ctx, gate_up) : ggml_swiglu(ctx, gate_up);
         } else {
             const int64_t f_exp = gate_up->ne[0] / 2;
             struct ggml_tensor * gate = ggml_cont(ctx, ggml_view_3d(
@@ -149,7 +169,9 @@ struct ggml_tensor * build_routed_experts_core(struct ggml_context *  ctx,
             struct ggml_tensor * up   = ggml_cont(ctx, ggml_view_3d(
                 ctx, gate_up, f_exp, gate_up->ne[1], gate_up->ne[2],
                 gate_up->nb[1], gate_up->nb[2], static_cast<size_t>(f_exp) * gate_up->nb[0]));
-            act = ggml_mul(ctx, ggml_silu(ctx, gate), up);
+            act = is_geglu
+                      ? ggml_mul(ctx, ggml_gelu(ctx, gate), up)
+                      : ggml_mul(ctx, ggml_silu(ctx, gate), up);
         }
     } else {
         struct ggml_tensor * up   = ggml_mul_mat_id(ctx, const_cast<struct ggml_tensor *>(banks.up),   cur_3d, expert_ids);
@@ -157,9 +179,15 @@ struct ggml_tensor * build_routed_experts_core(struct ggml_context *  ctx,
         ggml_build_forward_expand(graph, up);
         ggml_build_forward_expand(graph, gate);
 
-        act = use_swiglu
-                  ? ggml_swiglu_split(ctx, gate, up)
-                  : ggml_mul(ctx, ggml_silu(ctx, gate), up);
+        if (is_geglu) {
+            act = use_fused_glu
+                      ? ggml_geglu_split(ctx, gate, up)
+                      : ggml_mul(ctx, ggml_gelu(ctx, gate), up);
+        } else {
+            act = use_fused_glu
+                      ? ggml_swiglu_split(ctx, gate, up)
+                      : ggml_mul(ctx, ggml_silu(ctx, gate), up);
+        }
     }
 
     struct ggml_tensor * experts = ggml_mul_mat_id(
@@ -215,15 +243,16 @@ struct ggml_tensor * build_shared_expert(struct ggml_context * ctx,
 }
 
 // Sparse MoE FFN + optional (gated) Shared Expert on already-normalized input `ffn_in`
-// Exact numerical parity with llama.cpp build_moe_ffn() + Qwen2-MoE / Qwen3.5-MoE shared expert branch.
+// Exact numerical parity with llama.cpp build_moe_ffn() + Qwen2-MoE / Qwen3.5-MoE / Gemma 4 MoE.
 struct ggml_tensor * build_moe_ffn(struct ggml_context * ctx,
                                    struct ggml_cgraph *  graph,
                                    const ModelConfig &   cfg,
                                    const LayerWeights &  w,
                                    struct ggml_tensor *  ffn_in,
+                                   struct ggml_tensor *  router_in,
                                    int                   n_tokens,
                                    bool                  use_swiglu) {
-    MoERouteTensors route = build_moe_router(ctx, graph, cfg, w, ffn_in, n_tokens);
+    MoERouteTensors route = build_moe_router(ctx, graph, cfg, w, router_in, n_tokens);
     ExpertBankView banks;
     banks.gate_up = w.ffn_gate_up_exps;
     banks.gate    = w.ffn_gate_exps;
@@ -231,7 +260,7 @@ struct ggml_tensor * build_moe_ffn(struct ggml_context * ctx,
     banks.down    = w.ffn_down_exps;
 
     struct ggml_tensor * moe_out = build_routed_experts_core(
-        ctx, graph, cfg.d_model,
+        ctx, graph, cfg,
         banks,
         ffn_in, route.selected_experts, route.weights,
         cfg.n_experts_used, n_tokens, use_swiglu);
@@ -240,7 +269,7 @@ struct ggml_tensor * build_moe_ffn(struct ggml_context * ctx,
     return sh_out ? ggml_add(ctx, moe_out, sh_out) : moe_out;
 }
 
-// Unified Post-Attention/Post-SSM RMSNorm + (Dense or Sparse MoE) FFN + optional Post-FFN Norm + Residual 2 + Layer Scale
+// Unified Post-Attention/Post-SSM RMSNorm + (Dense, Sparse MoE, or Dual-Branch Gemma 4 MoE) FFN + Residual 2 + Layer Scale
 struct ggml_tensor * build_ffn_residual(struct ggml_context * ctx,
                                         struct ggml_cgraph *  graph,
                                         const ModelConfig &   cfg,
@@ -248,10 +277,33 @@ struct ggml_tensor * build_ffn_residual(struct ggml_context * ctx,
                                         struct ggml_tensor *  H_mid,
                                         int                   n_tokens,
                                         bool                  use_swiglu) {
-    struct ggml_tensor * ffn_in  = rms_norm_weighted(ctx, H_mid, w.ffn_norm, cfg.rms_norm_eps);
-    struct ggml_tensor * ffn_out = (w.ffn_kind == FFNKind::SPARSE_MOE)
-                                       ? build_moe_ffn(ctx, graph, cfg, w, ffn_in, n_tokens, use_swiglu)
-                                       : build_dense_ffn(ctx, graph, cfg, w, ffn_in, use_swiglu);
+    struct ggml_tensor * ffn_out = nullptr;
+    if (w.has_dual_branch_moe()) {
+        // Gemma 4 Tier 2 MoE (26B-A4B): parallel dense MLP branch + routed MoE branch
+        struct ggml_tensor * mlp_in  = rms_norm_weighted(ctx, H_mid, w.ffn_norm, cfg.rms_norm_eps);
+        struct ggml_tensor * cur_mlp = build_dense_ffn(ctx, graph, cfg, w, mlp_in, use_swiglu);
+        if (w.ffn_post_norm_1) {
+            cur_mlp = rms_norm_weighted(ctx, cur_mlp, w.ffn_post_norm_1, cfg.rms_norm_eps);
+        }
+
+        struct ggml_tensor * moe_in    = w.ffn_pre_norm_2
+                                             ? rms_norm_weighted(ctx, H_mid, w.ffn_pre_norm_2, cfg.rms_norm_eps)
+                                             : mlp_in;
+        struct ggml_tensor * router_in = w.ffn_gate_inp_s ? H_mid : moe_in;
+        struct ggml_tensor * cur_moe   = build_moe_ffn(ctx, graph, cfg, w, moe_in, router_in, n_tokens, use_swiglu);
+        if (w.ffn_post_norm_2) {
+            cur_moe = rms_norm_weighted(ctx, cur_moe, w.ffn_post_norm_2, cfg.rms_norm_eps);
+        }
+        ffn_out = ggml_add(ctx, cur_mlp, cur_moe);
+    } else {
+        struct ggml_tensor * ffn_in = rms_norm_weighted(ctx, H_mid, w.ffn_norm, cfg.rms_norm_eps);
+        if (w.ffn_kind == FFNKind::SPARSE_MOE) {
+            struct ggml_tensor * router_in = w.ffn_gate_inp_s ? H_mid : ffn_in;
+            ffn_out = build_moe_ffn(ctx, graph, cfg, w, ffn_in, router_in, n_tokens, use_swiglu);
+        } else {
+            ffn_out = build_dense_ffn(ctx, graph, cfg, w, ffn_in, use_swiglu);
+        }
+    }
     if (w.ffn_post_norm) {
         ffn_out = rms_norm_weighted(ctx, ffn_out, w.ffn_post_norm, cfg.rms_norm_eps);
     }
@@ -684,8 +736,10 @@ PreMoEGraphIO build_layer_pre_moe_graph(struct ggml_context *      ctx,
             }
         }
 
+        const int  global_l = opts.global_layer_offset + layer_idx;
+        const bool is_swa   = cfg.has_swa() && cfg.layer_is_swa(global_l);
         struct ggml_tensor * kq_mask = nullptr;
-        if (n_tokens > 1 || need_padded_mask || !opts.use_flash_attn) {
+        if (n_tokens > 1 || need_padded_mask || !opts.use_flash_attn || is_swa) {
             kq_mask = (ext && ext->kq_mask) ? ext->kq_mask : nullptr;
             if (!kq_mask) {
                 const enum ggml_type mask_type = opts.use_flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -701,11 +755,33 @@ PreMoEGraphIO build_layer_pre_moe_graph(struct ggml_context *      ctx,
                                           layer_idx, n_tokens, n_past, n_kv_read, opts);
     }
 
-    struct ggml_tensor * ffn_in = rms_norm_weighted(ctx, H_mid, w.ffn_norm, cfg.rms_norm_eps);
-    MoERouteTensors route       = build_moe_router(ctx, io.graph, cfg, w, ffn_in, n_tokens);
+    struct ggml_tensor * ffn_in = nullptr;
+    struct ggml_tensor * H_base = nullptr;
+    MoERouteTensors route;
 
-    struct ggml_tensor * sh_out = build_shared_expert(ctx, io.graph, w, ffn_in, opts.use_swiglu);
-    struct ggml_tensor * H_base = sh_out ? ggml_add(ctx, H_mid, sh_out) : H_mid;
+    if (w.has_dual_branch_moe()) {
+        // Gemma 4 Tier 2 MoE Stage 1:
+        //   H_base = post_ffw_norm_1(dense_mlp(ffn_norm(H_mid)))
+        //   ffn_in = pre_ffw_norm_2(H_mid)
+        //   router operates on raw H_mid (with ffn_gate_inp.scale & ffn_down_exps.scale)
+        struct ggml_tensor * mlp_in  = rms_norm_weighted(ctx, H_mid, w.ffn_norm, cfg.rms_norm_eps);
+        struct ggml_tensor * cur_mlp = build_dense_ffn(ctx, io.graph, cfg, w, mlp_in, opts.use_swiglu);
+        if (w.ffn_post_norm_1) {
+            cur_mlp = rms_norm_weighted(ctx, cur_mlp, w.ffn_post_norm_1, cfg.rms_norm_eps);
+        }
+        ffn_in = w.ffn_pre_norm_2
+                     ? rms_norm_weighted(ctx, H_mid, w.ffn_pre_norm_2, cfg.rms_norm_eps)
+                     : mlp_in;
+        struct ggml_tensor * router_in = w.ffn_gate_inp_s ? H_mid : ffn_in;
+        route  = build_moe_router(ctx, io.graph, cfg, w, router_in, n_tokens);
+        H_base = cur_mlp;
+    } else {
+        ffn_in = rms_norm_weighted(ctx, H_mid, w.ffn_norm, cfg.rms_norm_eps);
+        struct ggml_tensor * router_in = w.ffn_gate_inp_s ? H_mid : ffn_in;
+        route  = build_moe_router(ctx, io.graph, cfg, w, router_in, n_tokens);
+        struct ggml_tensor * sh_out = build_shared_expert(ctx, io.graph, w, ffn_in, opts.use_swiglu);
+        H_base = sh_out ? ggml_add(ctx, H_mid, sh_out) : H_mid;
+    }
 
     // Materialize contiguous non-view outputs so ggml_gallocr never frees a backing view_src
     // (such as ARGSORT or DIV under reshape/view) before host readback via ggml_backend_tensor_get.
@@ -720,6 +796,17 @@ PreMoEGraphIO build_layer_pre_moe_graph(struct ggml_context *      ctx,
         ggml_set_name(io.H_base, "H_base");
         ggml_set_output(io.H_base);
         ggml_build_forward_expand(io.graph, io.H_base);
+    }
+
+    if (w.has_dual_branch_moe()) {
+        if (ext && ext->H_mid_dst) {
+            ggml_build_forward_expand(io.graph, ggml_cpy(ctx, H_mid, ext->H_mid_dst));
+        } else {
+            io.H_mid = materialize_output(H_mid);
+            ggml_set_name(io.H_mid, "H_mid");
+            ggml_set_output(io.H_mid);
+            ggml_build_forward_expand(io.graph, io.H_mid);
+        }
     }
 
     if (ext && ext->ffn_in_dst) {
@@ -780,13 +867,32 @@ RoutedExpertsGraphIO build_routed_experts_graph(struct ggml_context *           
     io.graph = ggml_new_graph_custom(ctx, budget.graph_nodes, /*grads=*/false);
 
     struct ggml_tensor * moe_out = build_routed_experts_core(
-        ctx, io.graph, cfg.d_model,
+        ctx, io.graph, cfg,
         banks,
         ffn_in, io.expert_ids, weights,
         k_len, n_tokens, use_swiglu);
 
     if (ext && ext->H_base && ext->H_out_dst) {
-        struct ggml_tensor * h_out = ggml_add(ctx, ext->H_base, moe_out);
+        struct ggml_tensor * h_out = nullptr;
+        if (ext->H_mid) {
+            // Dual-branch Gemma 4 MoE finalize fused on GPU:
+            //   cur_moe = post_ffw_norm_2(moe_out)
+            //   combined = post_ffw_norm(cur_mlp + cur_moe)
+            //   h_out = (H_mid + combined) * layer_out_scale
+            struct ggml_tensor * cur_moe = ext->ffn_post_norm_2
+                                               ? rms_norm_weighted(ctx, moe_out, ext->ffn_post_norm_2, cfg.rms_norm_eps)
+                                               : moe_out;
+            struct ggml_tensor * combined = ggml_add(ctx, ext->H_base, cur_moe);
+            if (ext->ffn_post_norm) {
+                combined = rms_norm_weighted(ctx, combined, ext->ffn_post_norm, cfg.rms_norm_eps);
+            }
+            h_out = ggml_add(ctx, ext->H_mid, combined);
+        } else {
+            h_out = ggml_add(ctx, ext->H_base, moe_out);
+        }
+        if (ext->layer_out_scale) {
+            h_out = ggml_mul(ctx, h_out, const_cast<struct ggml_tensor *>(ext->layer_out_scale));
+        }
         ggml_build_forward_expand(io.graph, ggml_cpy(ctx, h_out, ext->H_out_dst));
     } else {
         io.moe_out = moe_out;

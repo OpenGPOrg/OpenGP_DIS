@@ -114,7 +114,9 @@ private:
                                 size_t         n_tokens,
                                 size_t         n_kv_read,
                                 size_t         kv_capacity,
-                                enum ggml_type mask_type);
+                                enum ggml_type mask_type,
+                                bool           need_swa_mask,
+                                bool           need_h_mid);
 
     bool run_stage2_host_cpu(int                  local_layer_idx,
                              const ModelConfig &  cfg,
@@ -131,10 +133,13 @@ private:
                                         float *              H_out,
                                         size_t &             peak_scratch_bytes);
 
-    bool             active_             = false;
-    MoEExecutionMode active_mode_        = MoEExecutionMode::RESIDENT;
+    bool              active_             = false;
+    MoEExecutionMode  active_mode_        = MoEExecutionMode::RESIDENT;
     FusedGraphOptions stage1_opts_;
-    bool             use_swiglu_experts_ = false;
+    bool              use_swiglu_experts_ = false;
+    int               layer_start_        = 0;
+    bool              has_swa_            = false;
+    bool              has_dual_branch_    = false;
 
     // Used when active_mode_ == GPU_CACHE
     MoEExpertCache cache_;
@@ -151,11 +156,13 @@ private:
     struct ggml_tensor *  dev_h_a_            = nullptr; // [d_model, cap_tok] (F32)
     struct ggml_tensor *  dev_h_b_            = nullptr; // [d_model, cap_tok] (F32)
     struct ggml_tensor *  dev_h_base_         = nullptr; // [d_model, cap_tok] (F32)
+    struct ggml_tensor *  dev_h_mid_          = nullptr; // [d_model, cap_tok] (F32, optional dual-branch Gemma 4 MoE)
     struct ggml_tensor *  dev_ffn_in_         = nullptr; // [d_model, cap_tok] (F32)
     struct ggml_tensor *  dev_weights_        = nullptr; // [1, k_used, cap_tok] (F32)
     struct ggml_tensor *  dev_pos_ids_        = nullptr; // [cap_tok] (I32)
     struct ggml_tensor *  dev_kv_row_idx_     = nullptr; // [cap_tok] (I64)
     struct ggml_tensor *  dev_kq_mask_        = nullptr; // [cap_kv * cap_tok] flat (F16 or F32)
+    struct ggml_tensor *  dev_kq_mask_swa_    = nullptr; // [cap_kv * cap_tok] flat (F16 or F32, optional SWA)
     size_t                handoff_cap_tokens_ = 0;
     size_t                handoff_cap_kv_     = 0;
     enum ggml_type        handoff_mask_type_  = GGML_TYPE_F32;
@@ -168,7 +175,10 @@ private:
     std::vector<int64_t>     kv_row_idx_buf_;
     std::vector<ggml_fp16_t> mask_f16_buf_;
     std::vector<float>       mask_f32_buf_;
+    std::vector<ggml_fp16_t> mask_swa_f16_buf_;
+    std::vector<float>       mask_swa_f32_buf_;
     std::vector<float>       h_base_buf_;
+    std::vector<float>       h_mid_buf_;
     std::vector<float>       ffn_in_buf_;
     std::vector<int32_t>     ids_buf_;
     std::vector<float>       weights_buf_;

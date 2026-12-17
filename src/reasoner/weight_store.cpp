@@ -42,10 +42,15 @@ void visit_layer_tensors_impl(const LayerWeights & w, Fn && fn) {
     const bool has_fused_gu = (w.ffn_gate_up_exps != nullptr);
     fn("ffn_gate_inp",       w.ffn_gate_inp,       is_moe);
     fn("ffn_gate_inp_b",     w.ffn_gate_inp_b,     false);
+    fn("ffn_gate_inp_s",     w.ffn_gate_inp_s,     false);
     fn("ffn_gate_up_exps",   w.ffn_gate_up_exps,   false);
     fn("ffn_gate_exps",      w.ffn_gate_exps,      is_moe && !has_fused_gu);
     fn("ffn_up_exps",        w.ffn_up_exps,        is_moe && !has_fused_gu);
     fn("ffn_down_exps",      w.ffn_down_exps,      is_moe);
+    fn("ffn_down_exps_s",    w.ffn_down_exps_s,    false);
+    fn("ffn_pre_norm_2",     w.ffn_pre_norm_2,     false);
+    fn("ffn_post_norm_1",    w.ffn_post_norm_1,    false);
+    fn("ffn_post_norm_2",    w.ffn_post_norm_2,    false);
 
     // Optional Shared Expert FFN tensors (validated as all-or-nothing triple in init)
     fn("ffn_gate_inp_shexp", w.ffn_gate_inp_shexp, false);
@@ -99,10 +104,15 @@ void transform_layer_tensors(const LayerWeights & src, LayerWeights & dst, CopyF
     copy_fn(dst.w_down,             src.w_down);
     copy_fn(dst.ffn_gate_inp,       src.ffn_gate_inp);
     copy_fn(dst.ffn_gate_inp_b,     src.ffn_gate_inp_b);
+    copy_fn(dst.ffn_gate_inp_s,     src.ffn_gate_inp_s);
     copy_fn(dst.ffn_gate_up_exps,   src.ffn_gate_up_exps);
     copy_fn(dst.ffn_gate_exps,      src.ffn_gate_exps);
     copy_fn(dst.ffn_up_exps,        src.ffn_up_exps);
     copy_fn(dst.ffn_down_exps,      src.ffn_down_exps);
+    copy_fn(dst.ffn_down_exps_s,    src.ffn_down_exps_s);
+    copy_fn(dst.ffn_pre_norm_2,     src.ffn_pre_norm_2);
+    copy_fn(dst.ffn_post_norm_1,    src.ffn_post_norm_1);
+    copy_fn(dst.ffn_post_norm_2,    src.ffn_post_norm_2);
     copy_fn(dst.ffn_gate_inp_shexp, src.ffn_gate_inp_shexp);
     copy_fn(dst.ffn_gate_shexp,     src.ffn_gate_shexp);
     copy_fn(dst.ffn_up_shexp,       src.ffn_up_shexp);
@@ -387,10 +397,19 @@ bool WeightStore::init(const std::string &   gguf_filepath,
 
         if (lw.ffn_gate_inp || lw.ffn_gate_up_exps || lw.ffn_gate_exps || lw.ffn_up_exps || lw.ffn_down_exps) {
             lw.ffn_kind           = FFNKind::SPARSE_MOE;
+            lw.ffn_gate_inp_s     = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_inp.scale").c_str());
+            lw.ffn_down_exps_s    = ggml_get_tensor(host_ctx_, (prefix + "ffn_down_exps.scale").c_str());
+            lw.ffn_pre_norm_2     = ggml_get_tensor(host_ctx_, (prefix + "pre_ffw_norm_2.weight").c_str());
+            lw.ffn_post_norm_1    = ggml_get_tensor(host_ctx_, (prefix + "post_ffw_norm_1.weight").c_str());
+            lw.ffn_post_norm_2    = ggml_get_tensor(host_ctx_, (prefix + "post_ffw_norm_2.weight").c_str());
             lw.ffn_gate_inp_shexp = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_inp_shexp.weight").c_str());
             lw.ffn_gate_shexp     = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate_shexp.weight").c_str());
             lw.ffn_up_shexp       = ggml_get_tensor(host_ctx_, (prefix + "ffn_up_shexp.weight").c_str());
             lw.ffn_down_shexp     = ggml_get_tensor(host_ctx_, (prefix + "ffn_down_shexp.weight").c_str());
+            // Optional parallel dense MLP branch (Gemma 4 Tier 2 MoE 26B-A4B)
+            lw.w_gate             = ggml_get_tensor(host_ctx_, (prefix + "ffn_gate.weight").c_str());
+            lw.w_up               = ggml_get_tensor(host_ctx_, (prefix + "ffn_up.weight").c_str());
+            lw.w_down             = ggml_get_tensor(host_ctx_, (prefix + "ffn_down.weight").c_str());
 
             if (!config.is_moe()) {
                 std::fprintf(stderr, "[-] WeightStore: Found sparse MoE tensors in global layer %d, but GGUF metadata has expert_count=0\n",
@@ -486,6 +505,38 @@ bool WeightStore::init(const std::string &   gguf_filepath,
                              global_l, (long long) E);
                 cleanup();
                 return false;
+            }
+            if (lw.ffn_gate_inp_s && (lw.ffn_gate_inp_s->ne[0] != D || lw.ffn_gate_inp_s->ne[1] != 1)) {
+                std::fprintf(stderr, "[-] WeightStore: Invalid ffn_gate_inp.scale shape [%lld, %lld] in global layer %d (expected [%lld, 1])\n",
+                             (long long) lw.ffn_gate_inp_s->ne[0], (long long) lw.ffn_gate_inp_s->ne[1],
+                             global_l, (long long) D);
+                cleanup();
+                return false;
+            }
+            if (lw.ffn_down_exps_s && (lw.ffn_down_exps_s->ne[0] != E || lw.ffn_down_exps_s->ne[1] != 1)) {
+                std::fprintf(stderr, "[-] WeightStore: Invalid ffn_down_exps.scale shape [%lld, %lld] in global layer %d (expected [%lld, 1])\n",
+                             (long long) lw.ffn_down_exps_s->ne[0], (long long) lw.ffn_down_exps_s->ne[1],
+                             global_l, (long long) E);
+                cleanup();
+                return false;
+            }
+            const bool any_dual_mlp = lw.w_gate || lw.w_up || lw.w_down;
+            if (any_dual_mlp) {
+                if (!lw.has_dual_branch_moe()) {
+                    std::fprintf(stderr, "[-] WeightStore: Incomplete parallel dense MLP branch on MoE global layer %d\n", global_l);
+                    cleanup();
+                    return false;
+                }
+                const int64_t F_mlp = lw.w_gate->ne[1];
+                if (F_mlp <= 0 ||
+                    lw.w_gate->ne[0] != D || lw.w_gate->ne[2] != 1 ||
+                    lw.w_up->ne[0]   != D || lw.w_up->ne[1]   != F_mlp || lw.w_up->ne[2]   != 1 ||
+                    lw.w_down->ne[0] != F_mlp || lw.w_down->ne[1] != D || lw.w_down->ne[2] != 1) {
+                    std::fprintf(stderr, "[-] WeightStore: Invalid parallel dense MLP shapes on MoE global layer %d (D=%lld, F_mlp=%lld)\n",
+                                 global_l, (long long) D, (long long) F_mlp);
+                    cleanup();
+                    return false;
+                }
             }
 
             int64_t F_exp = 0;

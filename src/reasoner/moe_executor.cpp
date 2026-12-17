@@ -1,6 +1,7 @@
 #include "reasoner/moe_executor.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -51,6 +52,81 @@ int compute_kv_read_len(const KVCache & kv, size_t n_total, const FusedGraphOpti
     return n_kv_read;
 }
 
+float read_host_tensor_elem(const struct ggml_tensor * t, size_t idx) {
+    if (!t || !t->data) return 1.0f;
+    switch (t->type) {
+        case GGML_TYPE_F32:  return static_cast<const float *>(t->data)[idx];
+        case GGML_TYPE_F16:  return ggml_fp16_to_fp32(static_cast<const ggml_fp16_t *>(t->data)[idx]);
+        case GGML_TYPE_BF16: return ggml_bf16_to_fp32(static_cast<const ggml_bf16_t *>(t->data)[idx]);
+        default:             return 1.0f;
+    }
+}
+
+void apply_rms_norm_host(float * vec, const struct ggml_tensor * weight, size_t D, float eps) {
+    double sum_sq = 0.0;
+    for (size_t d = 0; d < D; ++d) {
+        const double v = static_cast<double>(vec[d]);
+        sum_sq += v * v;
+    }
+    const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sum_sq / static_cast<double>(D)) + eps);
+    if (weight && weight->data) {
+        for (size_t d = 0; d < D; ++d) {
+            vec[d] = vec[d] * inv_rms * read_host_tensor_elem(weight, d);
+        }
+    } else {
+        for (size_t d = 0; d < D; ++d) {
+            vec[d] *= inv_rms;
+        }
+    }
+}
+
+void finalize_moe_host(const ModelConfig &        cfg,
+                       const LayerWeights &       host_w,
+                       size_t                     n_tokens,
+                       const std::vector<float> & moe_accum,
+                       const std::vector<float> & h_base,
+                       const std::vector<float> & h_mid,
+                       float *                    H_out) {
+    const size_t D = static_cast<size_t>(cfg.d_model);
+    if (!host_w.has_dual_branch_moe()) {
+        const size_t n_elems = n_tokens * D;
+        for (size_t i = 0; i < n_elems; ++i) {
+            H_out[i] = h_base[i] + moe_accum[i];
+        }
+        if (host_w.layer_out_scale) {
+            const float s = read_host_tensor_elem(host_w.layer_out_scale, 0);
+            for (size_t i = 0; i < n_elems; ++i) {
+                H_out[i] *= s;
+            }
+        }
+        return;
+    }
+
+    // Dual-branch Gemma 4 MoE finalize:
+    //   cur_moe = post_ffw_norm_2(moe_accum)
+    //   combined = post_ffw_norm(cur_mlp + cur_moe)   [h_base holds cur_mlp]
+    //   H_out = (h_mid + combined) * layer_out_scale
+    const float out_scale = host_w.layer_out_scale ? read_host_tensor_elem(host_w.layer_out_scale, 0) : 1.0f;
+    std::vector<float> cur_moe(D);
+    for (size_t t = 0; t < n_tokens; ++t) {
+        const size_t off = t * D;
+        std::memcpy(cur_moe.data(), moe_accum.data() + off, D * sizeof(float));
+        if (host_w.ffn_post_norm_2) {
+            apply_rms_norm_host(cur_moe.data(), host_w.ffn_post_norm_2, D, cfg.rms_norm_eps);
+        }
+        float * out_row = H_out + off;
+        for (size_t d = 0; d < D; ++d) {
+            out_row[d] = h_base[off + d] + cur_moe[d];
+        }
+        if (host_w.ffn_post_norm) {
+            apply_rms_norm_host(out_row, host_w.ffn_post_norm, D, cfg.rms_norm_eps);
+        }
+        for (size_t d = 0; d < D; ++d) {
+            out_row[d] = (h_mid[off + d] + out_row[d]) * out_scale;
+        }
+    }
+}
+
 } // namespace
 
 ConstrainedMoEExecutor::ConstrainedMoEExecutor() = default;
@@ -71,11 +147,13 @@ void ConstrainedMoEExecutor::release_handoff_buffers() {
     dev_h_a_            = nullptr;
     dev_h_b_            = nullptr;
     dev_h_base_         = nullptr;
+    dev_h_mid_          = nullptr;
     dev_ffn_in_         = nullptr;
     dev_weights_        = nullptr;
     dev_pos_ids_        = nullptr;
     dev_kv_row_idx_     = nullptr;
     dev_kq_mask_        = nullptr;
+    dev_kq_mask_swa_    = nullptr;
     handoff_cap_tokens_ = 0;
     handoff_cap_kv_     = 0;
 }
@@ -99,6 +177,9 @@ void ConstrainedMoEExecutor::release() {
     active_mode_        = MoEExecutionMode::RESIDENT;
     stage1_opts_        = FusedGraphOptions{};
     use_swiglu_experts_ = false;
+    layer_start_        = 0;
+    has_swa_            = false;
+    has_dual_branch_    = false;
     warmed_tokens_      = 0;
     warmed_kv_          = 0;
     warmed_decode_      = false;
@@ -144,13 +225,22 @@ bool ConstrainedMoEExecutor::init(const ModelConfig &      cfg,
     const auto & host_layers = weights.get_host_layers();
     std::vector<bool> layer_constrained(host_layers.size(), false);
     bool any_constrained = false;
+    bool any_dual_branch = false;
     for (size_t l = 0; l < host_layers.size(); ++l) {
         if (host_layers[l].ffn_kind == FFNKind::SPARSE_MOE) {
             layer_constrained[l] = true;
             any_constrained      = true;
+            if (host_layers[l].has_dual_branch_moe()) {
+                any_dual_branch = true;
+            }
         }
     }
     if (!any_constrained) return true;
+
+    layer_start_     = weights.get_layer_range().start;
+    has_swa_         = cfg.has_swa();
+    has_dual_branch_ = any_dual_branch;
+    stage1_opts_.global_layer_offset = layer_start_;
 
     if (opts.moe_mode == MoEExecutionMode::HOST_CPU) {
         if (!init_cpu_expert_backend(cpu_threads)) return false;
@@ -204,64 +294,98 @@ void ConstrainedMoEExecutor::probe_ops(const ModelConfig &   cfg,
                                        KVCache &             kv,
                                        RecurrentStateCache * recurrent_cache,
                                        int                   max_probe_tokens) {
-    stage1_opts_        = FusedGraphOptions{};
-    use_swiglu_experts_ = false;
+    stage1_opts_                     = FusedGraphOptions{};
+    stage1_opts_.global_layer_offset = layer_start_;
+    use_swiglu_experts_              = false;
     if (!active_ || !primary_backend) return;
 
     const int n_local = weights.get_n_local_layers();
-    int sample_moe = -1;
+    std::vector<int> probe_moe_layers;
+    auto add_probe = [&](int l) {
+        if (std::find(probe_moe_layers.begin(), probe_moe_layers.end(), l) == probe_moe_layers.end()) {
+            probe_moe_layers.push_back(l);
+        }
+    };
+    bool found_global_attn = false;
+    bool found_swa_attn    = !cfg.has_swa();
+    bool any_attn          = false;
+    bool all_dhead_mult8   = true;
+    int  first_moe         = -1;
     for (int l = 0; l < n_local; ++l) {
-        if (weights.get_host_layer(l).ffn_kind == FFNKind::SPARSE_MOE) {
-            sample_moe = l;
-            if (weights.get_host_layer(l).kind != LayerKind::GATED_DELTANET_SSM) break;
+        const LayerWeights & hw       = weights.get_host_layer(l);
+        const int            global_l = layer_start_ + l;
+        if (hw.kind != LayerKind::GATED_DELTANET_SSM) {
+            any_attn = true;
+            if ((cfg.layer_d_head_k(global_l) % 8 != 0) || (cfg.layer_d_head_v(global_l) % 8 != 0)) {
+                all_dhead_mult8 = false;
+            }
+        }
+        if (hw.ffn_kind != FFNKind::SPARSE_MOE) continue;
+        if (first_moe < 0) first_moe = l;
+        if (hw.kind != LayerKind::GATED_DELTANET_SSM) {
+            const bool is_swa = cfg.has_swa() && cfg.layer_is_swa(global_l);
+            if (is_swa && !found_swa_attn) {
+                add_probe(l);
+                found_swa_attn = true;
+            } else if (!is_swa && !found_global_attn) {
+                add_probe(l);
+                found_global_attn = true;
+            }
         }
     }
-    if (sample_moe < 0) return;
+    if (probe_moe_layers.empty() && first_moe >= 0) {
+        add_probe(first_moe);
+    }
+    if (probe_moe_layers.empty()) return;
 
-    const LayerWeights & active_w = const_cast<WeightStore &>(weights).prepare_layer(sample_moe);
-    const LayerWeights & host_w   = weights.get_host_layer(sample_moe);
-    const GraphBudget budget      = estimate_graph_budget(cfg, 1);
+    const int sample_moe = probe_moe_layers.front();
+    const LayerWeights & host_w = weights.get_host_layer(sample_moe);
+    const GraphBudget budget    = estimate_graph_budget(cfg, 1);
 
     auto probe_stage1 = [&](bool try_fa, bool try_swiglu, bool try_set_rows) -> bool {
         FusedGraphOptions fopts;
-        fopts.use_flash_attn = try_fa;
-        fopts.use_swiglu     = try_swiglu;
-        fopts.use_set_rows   = try_set_rows;
-        fopts.pad_kv_stride  = (backend_kind == GpuBackendKind::CUDA && try_fa)
-                                   ? 256
-                                   : ((backend_kind == GpuBackendKind::VULKAN && try_fa && try_set_rows) ? 64 : 0);
-        for (int n_tok = 1; n_tok <= max_probe_tokens; ++n_tok) {
-            struct ggml_context * gctx = ggml_init({ budget.ctx_bytes, nullptr, true });
-            if (!gctx) return false;
-            PreMoEGraphIO pre = build_layer_pre_moe_graph(
-                gctx, cfg, active_w, weights.get_rope_freqs(), kv, recurrent_cache,
-                sample_moe, n_tok, 0, fopts, nullptr);
-            const bool ok = check_graph_ops(primary_backend, pre.graph, "constrained stage1 probe", nullptr);
-            ggml_free(gctx);
-            if (!ok) return false;
+        fopts.use_flash_attn      = try_fa;
+        fopts.use_swiglu          = try_swiglu;
+        fopts.use_set_rows        = try_set_rows;
+        fopts.global_layer_offset = layer_start_;
+        fopts.pad_kv_stride       = (backend_kind == GpuBackendKind::CUDA && try_fa)
+                                        ? 256
+                                        : ((backend_kind == GpuBackendKind::VULKAN && try_fa && try_set_rows) ? 64 : 0);
+        for (int pl : probe_moe_layers) {
+            const LayerWeights & active_w = const_cast<WeightStore &>(weights).prepare_layer(pl);
+            for (int n_tok = 1; n_tok <= max_probe_tokens; ++n_tok) {
+                struct ggml_context * gctx = ggml_init({ budget.ctx_bytes, nullptr, true });
+                if (!gctx) return false;
+                PreMoEGraphIO pre = build_layer_pre_moe_graph(
+                    gctx, cfg, active_w, weights.get_rope_freqs(), kv, recurrent_cache,
+                    pl, n_tok, 0, fopts, nullptr);
+                const bool ok = check_graph_ops(primary_backend, pre.graph, "constrained stage1 probe", nullptr);
+                ggml_free(gctx);
+                if (!ok) return false;
+            }
         }
         return true;
     };
 
     try {
-        const bool sample_has_attn = (host_w.kind != LayerKind::GATED_DELTANET_SSM);
         bool use_fa = false;
-        if (sample_has_attn && (cfg.d_head_k % 8 == 0) && (cfg.d_head_v % 8 == 0)) {
+        if (any_attn && all_dhead_mult8) {
             use_fa = probe_stage1(/*try_fa=*/true, /*try_swiglu=*/false, /*try_set_rows=*/false);
         }
         const bool use_s1_swiglu = probe_stage1(use_fa, /*try_swiglu=*/true, /*try_set_rows=*/false);
-        const bool use_set_rows  = sample_has_attn
+        const bool use_set_rows  = any_attn
                                        ? probe_stage1(use_fa, use_s1_swiglu, /*try_set_rows=*/true)
                                        : false;
 
-        stage1_opts_.use_flash_attn = use_fa;
-        stage1_opts_.use_swiglu     = use_s1_swiglu;
-        stage1_opts_.use_set_rows   = use_set_rows;
-        stage1_opts_.pad_kv_stride  = (backend_kind == GpuBackendKind::CUDA && use_fa)
-                                          ? 256
-                                          : ((backend_kind == GpuBackendKind::VULKAN && use_fa && use_set_rows) ? 64 : 0);
+        stage1_opts_.use_flash_attn      = use_fa;
+        stage1_opts_.use_swiglu          = use_s1_swiglu;
+        stage1_opts_.use_set_rows        = use_set_rows;
+        stage1_opts_.global_layer_offset = layer_start_;
+        stage1_opts_.pad_kv_stride       = (backend_kind == GpuBackendKind::CUDA && use_fa)
+                                               ? 256
+                                               : ((backend_kind == GpuBackendKind::VULKAN && use_fa && use_set_rows) ? 64 : 0);
 
-        // Probe fused SwiGLU (ggml_swiglu / ggml_swiglu_split -> CUDA MMVQ/MMQ+GLU fusion) on Stage-2 expert backend
+        // Probe fused SwiGLU/GeGLU (ggml_swiglu / ggml_geglu -> CUDA MMVQ/MMQ+GLU fusion) on Stage-2 expert backend
         if (active_mode_ == MoEExecutionMode::GPU_CACHE) {
             auto bank = cache_.get_bank_for_layer(sample_moe);
             if (bank.valid()) {
@@ -273,18 +397,19 @@ void ConstrainedMoEExecutor::probe_ops(const ModelConfig &   cfg,
                     if (!gctx) { ok = false; break; }
                     RoutedExpertsGraphIO exp = build_routed_experts_graph(
                         gctx, cfg, bv, k_probe, n_tok, /*use_swiglu=*/true, nullptr);
-                    ok = check_graph_ops(primary_backend, exp.graph, "constrained stage2 swiglu probe", nullptr);
+                    ok = check_graph_ops(primary_backend, exp.graph, "constrained stage2 glu probe", nullptr);
                     ggml_free(gctx);
                 }
                 use_swiglu_experts_ = ok;
             }
         } else {
-            // On HOST_CPU, fused gate_up_exps uses ggml_swiglu directly (avoids 2 cont copies)
+            // On HOST_CPU, fused gate_up_exps uses ggml_swiglu / ggml_geglu directly (avoids 2 cont copies)
             use_swiglu_experts_ = host_w.has_fused_gate_up_exps();
         }
     } catch (...) {
-        stage1_opts_        = FusedGraphOptions{};
-        use_swiglu_experts_ = false;
+        stage1_opts_                     = FusedGraphOptions{};
+        stage1_opts_.global_layer_offset = layer_start_;
+        use_swiglu_experts_              = false;
     }
 }
 
@@ -304,8 +429,9 @@ bool ConstrainedMoEExecutor::preflight(const ModelConfig &   cfg,
             sample_layers.push_back(l);
         }
     };
-    bool found_ssm_moe  = false;
-    bool found_attn_moe = false;
+    bool found_ssm_moe         = false;
+    bool found_global_attn_moe = false;
+    bool found_swa_attn_moe    = !cfg.has_swa();
     std::vector<int> seen_pools;
     for (int l = 0; l < n_local; ++l) {
         const LayerWeights & hw = weights.get_host_layer(l);
@@ -313,9 +439,15 @@ bool ConstrainedMoEExecutor::preflight(const ModelConfig &   cfg,
         if (hw.kind == LayerKind::GATED_DELTANET_SSM && !found_ssm_moe) {
             add_sample(l);
             found_ssm_moe = true;
-        } else if (hw.kind != LayerKind::GATED_DELTANET_SSM && !found_attn_moe) {
-            add_sample(l);
-            found_attn_moe = true;
+        } else if (hw.kind != LayerKind::GATED_DELTANET_SSM) {
+            const bool is_swa = cfg.has_swa() && cfg.layer_is_swa(layer_start_ + l);
+            if (is_swa && !found_swa_attn_moe) {
+                add_sample(l);
+                found_swa_attn_moe = true;
+            } else if (!is_swa && !found_global_attn_moe) {
+                add_sample(l);
+                found_global_attn_moe = true;
+            }
         }
         if (active_mode_ == MoEExecutionMode::GPU_CACHE) {
             const int pi = cache_.pool_index_for_layer(l);
@@ -390,11 +522,15 @@ bool ConstrainedMoEExecutor::ensure_handoff_buffers(ggml_backend_t primary_backe
                                                     size_t         n_tokens,
                                                     size_t         n_kv_read,
                                                     size_t         kv_capacity,
-                                                    enum ggml_type mask_type) {
+                                                    enum ggml_type mask_type,
+                                                    bool           need_swa_mask,
+                                                    bool           need_h_mid) {
     if (handoff_buf_ &&
         n_tokens <= handoff_cap_tokens_ &&
         n_kv_read <= handoff_cap_kv_ &&
-        mask_type == handoff_mask_type_) {
+        mask_type == handoff_mask_type_ &&
+        (!need_swa_mask || dev_kq_mask_swa_ != nullptr) &&
+        (!need_h_mid || dev_h_mid_ != nullptr)) {
         return true;
     }
 
@@ -414,18 +550,24 @@ bool ConstrainedMoEExecutor::ensure_handoff_buffers(ggml_backend_t primary_backe
         new_cap_kv = std::min(kv_capacity, std::max(new_cap_kv, rounded));
     }
 
-    const size_t meta_bytes = ggml_tensor_overhead() * 12 + 2048;
+    const size_t meta_bytes = ggml_tensor_overhead() * 16 + 2048;
     handoff_ctx_ = ggml_init({ meta_bytes, nullptr, true });
     if (!handoff_ctx_) return false;
 
     dev_h_a_        = ggml_new_tensor_2d(handoff_ctx_, GGML_TYPE_F32, d_model, static_cast<int64_t>(new_cap_tok));
     dev_h_b_        = ggml_new_tensor_2d(handoff_ctx_, GGML_TYPE_F32, d_model, static_cast<int64_t>(new_cap_tok));
     dev_h_base_     = ggml_new_tensor_2d(handoff_ctx_, GGML_TYPE_F32, d_model, static_cast<int64_t>(new_cap_tok));
+    if (need_h_mid) {
+        dev_h_mid_  = ggml_new_tensor_2d(handoff_ctx_, GGML_TYPE_F32, d_model, static_cast<int64_t>(new_cap_tok));
+    }
     dev_ffn_in_     = ggml_new_tensor_2d(handoff_ctx_, GGML_TYPE_F32, d_model, static_cast<int64_t>(new_cap_tok));
     dev_weights_    = ggml_new_tensor_3d(handoff_ctx_, GGML_TYPE_F32, 1, k_used, static_cast<int64_t>(new_cap_tok));
     dev_pos_ids_    = ggml_new_tensor_1d(handoff_ctx_, GGML_TYPE_I32, static_cast<int64_t>(new_cap_tok));
     dev_kv_row_idx_ = ggml_new_tensor_1d(handoff_ctx_, GGML_TYPE_I64, static_cast<int64_t>(new_cap_tok));
     dev_kq_mask_    = ggml_new_tensor_1d(handoff_ctx_, mask_type, static_cast<int64_t>(new_cap_kv * new_cap_tok));
+    if (need_swa_mask) {
+        dev_kq_mask_swa_ = ggml_new_tensor_1d(handoff_ctx_, mask_type, static_cast<int64_t>(new_cap_kv * new_cap_tok));
+    }
 
     handoff_buf_ = ggml_backend_alloc_ctx_tensors(handoff_ctx_, primary_backend);
     if (!handoff_buf_) {
@@ -488,10 +630,7 @@ bool ConstrainedMoEExecutor::run_stage2_host_cpu(int                  local_laye
     }
     ggml_free(ctx2);
 
-    const size_t n_elems = n_tokens * D;
-    for (size_t i = 0; i < n_elems; ++i) {
-        H_out[i] = h_base_buf_[i] + moe_accum_buf_[i];
-    }
+    finalize_moe_host(cfg, host_w, n_tokens, moe_accum_buf_, h_base_buf_, h_mid_buf_, H_out);
     return true;
 }
 
@@ -594,10 +733,7 @@ bool ConstrainedMoEExecutor::run_stage2_gpu_cache_multiwave(int                 
         }
     }
 
-    const size_t n_elems = n_tokens * D;
-    for (size_t i = 0; i < n_elems; ++i) {
-        H_out[i] = h_base_buf_[i] + moe_accum_buf_[i];
-    }
+    finalize_moe_host(cfg, host_w, n_tokens, moe_accum_buf_, h_base_buf_, h_mid_buf_, H_out);
     return true;
 }
 
@@ -631,7 +767,7 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
 
     if (!ensure_handoff_buffers(primary_backend, cfg.d_model, cfg.n_experts_used,
                                 n_tokens, static_cast<size_t>(n_kv_read),
-                                kv.get_capacity(), mask_type)) {
+                                kv.get_capacity(), mask_type, has_swa_, has_dual_branch_)) {
         std::fprintf(stderr, "[-] ConstrainedMoEExecutor: Failed to allocate device handoff buffers\n");
         return false;
     }
@@ -670,6 +806,38 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
         }
     }
 
+    if (has_swa_ && dev_kq_mask_swa_) {
+        const size_t mask_elems = static_cast<size_t>(n_kv_read) * n_tokens;
+        const size_t swa_win    = static_cast<size_t>(std::max<int32_t>(1, cfg.sliding_window));
+        if (mask_type == GGML_TYPE_F16) {
+            const ggml_fp16_t zero_h    = ggml_fp32_to_fp16(0.0f);
+            const ggml_fp16_t neg_inf_h = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+            mask_swa_f16_buf_.assign(mask_elems, neg_inf_h);
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const size_t end_j   = std::min<size_t>(static_cast<size_t>(n_kv_read), n_past + i + 1);
+                const size_t start_j = (n_past + i + 1 > swa_win) ? (n_past + i + 1 - swa_win) : 0;
+                if (end_j > start_j) {
+                    std::fill_n(mask_swa_f16_buf_.data() + i * static_cast<size_t>(n_kv_read) + start_j,
+                                end_j - start_j, zero_h);
+                }
+            }
+            ggml_backend_tensor_set_async(primary_backend, dev_kq_mask_swa_, mask_swa_f16_buf_.data(),
+                                          0, mask_elems * sizeof(ggml_fp16_t));
+        } else {
+            mask_swa_f32_buf_.assign(mask_elems, -std::numeric_limits<float>::infinity());
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const size_t end_j   = std::min<size_t>(static_cast<size_t>(n_kv_read), n_past + i + 1);
+                const size_t start_j = (n_past + i + 1 > swa_win) ? (n_past + i + 1 - swa_win) : 0;
+                if (end_j > start_j) {
+                    std::fill_n(mask_swa_f32_buf_.data() + i * static_cast<size_t>(n_kv_read) + start_j,
+                                end_j - start_j, 0.0f);
+                }
+            }
+            ggml_backend_tensor_set_async(primary_backend, dev_kq_mask_swa_, mask_swa_f32_buf_.data(),
+                                          0, mask_elems * sizeof(float));
+        }
+    }
+
     const GraphBudget budget = estimate_graph_budget(cfg, 1);
     const size_t mask_elem_sz = (mask_type == GGML_TYPE_F16) ? sizeof(ggml_fp16_t) : sizeof(float);
     const bool needs_alloc_sync =
@@ -702,6 +870,8 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
     for (int local_l = 0; local_l < n_local; ++local_l) {
         const LayerWeights & active_w = weights.prepare_layer(local_l);
         const LayerWeights & host_w   = weights.get_host_layer(local_l);
+        const int            global_l = layer_start_ + local_l;
+        const bool           is_swa   = has_swa_ && cfg.layer_is_swa(global_l);
         struct ggml_tensor * dev_curr = (local_l % 2 == 0) ? dev_h_a_ : dev_h_b_;
         struct ggml_tensor * dev_next = (local_l % 2 == 0) ? dev_h_b_ : dev_h_a_;
 
@@ -716,8 +886,9 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
             struct ggml_tensor * v_row  = stage1_opts_.use_set_rows
                                               ? ggml_view_1d(ctx, dev_kv_row_idx_, static_cast<int64_t>(n_tokens), 0)
                                               : nullptr;
-            struct ggml_tensor * v_mask = need_mask
-                                              ? ggml_view_2d(ctx, dev_kq_mask_, n_kv_read, static_cast<int64_t>(n_tokens),
+            struct ggml_tensor * mask_src = is_swa ? dev_kq_mask_swa_ : (need_mask ? dev_kq_mask_ : nullptr);
+            struct ggml_tensor * v_mask = mask_src
+                                              ? ggml_view_2d(ctx, mask_src, n_kv_read, static_cast<int64_t>(n_tokens),
                                                              static_cast<size_t>(n_kv_read) * mask_elem_sz, 0)
                                               : nullptr;
 
@@ -743,7 +914,7 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
         }
 
         // ---------------------------------------------------------------------
-        // Constrained Sparse MoE Stage 1 (GPU): keep H_base/ffn_in/weights on GPU,
+        // Constrained Sparse MoE Stage 1 (GPU): keep H_base/H_mid/ffn_in/weights on GPU,
         // read back ONLY selected_ids [K, T] (32 bytes at T=1!).
         // ---------------------------------------------------------------------
         {
@@ -756,11 +927,15 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
             ext1.kv_row_idx = stage1_opts_.use_set_rows
                                   ? ggml_view_1d(ctx1, dev_kv_row_idx_, static_cast<int64_t>(n_tokens), 0)
                                   : nullptr;
-            ext1.kq_mask    = need_mask
-                                  ? ggml_view_2d(ctx1, dev_kq_mask_, n_kv_read, static_cast<int64_t>(n_tokens),
+            struct ggml_tensor * mask_src = is_swa ? dev_kq_mask_swa_ : (need_mask ? dev_kq_mask_ : nullptr);
+            ext1.kq_mask    = mask_src
+                                  ? ggml_view_2d(ctx1, mask_src, n_kv_read, static_cast<int64_t>(n_tokens),
                                                  static_cast<size_t>(n_kv_read) * mask_elem_sz, 0)
                                   : nullptr;
             ext1.H_base_dst = ggml_view_2d(ctx1, dev_h_base_, cfg.d_model, static_cast<int64_t>(n_tokens), dev_h_base_->nb[1], 0);
+            if (active_w.has_dual_branch_moe() && dev_h_mid_) {
+                ext1.H_mid_dst = ggml_view_2d(ctx1, dev_h_mid_, cfg.d_model, static_cast<int64_t>(n_tokens), dev_h_mid_->nb[1], 0);
+            }
             ext1.ffn_in_dst = ggml_view_2d(ctx1, dev_ffn_in_, cfg.d_model, static_cast<int64_t>(n_tokens), dev_ffn_in_->nb[1], 0);
             ext1.w_dst      = ggml_view_3d(ctx1, dev_weights_, 1, cfg.n_experts_used, static_cast<int64_t>(n_tokens),
                                            dev_weights_->nb[1], dev_weights_->nb[2], 0);
@@ -812,6 +987,10 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
             h_out_tmp_.resize(n_tokens * D);
 
             ggml_backend_tensor_get_async(primary_backend, dev_h_base_,  h_base_buf_.data(),  0, h_base_buf_.size()  * sizeof(float));
+            if (active_w.has_dual_branch_moe() && dev_h_mid_) {
+                h_mid_buf_.resize(n_tokens * D);
+                ggml_backend_tensor_get_async(primary_backend, dev_h_mid_, h_mid_buf_.data(), 0, h_mid_buf_.size() * sizeof(float));
+            }
             ggml_backend_tensor_get_async(primary_backend, dev_ffn_in_,  ffn_in_buf_.data(),  0, ffn_in_buf_.size()  * sizeof(float));
             ggml_backend_tensor_get_async(primary_backend, dev_weights_, weights_buf_.data(), 0, weights_buf_.size() * sizeof(float));
             ggml_backend_synchronize(primary_backend);
@@ -837,7 +1016,7 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
              waves_[0].k_start == 0);
 
         if (single_wave_fast) {
-            // ZERO-BOUNCE FAST PATH: ffn_in, weights, H_base, and H_out stay 100% on GPU!
+            // ZERO-BOUNCE FAST PATH: ffn_in, weights, H_base, H_mid, and H_out stay 100% on GPU!
             // Only wave_slot_ids_ (K * T * 4 bytes = 32 bytes at T=1) crosses PCIe!
             if (!cache_.prepare_wave(primary_backend, local_l, host_w, waves_[0], wave_slot_ids_)) {
                 std::fprintf(stderr, "[-] ConstrainedMoEExecutor: Cache wave preparation failed at local layer %d\n", local_l);
@@ -851,11 +1030,17 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
             if (!ctx2) return false;
 
             RoutedExpertsExternalIO ext2;
-            ext2.ffn_in    = ggml_view_2d(ctx2, dev_ffn_in_, cfg.d_model, static_cast<int64_t>(n_tokens), dev_ffn_in_->nb[1], 0);
-            ext2.weights   = ggml_view_3d(ctx2, dev_weights_, 1, cfg.n_experts_used, static_cast<int64_t>(n_tokens),
-                                          dev_weights_->nb[1], dev_weights_->nb[2], 0);
-            ext2.H_base    = ggml_view_2d(ctx2, dev_h_base_, cfg.d_model, static_cast<int64_t>(n_tokens), dev_h_base_->nb[1], 0);
-            ext2.H_out_dst = ggml_view_2d(ctx2, dev_next,    cfg.d_model, static_cast<int64_t>(n_tokens), dev_next->nb[1],    0);
+            ext2.ffn_in          = ggml_view_2d(ctx2, dev_ffn_in_, cfg.d_model, static_cast<int64_t>(n_tokens), dev_ffn_in_->nb[1], 0);
+            ext2.weights         = ggml_view_3d(ctx2, dev_weights_, 1, cfg.n_experts_used, static_cast<int64_t>(n_tokens),
+                                                dev_weights_->nb[1], dev_weights_->nb[2], 0);
+            ext2.H_base          = ggml_view_2d(ctx2, dev_h_base_, cfg.d_model, static_cast<int64_t>(n_tokens), dev_h_base_->nb[1], 0);
+            if (active_w.has_dual_branch_moe() && dev_h_mid_) {
+                ext2.H_mid           = ggml_view_2d(ctx2, dev_h_mid_, cfg.d_model, static_cast<int64_t>(n_tokens), dev_h_mid_->nb[1], 0);
+                ext2.ffn_post_norm_2 = active_w.ffn_post_norm_2;
+                ext2.ffn_post_norm   = active_w.ffn_post_norm;
+            }
+            ext2.layer_out_scale = active_w.layer_out_scale;
+            ext2.H_out_dst       = ggml_view_2d(ctx2, dev_next,    cfg.d_model, static_cast<int64_t>(n_tokens), dev_next->nb[1],    0);
 
             RoutedExpertsGraphIO exp = build_routed_experts_graph(
                 ctx2, cfg, bv,
@@ -898,6 +1083,10 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
             h_out_tmp_.resize(n_tokens * D);
 
             ggml_backend_tensor_get_async(primary_backend, dev_h_base_,  h_base_buf_.data(),  0, h_base_buf_.size()  * sizeof(float));
+            if (active_w.has_dual_branch_moe() && dev_h_mid_) {
+                h_mid_buf_.resize(n_tokens * D);
+                ggml_backend_tensor_get_async(primary_backend, dev_h_mid_, h_mid_buf_.data(), 0, h_mid_buf_.size() * sizeof(float));
+            }
             ggml_backend_tensor_get_async(primary_backend, dev_ffn_in_,  ffn_in_buf_.data(),  0, ffn_in_buf_.size()  * sizeof(float));
             ggml_backend_tensor_get_async(primary_backend, dev_weights_, weights_buf_.data(), 0, weights_buf_.size() * sizeof(float));
             ggml_backend_synchronize(primary_backend);
@@ -982,7 +1171,8 @@ bool ConstrainedMoEExecutor::forward_layer(int                        local_laye
     const GraphBudget budget = estimate_graph_budget(cfg, 1);
 
     FusedGraphOptions single_opts;
-    single_opts.use_swiglu = stage1_opts_.use_swiglu;
+    single_opts.use_swiglu          = stage1_opts_.use_swiglu;
+    single_opts.global_layer_offset = layer_start_;
 
     struct ggml_context * ctx1 = ggml_init({ budget.ctx_bytes, nullptr, true });
     if (!ctx1) return false;
@@ -998,6 +1188,7 @@ bool ConstrainedMoEExecutor::forward_layer(int                        local_laye
     peak_scratch_bytes = std::max(peak_scratch_bytes, ggml_gallocr_get_buffer_size(primary_gallocr, 0));
 
     h_base_buf_.resize(n_tokens * D);
+    if (pre.H_mid) h_mid_buf_.resize(n_tokens * D);
     ffn_in_buf_.resize(n_tokens * D);
     ids_buf_.resize(n_tokens * K);
     weights_buf_.resize(n_tokens * K);
@@ -1015,6 +1206,9 @@ bool ConstrainedMoEExecutor::forward_layer(int                        local_laye
             return false;
         }
         ggml_backend_tensor_get(pre.H_base,          h_base_buf_.data(),  0, h_base_buf_.size()  * sizeof(float));
+        if (pre.H_mid) {
+            ggml_backend_tensor_get(pre.H_mid,       h_mid_buf_.data(),   0, h_mid_buf_.size()   * sizeof(float));
+        }
         ggml_backend_tensor_get(pre.ffn_in,          ffn_in_buf_.data(),  0, ffn_in_buf_.size()  * sizeof(float));
         ggml_backend_tensor_get(pre.selected_ids,    ids_buf_.data(),     0, ids_buf_.size()     * sizeof(int32_t));
         ggml_backend_tensor_get(pre.routing_weights, weights_buf_.data(), 0, weights_buf_.size() * sizeof(float));

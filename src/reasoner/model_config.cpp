@@ -425,15 +425,8 @@ bool ModelConfig::load_from_gguf(const struct gguf_context * gctx, const Reasoni
         if (ple_dim > 0) {
             std::fprintf(stderr,
                          "[-] ModelConfig: Gemma 4 per-layer input embeddings (dim=%d, e.g. E2B/E4B) "
-                         "are not yet supported (Tier 1 Dense 12B/31B supported)\n",
+                         "are not yet supported (Tier 1 Dense 12B/31B and Tier 2 MoE 26B-A4B supported)\n",
                          ple_dim);
-            return false;
-        }
-        if (is_moe()) {
-            std::fprintf(stderr,
-                         "[-] ModelConfig: Gemma 4 MoE (E=%d, e.g. 26B-A4B dual-branch router) "
-                         "is not yet supported (Tier 1 Dense 12B/31B supported)\n",
-                         n_experts);
             return false;
         }
     }
