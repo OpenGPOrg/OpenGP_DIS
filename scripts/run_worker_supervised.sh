@@ -29,12 +29,13 @@ trap cleanup INT TERM
 
 while [[ "$STOPPING" -eq 0 ]]; do
   echo "[Supervisor $(date '+%F %T')] Starting opengp_executor worker (config=$CFG)..."
-  if [[ "$(uname -s)" == "Darwin" ]] && command -v caffeinate >/dev/null 2>&1; then
-    caffeinate -dimsu "$BIN" --config "$CFG" --role worker &
-  else
+  DYLD_LIBRARY_PATH="$REPO_DIR/build:${DYLD_LIBRARY_PATH:-}" \
+  LD_LIBRARY_PATH="$REPO_DIR/build:${LD_LIBRARY_PATH:-}" \
     "$BIN" --config "$CFG" --role worker &
-  fi
   CHILD_PID=$!
+  if [[ "$(uname -s)" == "Darwin" ]] && command -v caffeinate >/dev/null 2>&1; then
+    caffeinate -dimsu -w "$CHILD_PID" &
+  fi
   wait "$CHILD_PID"
   RC=$?
   CHILD_PID=""
