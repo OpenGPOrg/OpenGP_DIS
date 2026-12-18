@@ -22,9 +22,7 @@ void print_usage(const char * prog) {
               << "  --models-dir <dir>       Directory containing *.gguf models (default: ./models)\n"
               << "  --listen-port <N>        P2P TCP listen port (default: 9001)\n"
               << "  --advertise-host <ip>    Reachable IP/host advertised to peers (default: 127.0.0.1)\n"
-              << "  --transport <mode>       ipv4_tcp | vsi_p2p | libp2p (default: ipv4_tcp)\n"
-              << "  --vsi-signaling <ws_url> Independent VSI_P2P signaling server URL\n"
-              << "  --vsi-allow-loopback     Include loopback UDP candidates for local VSI_P2P tests\n"
+              << "  --transport <mode>       ipv4_tcp | libp2p (default: ipv4_tcp)\n"
               << "  --libp2p-relay <maddr>   Add a Circuit Relay v2 /p2p/... multiaddr (repeatable)\n"
               << "  --libp2p-allow-loopback  Include loopback multiaddrs for local libp2p tests\n"
               << "  --wire-dtype fp16|fp32   Intermediate activation wire dtype (default: fp16)\n\n"
@@ -82,8 +80,6 @@ int main(int argc, char ** argv) {
         else if (arg == "--listen-port")    { cfg.communicator.listen_port = std::atoi(need("--listen-port").c_str()); }
         else if (arg == "--advertise-host") { cfg.communicator.advertise_host = need("--advertise-host"); }
         else if (arg == "--transport")      { cfg.communicator.transport = need("--transport"); }
-        else if (arg == "--vsi-signaling")  { cfg.communicator.vsi_p2p.signaling_ws_url = need("--vsi-signaling"); }
-        else if (arg == "--vsi-allow-loopback") { cfg.communicator.vsi_p2p.allow_loopback = true; }
         else if (arg == "--libp2p-relay")   { cfg.communicator.libp2p.relay_addrs.push_back(need("--libp2p-relay")); }
         else if (arg == "--libp2p-allow-loopback") { cfg.communicator.libp2p.allow_loopback = true; }
         else if (arg == "--wire-dtype")     { cfg.communicator.activation_dtype = need("--wire-dtype"); }

@@ -89,9 +89,8 @@ add_executable(opengp_server
 target_link_libraries(opengp_server PRIVATE opengp_responder_core Threads::Threads)
 
 # -----------------------------------------------------------------------------
-# 9. Vendored VSI_P2P Core, Optional go-libp2p Bridge & Distributed Executor CLI
+# 9. Optional go-libp2p Bridge & Distributed Executor CLI
 # -----------------------------------------------------------------------------
-add_subdirectory(vendor/vsi_p2p)
 
 set(OPENGP_LIBP2P "AUTO" CACHE STRING "Enable go-libp2p transport: AUTO, ON, OFF")
 set_property(CACHE OPENGP_LIBP2P PROPERTY STRINGS AUTO ON OFF)
@@ -104,7 +103,6 @@ set(OPENGP_DISTRIBUTED_SOURCES
     src/distributed/system_probe.cpp
     src/distributed/communicator.cpp
     src/distributed/tcp_communicator.cpp
-    src/distributed/vsi_communicator.cpp
     src/distributed/control_client.cpp
     src/distributed/executor.cpp
 )
@@ -155,7 +153,7 @@ endif()
 find_package(Threads REQUIRED)
 add_library(opengp_distributed_core STATIC ${OPENGP_DISTRIBUTED_SOURCES})
 
-target_link_libraries(opengp_distributed_core PUBLIC opengp_responder_core vsi_p2p_core Threads::Threads)
+target_link_libraries(opengp_distributed_core PUBLIC opengp_responder_core Threads::Threads)
 
 if (OPENGP_LIBP2P_ENABLED)
     add_dependencies(opengp_distributed_core opengp_libp2p_bridge)

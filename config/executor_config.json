@@ -24,15 +24,6 @@
     "io_timeout_ms": 600000,
     "tcp_nodelay": true,
     "max_message_mb": 128,
-    "vsi_p2p": {
-      "signaling_ws_url": "ws://140.245.231.0:8766",
-      "cc_profile": "wan",
-      "config_path": "config/vsi_cc_config.json",
-      "auto_accept": true,
-      "allow_loopback": false,
-      "enable_ipv4": true,
-      "probe_timeout_ms": 10000
-    },
     "libp2p": {
       "listen_addrs": [],
       "relay_addrs": [

@@ -1,6 +1,5 @@
 #include "distributed/communicator.h"
 #include "distributed/tcp_communicator.h"
-#include "distributed/vsi_communicator.h"
 #ifdef OPENGP_HAS_LIBP2P
 #include "distributed/libp2p_communicator.h"
 #endif
@@ -213,9 +212,6 @@ bool deserialize_wire_msg(const uint8_t *     data,
 std::unique_ptr<ICommunicator> create_communicator(const CommunicatorConfig & cfg, std::string & err) {
     if (cfg.transport == "ipv4_tcp" || cfg.transport.empty()) {
         return std::make_unique<Ipv4TcpCommunicator>();
-    }
-    if (cfg.transport == "vsi_p2p") {
-        return std::make_unique<VsiP2pCommunicator>();
     }
     if (cfg.transport == "libp2p") {
 #ifdef OPENGP_HAS_LIBP2P

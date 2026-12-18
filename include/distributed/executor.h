@@ -80,15 +80,18 @@ private:
                                 size_t &                  out_effective_ctx,
                                 std::string &             out_error);
     void handle_inspect_model(const server::JsonValue & msg);
+    void handle_prepare_transport(const server::JsonValue & msg);
     void handle_assign_stage(const server::JsonValue & msg);
     void handle_reset_session(const server::JsonValue & msg);
     void handle_unload_stage(const server::JsonValue & msg);
+    server::JsonValue build_session_config_json() const;
 
     void start_worker_data_thread();
     void stop_worker_data_thread();
     void worker_data_loop();
 
     ExecutorConfig                     cfg_;
+    CommunicatorConfig                 session_comm_cfg_;
     HardwareProfile                    hw_;
     std::map<std::string, std::string> models_map_;
     std::string                        self_node_id_;

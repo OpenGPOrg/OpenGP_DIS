@@ -1,0 +1,40 @@
+{
+  "coordinator": {
+    "ws_url": "ws://129.159.229.155:8765",
+    "heartbeat_interval_sec": 5.0,
+    "reconnect_backoff_ms": 2000
+  },
+  "node": {
+    "models_dir": "./models",
+    "device": "auto",
+    "gpu_id": -1,
+    "threads": 0,
+    "vram_contribution_pct": 0.85,
+    "kv_precision": "f16",
+    "lm_head_device": "auto"
+  },
+  "communicator": {
+    "transport": "libp2p",
+    "activation_dtype": "fp16",
+    "final_hidden_dtype": "fp32",
+    "listen_host": "0.0.0.0",
+    "listen_port": 9001,
+    "advertise_host": "",
+    "connect_timeout_ms": 15000,
+    "io_timeout_ms": 600000,
+    "tcp_nodelay": true,
+    "max_message_mb": 128,
+    "libp2p": {
+      "listen_addrs": [],
+      "relay_addrs": [
+        "/ip4/140.245.231.0/udp/4001/quic-v1/p2p/12D3KooWHXiSn9ppqZgXbFNeZfzVZLmMAsNGD32EGi3LXzqZQmrT",
+        "/ip4/140.245.231.0/tcp/4001/p2p/12D3KooWHXiSn9ppqZgXbFNeZfzVZLmMAsNGD32EGi3LXzqZQmrT"
+      ],
+      "enable_hole_punching": true,
+      "allow_loopback": false,
+      "enable_ipv4": true,
+      "force_relay": false,
+      "strict_direct_udp": true
+    }
+  }
+}

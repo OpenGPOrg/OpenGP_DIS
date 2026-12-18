@@ -75,7 +75,7 @@ struct CommTrafficStats {
     uint64_t rx_packets = 0;
 };
 
-// Abstract node_id-addressed peer communicator (Phase 1: IPv4 TCP, Phase 2: VSI_P2P)
+// Abstract node_id-addressed peer communicator (IPv4 TCP | libp2p)
 class ICommunicator {
 public:
     virtual ~ICommunicator() = default;
@@ -89,7 +89,6 @@ public:
     virtual void update_peer_directory(const std::unordered_map<std::string, std::string> & id_to_endpoint) = 0;
 
     // Called during ASSIGN_STAGE -> STAGE_READY window.
-    // Phase 1 ensures TCP listener is bound; Phase 2 triggers VSI_P2P discovery + hole punch.
     virtual bool prepare_links(const std::string & prev_node_id,
                                const std::string & next_node_id,
                                const std::string & head_node_id) = 0;
