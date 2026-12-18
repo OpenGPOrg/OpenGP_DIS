@@ -37,15 +37,18 @@ struct MoECachePoolSummary {
 };
 
 struct MoECacheStats {
-    uint64_t hits           = 0;
-    uint64_t misses         = 0;
-    uint64_t evictions      = 0;
-    uint64_t waves          = 0;
-    uint64_t bytes_uploaded = 0;
-    size_t   total_slots    = 0;
-    size_t   total_experts  = 0;
-    size_t   num_pools      = 0;
-    size_t   vram_bytes     = 0;
+    uint64_t hits              = 0;
+    uint64_t misses            = 0;
+    uint64_t evictions         = 0;
+    uint64_t waves             = 0;
+    uint64_t bytes_uploaded    = 0;
+    uint64_t cpu_bypass_layers = 0;
+    size_t   prewarmed_layers  = 0;
+    size_t   prewarmed_experts = 0;
+    size_t   total_slots       = 0;
+    size_t   total_experts     = 0;
+    size_t   num_pools         = 0;
+    size_t   vram_bytes        = 0;
     std::vector<MoECachePoolSummary> pools;
 };
 
@@ -82,7 +85,23 @@ public:
 
     int    pool_index_for_layer(int local_layer_idx) const;
     int    slots_for_layer(int local_layer_idx) const;
+    size_t slot_bytes_for_layer(int local_layer_idx) const;
     size_t vram_bytes() const { return stats_.vram_bytes; }
+
+    // Pre-populate as many complete leading MoE layers as fit in each pool's allocated slots
+    // using contiguous bulk H2D transfers (0 extra VRAM, 0 extra host RAM, monotonic file reads).
+    bool prewarm(const std::vector<LayerWeights> & host_layers,
+                 const std::vector<bool> &         layer_constrained,
+                 ggml_backend_t                    backend);
+
+    // Read-only O(K*T) lookup counting distinct selected experts and cache misses for a layer.
+    bool count_misses(int             local_layer_idx,
+                      const int32_t * selected_ids,
+                      int             k_used,
+                      int             n_tokens,
+                      int             n_experts,
+                      size_t &        out_unique,
+                      size_t &        out_misses) const;
 
     // Partition [K, T] model expert selections into bounded waves fitting in the layer's pool.
     bool plan_waves(int                  local_layer_idx,
@@ -116,12 +135,14 @@ public:
     BankTensors get_bank_for_layer(int local_layer_idx) const;
 
     const MoECacheStats & get_stats() const { return stats_; }
+    void record_cpu_bypass() { stats_.cpu_bypass_layers++; }
     void reset_stats() {
-        stats_.hits           = 0;
-        stats_.misses         = 0;
-        stats_.evictions      = 0;
-        stats_.waves          = 0;
-        stats_.bytes_uploaded = 0;
+        stats_.hits              = 0;
+        stats_.misses            = 0;
+        stats_.evictions         = 0;
+        stats_.waves             = 0;
+        stats_.bytes_uploaded    = 0;
+        stats_.cpu_bypass_layers = 0;
     }
 
 private:
@@ -144,6 +165,7 @@ private:
         struct ggml_tensor *         up_bank      = nullptr;
         struct ggml_tensor *         down_bank    = nullptr;
         std::vector<SlotEntry>       slots;
+        std::vector<int32_t>         free_slots; // O(1) free-slot stack (ascending slots popped from back)
         std::unordered_map<uint64_t, int32_t> key_to_slot;
         uint64_t                     clock       = 0;
     };

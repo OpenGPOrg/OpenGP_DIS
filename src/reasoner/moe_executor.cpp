@@ -174,6 +174,8 @@ void ConstrainedMoEExecutor::release() {
         cpu_threadpool_ = nullptr;
     }
     active_             = false;
+    is_gpu_             = false;
+    cpu_threads_req_    = 0;
     active_mode_        = MoEExecutionMode::RESIDENT;
     stage1_opts_        = FusedGraphOptions{};
     use_swiglu_experts_ = false;
@@ -186,28 +188,43 @@ void ConstrainedMoEExecutor::release() {
 }
 
 bool ConstrainedMoEExecutor::init_cpu_expert_backend(int n_threads) {
-    cpu_backend_ = ggml_backend_cpu_init();
-    if (!cpu_backend_) {
+    if (cpu_backend_ && cpu_gallocr_) return true;
+
+    ggml_backend_t           be  = ggml_backend_cpu_init();
+    struct ggml_threadpool * tp  = nullptr;
+    ggml_gallocr_t           gal = nullptr;
+    if (!be) {
         std::fprintf(stderr, "[-] ConstrainedMoEExecutor: ggml_backend_cpu_init failed\n");
         return false;
     }
-    cpu_threads_ = (n_threads > 0) ? n_threads : detect_optimal_cpu_threads();
-    ggml_backend_cpu_set_n_threads(cpu_backend_, cpu_threads_);
+    const int threads = (n_threads > 0) ? n_threads : detect_optimal_cpu_threads();
+    ggml_backend_cpu_set_n_threads(be, threads);
 
-    struct ggml_threadpool_params tp_params = ggml_threadpool_params_default(cpu_threads_);
+    struct ggml_threadpool_params tp_params = ggml_threadpool_params_default(threads);
     tp_params.poll = 0;
-    cpu_threadpool_ = ggml_threadpool_new(&tp_params);
-    if (cpu_threadpool_) {
-        ggml_backend_cpu_set_threadpool(cpu_backend_, cpu_threadpool_);
+    tp = ggml_threadpool_new(&tp_params);
+    if (tp) {
+        ggml_backend_cpu_set_threadpool(be, tp);
     }
 
-    cpu_gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu_backend_));
-    if (!cpu_gallocr_) {
+    gal = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+    if (!gal) {
         std::fprintf(stderr, "[-] ConstrainedMoEExecutor: Failed to create CPU expert gallocr\n");
-        release();
+        ggml_backend_free(be);
+        if (tp) ggml_threadpool_free(tp);
         return false;
     }
+
+    cpu_backend_    = be;
+    cpu_threadpool_ = tp;
+    cpu_gallocr_    = gal;
+    cpu_threads_    = threads;
     return true;
+}
+
+bool ConstrainedMoEExecutor::ensure_cpu_expert_backend() {
+    if (cpu_backend_ && cpu_gallocr_) return true;
+    return init_cpu_expert_backend(cpu_threads_req_);
 }
 
 bool ConstrainedMoEExecutor::init(const ModelConfig &      cfg,
@@ -237,13 +254,18 @@ bool ConstrainedMoEExecutor::init(const ModelConfig &      cfg,
     }
     if (!any_constrained) return true;
 
+    is_gpu_          = is_gpu;
+    cpu_threads_req_ = cpu_threads;
     layer_start_     = weights.get_layer_range().start;
     has_swa_         = cfg.has_swa();
     has_dual_branch_ = any_dual_branch;
     stage1_opts_.global_layer_offset = layer_start_;
 
     if (opts.moe_mode == MoEExecutionMode::HOST_CPU) {
-        if (!init_cpu_expert_backend(cpu_threads)) return false;
+        if (!init_cpu_expert_backend(cpu_threads)) {
+            release();
+            return false;
+        }
         active_mode_ = MoEExecutionMode::HOST_CPU;
         active_      = true;
         return true;
@@ -264,6 +286,12 @@ bool ConstrainedMoEExecutor::init(const ModelConfig &      cfg,
 
     if (cache_.init(host_layers, layer_constrained, primary_backend, cache_budget,
                     opts.moe_cache_slots, min_slots)) {
+        // Pre-warm complete leading MoE layers into VRAM at init via contiguous bulk H2D copies
+        // (eliminates cold-cache PCIe uploads during first prefill and sequentializes disk reads).
+        // Skip when forced_slots_per_pool > 0 or !is_gpu (synthetic CPU cache eviction tests).
+        if (is_gpu && opts.moe_cache_slots == 0) {
+            (void) cache_.prewarm(host_layers, layer_constrained, primary_backend);
+        }
         active_mode_ = MoEExecutionMode::GPU_CACHE;
         active_      = true;
         return true;
@@ -274,7 +302,10 @@ bool ConstrainedMoEExecutor::init(const ModelConfig &      cfg,
                      "[!] ConstrainedMoEExecutor: Remaining VRAM (%.1f MB) below GPU cache threshold — "
                      "using HOST_CPU zero-VRAM expert execution\n",
                      cache_budget / (1024.0 * 1024.0));
-        if (!init_cpu_expert_backend(cpu_threads)) return false;
+        if (!init_cpu_expert_backend(cpu_threads)) {
+            release();
+            return false;
+        }
         active_mode_ = MoEExecutionMode::HOST_CPU;
         active_      = true;
         return true;
@@ -980,7 +1011,7 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
         // ---------------------------------------------------------------------
         // Constrained Sparse MoE Stage 2
         // ---------------------------------------------------------------------
-        if (active_mode_ == MoEExecutionMode::HOST_CPU) {
+        auto execute_host_cpu_stage2 = [&]() -> bool {
             h_base_buf_.resize(n_tokens * D);
             ffn_in_buf_.resize(n_tokens * D);
             weights_buf_.resize(n_tokens * K);
@@ -999,6 +1030,13 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
                 return false;
             }
             ggml_backend_tensor_set_async(primary_backend, dev_next, h_out_tmp_.data(), 0, h_out_tmp_.size() * sizeof(float));
+            return true;
+        };
+
+        if (active_mode_ == MoEExecutionMode::HOST_CPU) {
+            if (!execute_host_cpu_stage2()) {
+                return false;
+            }
             continue;
         }
 
@@ -1007,6 +1045,37 @@ bool ConstrainedMoEExecutor::forward_batch(const ModelConfig &   cfg,
                                static_cast<int>(K), static_cast<int>(n_tokens), cfg.n_experts, waves_)) {
             std::fprintf(stderr, "[-] ConstrainedMoEExecutor: Wave planning failed at local layer %d\n", local_l);
             return false;
+        }
+
+        // Hybrid Prefill CPU Bypass:
+        // During multi-token prefill on GPU, overflow layers with heavy cache-miss transfer volume
+        // (>=32 MiB uncached AND >=50% miss ratio, or multi-wave pressure >=8 MiB) would otherwise
+        // stream hundreds of MB over PCIe AND evict pre-warmed/hot experts needed for decode.
+        // Running those overflow prefill layers directly on the zero-copy mmap CPU threadpool avoids
+        // both PCIe upload latency and cache thrash, while keeping decode (n_tokens == 1) and
+        // pre-warmed GPU layers 100% on GPU.
+        constexpr size_t kPrefillCpuBypassMinTokens      = 8;
+        constexpr size_t kPrefillCpuBypassMinBytes       = 32ULL * 1024ULL * 1024ULL;
+        constexpr size_t kPrefillCpuBypassMultiWaveBytes =  8ULL * 1024ULL * 1024ULL;
+        if (is_gpu_ && n_tokens >= kPrefillCpuBypassMinTokens) {
+            size_t n_unique = 0;
+            size_t n_misses = 0;
+            if (cache_.count_misses(local_l, ids_buf_.data(),
+                                    static_cast<int>(K), static_cast<int>(n_tokens), cfg.n_experts,
+                                    n_unique, n_misses)) {
+                const size_t miss_bytes = n_misses * cache_.slot_bytes_for_layer(local_l);
+                const bool high_miss_overflow =
+                    (miss_bytes >= kPrefillCpuBypassMinBytes && n_misses * 2 >= n_unique);
+                const bool heavy_multi_wave =
+                    (waves_.size() > 1 && miss_bytes >= kPrefillCpuBypassMultiWaveBytes);
+                if ((heavy_multi_wave || high_miss_overflow) && ensure_cpu_expert_backend()) {
+                    if (!execute_host_cpu_stage2()) {
+                        return false;
+                    }
+                    cache_.record_cpu_bypass();
+                    continue;
+                }
+            }
         }
 
         const bool single_wave_fast =

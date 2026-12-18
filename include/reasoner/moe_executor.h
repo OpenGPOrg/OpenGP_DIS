@@ -107,6 +107,7 @@ public:
 
 private:
     bool init_cpu_expert_backend(int n_threads);
+    bool ensure_cpu_expert_backend();
     void release_handoff_buffers();
     bool ensure_handoff_buffers(ggml_backend_t primary_backend,
                                 int64_t        d_model,
@@ -134,6 +135,8 @@ private:
                                         size_t &             peak_scratch_bytes);
 
     bool              active_             = false;
+    bool              is_gpu_             = false;
+    int               cpu_threads_req_    = 0;
     MoEExecutionMode  active_mode_        = MoEExecutionMode::RESIDENT;
     FusedGraphOptions stage1_opts_;
     bool              use_swiglu_experts_ = false;

@@ -258,6 +258,7 @@ int main(int argc, char ** argv) {
             std::cout << "[MoE Policy] Mode       : GPU_CACHE (pools=" << cs.num_pools
                       << ", slots=" << cs.total_slots << "/" << cs.total_experts
                       << " [" << std::setprecision(1) << cov_pct << "%]"
+                      << ", prewarmed=" << cs.prewarmed_layers << "L"
                       << ", cache_mem=" << std::setprecision(1) << (cs.vram_bytes / (1024.0 * 1024.0)) << " MB";
             if (cs.pools.size() > 1) {
                 std::cout << " |";
@@ -305,7 +306,11 @@ int main(int argc, char ** argv) {
                   << ", misses=" << cs.misses
                   << ", evictions=" << cs.evictions
                   << ", waves=" << cs.waves
-                  << ", uploaded=" << std::setprecision(1) << (cs.bytes_uploaded / (1024.0 * 1024.0)) << " MB\n";
+                  << ", uploaded=" << std::setprecision(1) << (cs.bytes_uploaded / (1024.0 * 1024.0)) << " MB";
+        if (cs.cpu_bypass_layers > 0) {
+            std::cout << ", prefill_cpu_bypass=" << cs.cpu_bypass_layers << "L";
+        }
+        std::cout << "\n";
     }
 
     if (!r_out.layer_l2_norms.empty()) {

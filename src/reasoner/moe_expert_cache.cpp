@@ -66,24 +66,66 @@ size_t exact_pool_alloc_bytes(ggml_backend_buffer_type_t buft,
     return total;
 }
 
-void prefetch_expert_slice(const struct ggml_tensor * src_bank, int32_t src_expert) {
+void prefetch_expert_range(const struct ggml_tensor * src_bank, int32_t src_expert_start, int32_t count) {
 #ifdef __linux__
-    if (!src_bank || !src_bank->data || src_expert < 0 || src_expert >= src_bank->ne[2]) return;
+    if (!src_bank || !src_bank->data || count <= 0 || src_expert_start < 0) return;
+    if (src_expert_start > src_bank->ne[2] || count > src_bank->ne[2] - src_expert_start) return;
     if (!ggml_is_contiguous(src_bank)) return;
     const size_t src_total = ggml_nbytes(src_bank);
     const size_t slice_sz  = src_bank->nb[2];
-    const size_t src_off   = static_cast<size_t>(src_expert) * slice_sz;
-    if (slice_sz == 0 || src_off > src_total || slice_sz > src_total - src_off) return;
+    if (slice_sz == 0) return;
+    const size_t src_off   = static_cast<size_t>(src_expert_start) * slice_sz;
+    const size_t range_sz  = static_cast<size_t>(count) * slice_sz;
+    if (src_off > src_total || range_sz > src_total - src_off) return;
 
     static const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     const uintptr_t addr        = reinterpret_cast<uintptr_t>(src_bank->data) + src_off;
     const uintptr_t aligned     = addr & ~(page_sz - 1);
-    const size_t    len         = slice_sz + static_cast<size_t>(addr - aligned);
+    const size_t    len         = range_sz + static_cast<size_t>(addr - aligned);
     (void) madvise(reinterpret_cast<void *>(aligned), len, MADV_WILLNEED);
 #else
     (void) src_bank;
-    (void) src_expert;
+    (void) src_expert_start;
+    (void) count;
 #endif
+}
+
+void prefetch_expert_slice(const struct ggml_tensor * src_bank, int32_t src_expert) {
+    prefetch_expert_range(src_bank, src_expert, 1);
+}
+
+bool upload_expert_range(struct ggml_tensor *       dst_bank,
+                         int                        dst_slot_start,
+                         const struct ggml_tensor * src_bank,
+                         int32_t                    src_expert_start,
+                         int32_t                    count,
+                         size_t &                   out_bytes) {
+    if (!dst_bank || !src_bank || !src_bank->data || count <= 0) return false;
+    if (dst_slot_start < 0 || dst_slot_start > dst_bank->ne[2] || count > dst_bank->ne[2] - dst_slot_start) return false;
+    if (src_expert_start < 0 || src_expert_start > src_bank->ne[2] || count > src_bank->ne[2] - src_expert_start) return false;
+    if (dst_bank->type != src_bank->type ||
+        dst_bank->ne[0] != src_bank->ne[0] ||
+        dst_bank->ne[1] != src_bank->ne[1]) {
+        return false;
+    }
+    if (!ggml_is_contiguous(dst_bank) || !ggml_is_contiguous(src_bank)) return false;
+
+    const size_t src_total = ggml_nbytes(src_bank);
+    const size_t dst_total = ggml_nbytes(dst_bank);
+    const size_t slice_sz  = src_bank->nb[2];
+    if (slice_sz == 0 || dst_bank->nb[2] != slice_sz) return false;
+
+    const size_t src_off   = static_cast<size_t>(src_expert_start) * slice_sz;
+    const size_t dst_off   = static_cast<size_t>(dst_slot_start) * slice_sz;
+    const size_t range_sz  = static_cast<size_t>(count) * slice_sz;
+    if (src_off > src_total || range_sz > src_total - src_off) return false;
+    if (dst_off > dst_total || range_sz > dst_total - dst_off) return false;
+
+    prefetch_expert_range(src_bank, src_expert_start, count);
+    const uint8_t * src_ptr = static_cast<const uint8_t *>(src_bank->data) + src_off;
+    ggml_backend_tensor_set(dst_bank, src_ptr, dst_off, range_sz);
+    out_bytes = range_sz;
+    return true;
 }
 
 bool upload_expert_slice(ggml_backend_t             backend,
@@ -143,6 +185,7 @@ void MoEExpertCache::release() {
         p.up_bank      = nullptr;
         p.down_bank    = nullptr;
         p.slots.clear();
+        p.free_slots.clear();
         p.key_to_slot.clear();
     }
     pools_.clear();
@@ -337,6 +380,10 @@ bool MoEExpertCache::init(const std::vector<LayerWeights> & host_layers,
         LayoutPool & lp = pools_[p];
         lp.n_slots = pool_slots[p];
         lp.slots.assign(static_cast<size_t>(lp.n_slots), SlotEntry{});
+        lp.free_slots.resize(static_cast<size_t>(lp.n_slots));
+        for (int s = 0; s < lp.n_slots; ++s) {
+            lp.free_slots[static_cast<size_t>(s)] = static_cast<int32_t>(lp.n_slots - 1 - s);
+        }
 
         const size_t meta_bytes = ggml_tensor_overhead() * 4 + 1024;
         lp.ctx = ggml_init({ meta_bytes, nullptr, true });
@@ -401,6 +448,11 @@ int MoEExpertCache::slots_for_layer(int local_layer_idx) const {
     return (pi >= 0) ? pools_[static_cast<size_t>(pi)].n_slots : 0;
 }
 
+size_t MoEExpertCache::slot_bytes_for_layer(int local_layer_idx) const {
+    const int pi = pool_index_for_layer(local_layer_idx);
+    return (pi >= 0) ? pools_[static_cast<size_t>(pi)].slot_bytes : 0;
+}
+
 MoEExpertCache::BankTensors MoEExpertCache::get_bank_for_layer(int local_layer_idx) const {
     BankTensors b;
     const int pi = pool_index_for_layer(local_layer_idx);
@@ -412,6 +464,118 @@ MoEExpertCache::BankTensors MoEExpertCache::get_bank_for_layer(int local_layer_i
     b.down    = lp.down_bank;
     b.n_slots = lp.n_slots;
     return b;
+}
+
+bool MoEExpertCache::prewarm(const std::vector<LayerWeights> & host_layers,
+                             const std::vector<bool> &         layer_constrained,
+                             ggml_backend_t                    backend) {
+    if (!initialized_ || !backend || host_layers.size() != layer_constrained.size()) {
+        return false;
+    }
+
+    const size_t n_layers = host_layers.size();
+    for (size_t l = 0; l < n_layers; ++l) {
+        if (!layer_constrained[l]) continue;
+        const int pi = pool_index_for_layer(static_cast<int>(l));
+        if (pi < 0) continue;
+
+        const LayerWeights & lw = host_layers[l];
+        if (!lw.ffn_down_exps || lw.ffn_down_exps->ne[2] <= 0) continue;
+        const int32_t n_exp = static_cast<int32_t>(lw.ffn_down_exps->ne[2]);
+
+        LayoutPool & lp = pools_[static_cast<size_t>(pi)];
+        // Only pre-warm complete layers so prefill gets 100% GPU hits on leading layers
+        // without triggering multi-wave thrashing on partial boundary layers.
+        if (lp.free_slots.size() < static_cast<size_t>(n_exp)) {
+            continue;
+        }
+
+        // Verify the top `n_exp` free slots form a strictly contiguous ascending range [base .. base + n_exp - 1]
+        const int32_t base_slot = lp.free_slots.back();
+        bool contiguous = (base_slot >= 0 && n_exp <= lp.n_slots - base_slot);
+        for (int32_t i = 0; contiguous && i < n_exp; ++i) {
+            const size_t idx = lp.free_slots.size() - 1 - static_cast<size_t>(i);
+            if (lp.free_slots[idx] != base_slot + i || lp.slots[static_cast<size_t>(base_slot + i)].valid) {
+                contiguous = false;
+            }
+        }
+        if (!contiguous) {
+            continue;
+        }
+
+        size_t b_gate = 0, b_up = 0, b_down = 0;
+        bool ok = false;
+        try {
+            if (lp.key.fused_gate_up) {
+                ok = upload_expert_range(lp.gate_up_bank, base_slot, lw.ffn_gate_up_exps, 0, n_exp, b_gate) &&
+                     upload_expert_range(lp.down_bank,    base_slot, lw.ffn_down_exps,    0, n_exp, b_down);
+            } else {
+                ok = upload_expert_range(lp.gate_bank, base_slot, lw.ffn_gate_exps, 0, n_exp, b_gate) &&
+                     upload_expert_range(lp.up_bank,   base_slot, lw.ffn_up_exps,   0, n_exp, b_up) &&
+                     upload_expert_range(lp.down_bank, base_slot, lw.ffn_down_exps, 0, n_exp, b_down);
+            }
+        } catch (const std::exception & ex) {
+            std::fprintf(stderr, "[-] MoEExpertCache::prewarm: Upload exception at local layer %zu: %s\n",
+                         l, ex.what());
+            ok = false;
+        } catch (...) {
+            ok = false;
+        }
+
+        if (!ok) {
+            // Stop prewarming cleanly on upload error; already-committed layers remain valid.
+            return false;
+        }
+
+        // Atomic commit of the entire prewarmed layer
+        lp.free_slots.resize(lp.free_slots.size() - static_cast<size_t>(n_exp));
+        for (int32_t e = 0; e < n_exp; ++e) {
+            const int32_t slot = base_slot + e;
+            SlotEntry & se = lp.slots[static_cast<size_t>(slot)];
+            se.local_layer = static_cast<int>(l);
+            se.expert_id   = e;
+            se.valid       = true;
+            se.pinned      = false;
+            se.last_use    = ++lp.clock;
+            lp.key_to_slot[make_slot_key(static_cast<int>(l), e)] = slot;
+        }
+        stats_.prewarmed_layers  += 1;
+        stats_.prewarmed_experts += static_cast<size_t>(n_exp);
+    }
+
+    return true;
+}
+
+bool MoEExpertCache::count_misses(int             local_layer_idx,
+                                  const int32_t * selected_ids,
+                                  int             k_used,
+                                  int             n_tokens,
+                                  int             n_experts,
+                                  size_t &        out_unique,
+                                  size_t &        out_misses) const {
+    out_unique = 0;
+    out_misses = 0;
+    if (!initialized_ || !selected_ids || k_used <= 0 || n_tokens <= 0 || n_experts <= 0) {
+        return false;
+    }
+    const int pi = pool_index_for_layer(local_layer_idx);
+    if (pi < 0) return false;
+    const LayoutPool & lp = pools_[static_cast<size_t>(pi)];
+
+    std::vector<uint8_t> seen(static_cast<size_t>(n_experts), 0);
+    const size_t total = static_cast<size_t>(k_used) * static_cast<size_t>(n_tokens);
+    for (size_t i = 0; i < total; ++i) {
+        const int32_t eid = selected_ids[i];
+        if (eid < 0 || eid >= n_experts) return false;
+        if (!seen[static_cast<size_t>(eid)]) {
+            seen[static_cast<size_t>(eid)] = 1;
+            ++out_unique;
+            if (lp.key_to_slot.find(make_slot_key(local_layer_idx, eid)) == lp.key_to_slot.end()) {
+                ++out_misses;
+            }
+        }
+    }
+    return true;
 }
 
 bool MoEExpertCache::plan_waves(int                    local_layer_idx,
@@ -559,27 +723,30 @@ bool MoEExpertCache::prepare_wave(ggml_backend_t         backend,
             }
         }
 
-        size_t free_slots = 0;
-        for (const auto & s : lp.slots) {
-            if (!s.valid) ++free_slots;
-        }
-        if (misses.size() > free_slots) {
+        if (misses.size() > lp.free_slots.size()) {
             ggml_backend_synchronize(backend);
         }
 
         for (int32_t eid : misses) {
             int victim = -1;
-            uint64_t oldest = std::numeric_limits<uint64_t>::max();
-            for (int s = 0; s < lp.n_slots; ++s) {
-                const SlotEntry & e = lp.slots[static_cast<size_t>(s)];
-                if (e.pinned) continue;
-                if (!e.valid) {
-                    victim = s;
-                    break;
-                }
-                if (e.last_use < oldest) {
-                    oldest = e.last_use;
-                    victim = s;
+            bool popped_free = false;
+            if (!lp.free_slots.empty()) {
+                victim = lp.free_slots.back();
+                lp.free_slots.pop_back();
+                popped_free = true;
+            } else {
+                uint64_t oldest = std::numeric_limits<uint64_t>::max();
+                for (int s = 0; s < lp.n_slots; ++s) {
+                    const SlotEntry & e = lp.slots[static_cast<size_t>(s)];
+                    if (e.pinned) continue;
+                    if (!e.valid) {
+                        victim = s;
+                        break;
+                    }
+                    if (e.last_use < oldest) {
+                        oldest = e.last_use;
+                        victim = s;
+                    }
                 }
             }
             if (victim < 0) return false;
@@ -618,6 +785,9 @@ bool MoEExpertCache::prepare_wave(ggml_backend_t         backend,
                 v.pinned      = false;
                 v.local_layer = -1;
                 v.expert_id   = -1;
+                if (popped_free || !v.valid) {
+                    lp.free_slots.push_back(static_cast<int32_t>(victim));
+                }
                 return false;
             }
 
