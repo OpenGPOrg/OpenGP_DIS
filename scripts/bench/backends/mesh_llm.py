@@ -142,12 +142,13 @@ class MeshLlmBackend(BenchmarkBackend):
 
         with tempfile.TemporaryDirectory(prefix="mesh-bench-") as directory:
             settings = Path(directory) / "config.toml"
-            settings.write_text(
+            toml = (
                 f'[defaults.model_fit]\ncache_type_k = "{config.kv_precision}"\n'
                 f'cache_type_v = "{config.kv_precision}"\n'
-                f'[defaults.throughput]\nthreads = {config.threads}\nthreads_batch = {config.threads}\n',
-                encoding="utf-8",
             )
+            if config.threads > 0:
+                toml += f'[defaults.throughput]\nthreads = {config.threads}\nthreads_batch = {config.threads}\n'
+            settings.write_text(toml, encoding="utf-8")
             cmd.extend(["--config", str(settings), "--no-draft"])
             if not config.allow_prefix_cache:
                 cmd.extend(["--kv-cache-disk", "off"])
