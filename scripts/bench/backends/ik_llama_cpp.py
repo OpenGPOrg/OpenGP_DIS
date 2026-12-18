@@ -79,7 +79,7 @@ class IkLlamaCppBackend(BenchmarkBackend):
         flags, env, mode_note = runtime_flags(config)
         base_cmd = [str(binary), "-m", str(config.model), "-c", str(config.ctx_size), *flags]
         if http:
-            base_cmd.extend(["--host", "127.0.0.1", "--port", str(config.mesh_port), "-np", "1"])
+            base_cmd.extend(["--jinja", "--host", "127.0.0.1", "--port", str(config.mesh_port), "-np", "1"])
             return run_server(self.name, config, base_cmd, env, measure_request)
 
         base_cmd.extend(["--temp", "0", "--no-display-prompt", "-fa", "on"])
