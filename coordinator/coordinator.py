@@ -143,8 +143,39 @@ class CoordinatorServer:
             pass
         finally:
             if node_id and self._nodes.get(node_id) and self._nodes[node_id].ws is ws:
+                dead_node = self._nodes.pop(node_id, None)
                 log.info("Node disconnected: %s", node_id)
-                self._nodes.pop(node_id, None)
+                if dead_node and dead_node.session_id:
+                    await self._release_session_on_disconnect(node_id, dead_node.session_id)
+
+    async def _release_session_on_disconnect(self, dead_node_id: str, session_id: str) -> None:
+        stages = self._sessions.pop(session_id, None)
+        if not stages:
+            return
+        released = 0
+
+        async def _unload_peer(st: PlannedStage) -> None:
+            nonlocal released
+            if st.node_id == dead_node_id:
+                return
+            node = self._nodes.get(st.node_id)
+            if not node:
+                return
+            node.state = "IDLE"
+            node.session_id = ""
+            released += 1
+            try:
+                await self._rpc(node, {"type": "UNLOAD_STAGE", "session_id": session_id}, timeout=5.0)
+            except Exception as exc:
+                log.debug("UNLOAD_STAGE to %s on disconnect failed: %s", st.node_id, exc)
+
+        await asyncio.gather(*(_unload_peer(st) for st in stages), return_exceptions=True)
+        log.warning(
+            "Node %s disconnected during session=%s — released %d surviving peer(s) to IDLE",
+            dead_node_id,
+            session_id,
+            released,
+        )
 
     async def _on_register(self, ws: Any, msg: Dict[str, Any]) -> str:
         node_id = msg.get("node_id") or self._next_node_id()

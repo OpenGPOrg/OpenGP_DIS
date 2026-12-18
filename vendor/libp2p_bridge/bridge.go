@@ -25,6 +25,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
+	"github.com/libp2p/go-libp2p/p2p/protocol/ping"
 	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ma "github.com/multiformats/go-multiaddr"
@@ -65,9 +66,10 @@ type nodeInstance struct {
 	forceDCUtR      bool
 	relayAddrs      []string // reserved /p2p-circuit multiaddrs
 
-	mu      sync.Mutex
-	streams map[peer.ID]network.Stream
-	inbox   map[peer.ID]chan []byte
+	mu        sync.Mutex
+	streams   map[peer.ID]network.Stream
+	inbox     map[peer.ID]chan []byte
+	keepalive map[peer.ID]bool
 }
 
 var (
@@ -258,7 +260,8 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 		strictDirectUDP: strictUDP,
 		forceDCUtR:      fDCUtR,
 		streams:         make(map[peer.ID]network.Stream),
-		inbox:         make(map[peer.ID]chan []byte),
+		inbox:           make(map[peer.ID]chan []byte),
+		keepalive:       make(map[peer.ID]bool),
 	}
 
 	h.SetStreamHandler(actProtocol, inst.handleStream)
@@ -551,6 +554,7 @@ func opengp_libp2p_connect(handle C.int, peerAddrsCSV *C.char, timeoutMS C.int, 
 		}
 	}
 	fmt.Printf("[libp2p] Connected to %s via %s\n", targetPID.String(), bestPath)
+	inst.startKeepalive(targetPID)
 
 	// Write peer ID string back to caller buffer
 	if outPeerID != nil && outPeerIDLen > 0 {
@@ -564,6 +568,38 @@ func opengp_libp2p_connect(handle C.int, peerAddrsCSV *C.char, timeoutMS C.int, 
 		dst[n] = 0
 	}
 	return 0
+}
+
+func (n *nodeInstance) startKeepalive(pid peer.ID) {
+	n.mu.Lock()
+	if n.keepalive == nil {
+		n.keepalive = make(map[peer.ID]bool)
+	}
+	if n.keepalive[pid] {
+		n.mu.Unlock()
+		return
+	}
+	n.keepalive[pid] = true
+	n.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-n.ctx.Done():
+				return
+			case <-ticker.C:
+				pctx, pcancel := context.WithTimeout(n.ctx, 4*time.Second)
+				ch := ping.Ping(pctx, n.h, pid)
+				select {
+				case <-ch:
+				case <-pctx.Done():
+				}
+				pcancel()
+			}
+		}
+	}()
 }
 
 func (n *nodeInstance) getOrOpenStream(pid peer.ID, timeout time.Duration) (network.Stream, error) {
