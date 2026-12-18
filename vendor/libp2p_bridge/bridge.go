@@ -24,6 +24,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
+	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ma "github.com/multiformats/go-multiaddr"
@@ -31,6 +32,26 @@ import (
 
 const actProtocol = protocol.ID("/opengp/act/1.0.0")
 const maxFrameBytes = 512 * 1024 * 1024 // 512 MiB safety cap
+
+type dcutrTracer struct{}
+
+func (d *dcutrTracer) Trace(evt *holepunch.Event) {
+	if evt == nil {
+		return
+	}
+	switch e := evt.Evt.(type) {
+	case *holepunch.StartHolePunchEvt:
+		fmt.Printf("[libp2p][DCUtR] Start punch to %s (rtt=%v, remote_addrs=%v)\n", evt.Remote, e.RTT, e.RemoteAddrs)
+	case *holepunch.HolePunchAttemptEvt:
+		fmt.Printf("[libp2p][DCUtR] Punch attempt #%d to %s\n", e.Attempt, evt.Remote)
+	case *holepunch.EndHolePunchEvt:
+		fmt.Printf("[libp2p][DCUtR] End punch to %s (success=%v, elapsed=%v, err=%q)\n", evt.Remote, e.Success, e.EllapsedTime, e.Error)
+	case *holepunch.DirectDialEvt:
+		fmt.Printf("[libp2p][DCUtR] Direct dial to %s (success=%v, elapsed=%v, err=%q)\n", evt.Remote, e.Success, e.EllapsedTime, e.Error)
+	case *holepunch.ProtocolErrorEvt:
+		fmt.Printf("[libp2p][DCUtR] Protocol error with %s: %s\n", evt.Remote, e.Error)
+	}
+}
 
 type nodeInstance struct {
 	ctx           context.Context
@@ -213,7 +234,7 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 		opts = append(opts, libp2p.NATPortMap())
 	}
 	if holePunch {
-		opts = append(opts, libp2p.EnableHolePunching())
+		opts = append(opts, libp2p.EnableHolePunching(holepunch.WithTracer(&dcutrTracer{})))
 	}
 	if len(staticRelays) > 0 {
 		opts = append(opts, libp2p.EnableAutoRelayWithStaticRelays(staticRelays))
@@ -265,6 +286,30 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 	}
 	if strictRelay && len(inst.relayAddrs) == 0 {
 		fmt.Printf("[libp2p] Warning: force_relay=true but no Circuit Relay v2 slots were reserved!\n")
+	}
+
+	if holePunch && len(inst.relayAddrs) > 0 {
+		readyStart := time.Now()
+		readyDeadline := readyStart.Add(4000 * time.Millisecond)
+		dcutrReady := false
+		for time.Now().Before(readyDeadline) {
+			for _, p := range h.Mux().Protocols() {
+				if p == holepunch.Protocol {
+					dcutrReady = true
+					break
+				}
+			}
+			if dcutrReady {
+				time.Sleep(100 * time.Millisecond) // allow newHolePuncher to attach network notifiee
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if dcutrReady {
+			fmt.Printf("[libp2p] DCUtR ready (%dms)\n", time.Since(readyStart).Milliseconds())
+		} else {
+			fmt.Printf("[libp2p] Warning: DCUtR not ready after 4000ms (no public address observed via Identify)\n")
+		}
 	}
 
 	instMu.Lock()
@@ -446,10 +491,10 @@ func opengp_libp2p_connect(handle C.int, peerAddrsCSV *C.char, timeoutMS C.int, 
 		}
 		connected = true
 		if inst.strictDirectUDP {
-			// Wait up to 5000ms for DCUtR to upgrade from relay to direct UDP/QUIC
+			// Wait up to 10000ms for DCUtR to upgrade from relay to direct UDP/QUIC
 			var directUDPPath string
 			waitStart := time.Now()
-			deadline := waitStart.Add(5000 * time.Millisecond)
+			deadline := waitStart.Add(10000 * time.Millisecond)
 			for time.Now().Before(deadline) {
 				for _, c := range inst.h.Network().ConnsToPeer(targetPID) {
 					r := c.RemoteMultiaddr().String()
