@@ -2,11 +2,9 @@
 """
 Reusable multi-backend LLM inference benchmark entrypoint for OpenGP.
 
-Delegates to the modular `bench` package in `scripts/bench/` supporting:
-  - opengp        (Inference-System/build/opengp_infer)
-  - llama_cpp     (others/llama_cpp/build/bin/llama-completion)
-  - ik_llama_cpp  (others/ik_llama_cpp/build/bin/llama-cli)
-  - mesh_llm      (others/mesh-llm/target/release/mesh-llm)
+The default HTTP measurement compares single-request latency across local
+OpenGP, llama.cpp, ik_llama.cpp and mesh-llm servers. Use --measurement native
+for diagnostic engine counters from the CLI and mesh server adapters.
 """
 
 from __future__ import annotations

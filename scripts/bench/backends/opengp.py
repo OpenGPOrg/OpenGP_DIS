@@ -15,6 +15,7 @@ from ..utils import (
     summarize_runs,
 )
 from .base import BenchmarkBackend
+from .http_server import measure_request, run_server
 
 _PREFILL_RE = re.compile(
     r"^\[Stats\]\s+Prefill\s*:\s*(\d+)\s+tokens\s+in\s+([0-9.]+)\s+ms\s+\(([0-9.]+)\s+tok/s\)",
@@ -31,7 +32,8 @@ class OpenGPBackend(BenchmarkBackend):
     supported_devices = {"cpu", "gpu", "auto"}
 
     def run(self, config: BenchmarkConfig) -> BackendSummary:
-        binary = Path(config.opengp_bin)
+        http = config.measurement == "http"
+        binary = Path(config.opengp_server_bin if http else config.opengp_bin)
         if not binary.is_file() or not os.access(binary, os.X_OK):
             return BackendSummary(
                 backend=self.name,
@@ -52,19 +54,23 @@ class OpenGPBackend(BenchmarkBackend):
         if config.threads > 0:
             common_flags.extend(["--threads", str(config.threads)])
         if config.device != "cpu":
-            common_flags.extend([
-                "--vram-util", f"{config.vram_util:.2f}",
-                "--moe-mode", config.moe_mode,
-            ])
+            common_flags.extend(["--vram-util", str(config.vram_util)])
+            if not http:
+                common_flags.extend(["--moe-mode", config.moe_mode])
+            elif config.moe_mode != "auto":
+                return BackendSummary(self.name, "skipped", "opengp_server supports automatic MoE placement only")
             if config.gpu_id is not None:
                 common_flags.extend(["--gpu-id", str(config.gpu_id)])
-
-        base_cmd = common_flags + ["--max-tokens", str(config.max_tokens)]
 
         env = os.environ.copy()
         if config.device == "cpu":
             env["OPENGP_DISABLE_VULKAN"] = "1"
 
+        if http:
+            cmd = common_flags + ["--host", "127.0.0.1", "--port", str(config.mesh_port)]
+            return run_server(self.name, config, cmd, env, measure_request)
+
+        base_cmd = common_flags + ["--max-tokens", str(config.max_tokens)]
         gpu_note = f", vram_util={config.vram_util:.2f}, moe={config.moe_mode}" if config.device != "cpu" else ""
         print(f"\n>>> Benchmarking OpenGP ({binary} --device {config.device}{gpu_note})")
         for w in range(config.warmup):
@@ -84,9 +90,10 @@ class OpenGPBackend(BenchmarkBackend):
                     print(res.stdout[-1200:])
                 return BackendSummary(backend=self.name, status="error", reason=detail)
 
+        failures = {}
         runs: list[RunResult] = []
         for i in range(1, config.iterations + 1):
-            if i > 1 and config.iter_cooldown > 0:
+            if i > 1 and (config.iter_cooldown > 0 or config.max_cpu_temp > 0):
                 cooldown_sleep(config.iter_cooldown, f"{self.name} iter {i}", max_cpu_temp=config.max_cpu_temp)
             print(f"  [Run {i}/{config.iterations}] ", end="", flush=True)
             iter_prompt = get_iteration_prompt(config, i)
@@ -104,12 +111,18 @@ class OpenGPBackend(BenchmarkBackend):
 
             if proc.abort_reason:
                 print(f"ABORTED ({proc.abort_reason})")
-                return BackendSummary(backend=self.name, status="error", reason=proc.abort_reason)
+                summary = summarize_runs(self.name, runs)
+                summary.status = "partial" if runs else "error"
+                failures[i] = proc.abort_reason
+                summary.failures = failures
+                summary.reason = proc.abort_reason
+                return summary
 
             pm = _PREFILL_RE.search(output)
             dm = _DECODE_RE.search(output)
             if proc.returncode != 0 or not pm or not dm:
-                print(f"FAILED (exit={proc.returncode})")
+                failures[i] = f"Exit {proc.returncode}" if proc.returncode else "Missing phase counters"
+                print(f"FAILED ({failures[i]})")
                 if config.verbose:
                     print(output[-1200:])
                 continue
@@ -135,4 +148,6 @@ class OpenGPBackend(BenchmarkBackend):
                 )
             )
 
-        return summarize_runs(self.name, runs)
+        summary = summarize_runs(self.name, runs)
+        summary.failures = failures
+        return summary

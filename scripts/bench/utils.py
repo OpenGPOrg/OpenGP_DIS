@@ -11,11 +11,12 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .types import BackendSummary, BenchmarkConfig, RunResult
+from .types import BackendSummary, BenchmarkConfig, RequestResult, RunResult
 
 
 def detect_gpu_flavor() -> str:
@@ -44,14 +45,8 @@ def prompt_for_iteration(prompt: str, iteration: int, bust_prefix_cache: bool) -
 
 def get_iteration_prompt(config: BenchmarkConfig, iteration: int) -> str:
     """Return the exact prompt for 1-based `iteration` (from dataset or single prompt)."""
-    if config.prompts:
-        idx = iteration - 1
-        text = config.prompts[idx % len(config.prompts)]
-        # Dataset prompts are naturally unique; only tag if wrapping around a small dataset
-        if idx >= len(config.prompts) and not config.allow_prefix_cache:
-            return f"[bench-run-{iteration:04d}] {text}"
-        return text
-    return prompt_for_iteration(config.prompt, iteration, not config.allow_prefix_cache)
+    text = config.prompts[(iteration - 1) % len(config.prompts)] if config.prompts else config.prompt
+    return prompt_for_iteration(text, iteration, config.measurement == "native" and not config.allow_prefix_cache)
 
 
 def read_cpu_temp_c() -> float | None:
@@ -197,6 +192,11 @@ def read_gpu_vram_mb(gpu_id: int | None = None) -> tuple[int, int] | None:
     return None
 
 
+def fit_margin_mb(config: BenchmarkConfig) -> int | None:
+    vram = read_gpu_vram_mb(config.gpu_id)
+    return max(1, round(vram[0] * (1 - config.vram_util))) if vram else None
+
+
 def _kill_process_group(pid: int) -> None:
     try:
         os.killpg(pid, signal.SIGTERM)
@@ -309,6 +309,7 @@ class HostMemoryWatchdog:
         self._base_swap_mb = read_meminfo_mb().get("swap_used_mb", 0)
         self._stop = threading.Event()
         self.abort_reason = ""
+        self._request_deadline = float("inf")
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
     def start(self) -> None:
@@ -318,8 +319,20 @@ class HostMemoryWatchdog:
         self._stop.set()
         self._thread.join(timeout=2.0)
 
+    @contextmanager
+    def request_timeout(self, seconds: float):
+        self._request_deadline = time.monotonic() + seconds if seconds > 0 else float("inf")
+        try:
+            yield
+        finally:
+            self._request_deadline = float("inf")
+
     def _loop(self) -> None:
         while not self._stop.is_set() and self._proc.poll() is None:
+            if time.monotonic() >= self._request_deadline:
+                self.abort_reason = "Request deadline exceeded (killed server process group)"
+                _kill_process_group(self._proc.pid)
+                return
             mem = read_meminfo_mb()
             if mem:
                 if self._min_free_ram_mb > 0 and mem["avail_mb"] < self._min_free_ram_mb:
@@ -340,9 +353,20 @@ class HostMemoryWatchdog:
             self._stop.wait(0.25)
 
 
-def summarize_runs(backend: str, runs: list[RunResult]) -> BackendSummary:
+def summarize_runs(backend: str, runs: list[RunResult] | list[RequestResult]) -> BackendSummary:
     if not runs:
         return BackendSummary(backend=backend, status="error", reason="No successful iterations")
+
+    if isinstance(runs[0], RequestResult):
+        total_wall_ms = sum(r.wall_ms for r in runs)
+        generated = sum(r.generated_tokens for r in runs)
+        return BackendSummary(
+            backend, "ok", runs=runs,
+            total_prompt_tokens=sum(r.prompt_tokens for r in runs),
+            total_generated_tokens=generated,
+            generated_tokens=runs[-1].generated_tokens, prompt_tokens=runs[-1].prompt_tokens,
+            avg_wall_ms=total_wall_ms / len(runs), output_tps=1000 * generated / total_wall_ms,
+        )
 
     prefill_tps = [r.prefill_tps for r in runs]
     decode_tps = [r.decode_tps for r in runs]
