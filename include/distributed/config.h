@@ -29,8 +29,10 @@ struct Libp2pConfig {
     bool                     enable_hole_punching = true;
     bool                     allow_loopback       = false;
     bool                     enable_ipv4          = true;
+    bool                     enable_ipv6          = true;
     bool                     force_relay          = false;
     bool                     strict_direct_udp    = false;
+    bool                     force_dcutr          = false;
 };
 
 struct CommunicatorConfig {

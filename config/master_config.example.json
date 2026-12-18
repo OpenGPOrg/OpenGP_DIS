@@ -33,8 +33,10 @@
       "enable_hole_punching": true,
       "allow_loopback": false,
       "enable_ipv4": true,
+      "enable_ipv6": true,
       "force_relay": false,
-      "strict_direct_udp": true
+      "strict_direct_udp": true,
+      "force_dcutr": false
     }
   }
 }

@@ -107,10 +107,14 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
                 read_bool(lp, "allow_loopback", out.communicator.libp2p.allow_loopback);
             out.communicator.libp2p.enable_ipv4 =
                 read_bool(lp, "enable_ipv4", out.communicator.libp2p.enable_ipv4);
+            out.communicator.libp2p.enable_ipv6 =
+                read_bool(lp, "enable_ipv6", out.communicator.libp2p.enable_ipv6);
             out.communicator.libp2p.force_relay =
                 read_bool(lp, "force_relay", out.communicator.libp2p.force_relay);
             out.communicator.libp2p.strict_direct_udp =
                 read_bool(lp, "strict_direct_udp", out.communicator.libp2p.strict_direct_udp);
+            out.communicator.libp2p.force_dcutr =
+                read_bool(lp, "force_dcutr", out.communicator.libp2p.force_dcutr);
         }
     }
 

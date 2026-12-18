@@ -410,8 +410,10 @@ JsonValue DistributedExecutor::build_session_config_json() const {
     lp.set("enable_hole_punching", JsonValue::from_bool(cfg_.communicator.libp2p.enable_hole_punching));
     lp.set("allow_loopback", JsonValue::from_bool(cfg_.communicator.libp2p.allow_loopback));
     lp.set("enable_ipv4", JsonValue::from_bool(cfg_.communicator.libp2p.enable_ipv4));
+    lp.set("enable_ipv6", JsonValue::from_bool(cfg_.communicator.libp2p.enable_ipv6));
     lp.set("force_relay", JsonValue::from_bool(cfg_.communicator.libp2p.force_relay));
     lp.set("strict_direct_udp", JsonValue::from_bool(cfg_.communicator.libp2p.strict_direct_udp));
+    lp.set("force_dcutr", JsonValue::from_bool(cfg_.communicator.libp2p.force_dcutr));
 
     JsonValue cm = JsonValue::object();
     cm.set("transport", JsonValue::from_string(cfg_.communicator.transport));
@@ -472,10 +474,14 @@ void DistributedExecutor::handle_prepare_transport(const JsonValue & msg) {
                     jbool(*lp, "allow_loopback", session_comm_cfg_.libp2p.allow_loopback);
                 session_comm_cfg_.libp2p.enable_ipv4 =
                     jbool(*lp, "enable_ipv4", session_comm_cfg_.libp2p.enable_ipv4);
+                session_comm_cfg_.libp2p.enable_ipv6 =
+                    jbool(*lp, "enable_ipv6", session_comm_cfg_.libp2p.enable_ipv6);
                 session_comm_cfg_.libp2p.force_relay =
                     jbool(*lp, "force_relay", session_comm_cfg_.libp2p.force_relay);
                 session_comm_cfg_.libp2p.strict_direct_udp =
                     jbool(*lp, "strict_direct_udp", session_comm_cfg_.libp2p.strict_direct_udp);
+                session_comm_cfg_.libp2p.force_dcutr =
+                    jbool(*lp, "force_dcutr", session_comm_cfg_.libp2p.force_dcutr);
             }
         }
     }
