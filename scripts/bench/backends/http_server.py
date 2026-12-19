@@ -89,11 +89,55 @@ def measure_request(host: str, port: int, model_id: str, prompt: str, max_tokens
     )
 
 
+def _port_of(cmd: list[str], default_port: int) -> int:
+    for idx in range(len(cmd) - 1):
+        if cmd[idx] == "--port":
+            try:
+                return int(cmd[idx + 1])
+            except ValueError:
+                return default_port
+    return default_port
+
+
+def _with_port(cmd: list[str], port: int) -> list[str]:
+    updated = list(cmd)
+    for idx in range(len(updated) - 1):
+        if updated[idx] == "--port":
+            updated[idx + 1] = str(port)
+            break
+    return updated
+
+
+def _pick_free_port(host: str, base_port: int, offset: int = 0) -> int:
+    """Choose a loopback port free of TIME_WAIT collisions across rapid server restarts."""
+    window = 128
+    # First pass: strict bind without SO_REUSEADDR skips ports in TIME_WAIT (fixes cpp-httplib bind races).
+    for step in range(window):
+        candidate = base_port + ((offset + step) % window)
+        if candidate > 65535:
+            candidate = 1024 + (candidate % (65535 - 1024))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind((host, candidate))
+                return candidate
+            except OSError:
+                continue
+    # Fallback: bind with SO_REUSEADDR on base_port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((host, base_port))
+            return base_port
+        except OSError as exc:
+            raise RuntimeError(f"Cannot allocate free port near {base_port}: {exc}") from exc
+
+
 @contextmanager
 def _ready_server(
     name: str, config: BenchmarkConfig, cmd: list[str], env: dict[str, str],
 ) -> Iterator[tuple[str, subprocess.Popen, HostMemoryWatchdog]]:
-    host, port = "127.0.0.1", config.mesh_port
+    host = "127.0.0.1"
+    port = _port_of(cmd, config.mesh_port)
     mem = read_meminfo_mb()
     if mem and mem["avail_mb"] < config.min_free_ram_mb:
         raise RuntimeError(f"Pre-launch RAM safety guard: {mem['avail_mb']} MiB available, {config.min_free_ram_mb} required")
@@ -150,21 +194,27 @@ def run_server(name: str, config: BenchmarkConfig, cmd: list[str], env: dict[str
     reuse = config.allow_prefix_cache or config.measurement == "native"
     try:
         with ExitStack() as shared:
-            server = shared.enter_context(_ready_server(name, config, cmd, env)) if reuse else None
-            for i in range(1 - config.warmup, config.iterations + 1):
+            shared_port = _pick_free_port("127.0.0.1", config.mesh_port, offset=0) if (reuse and cmd) else config.mesh_port
+            server = shared.enter_context(_ready_server(name, config, _with_port(cmd, shared_port), env)) if reuse else None
+            for turn_idx, i in enumerate(range(1 - config.warmup, config.iterations + 1)):
                 with ExitStack() as turn:
-                    model, proc, watchdog = server or turn.enter_context(_ready_server(name, config, cmd, env))
+                    if server is not None:
+                        port = shared_port
+                        model, proc, watchdog = server
+                    else:
+                        port = _pick_free_port("127.0.0.1", config.mesh_port, offset=turn_idx) if cmd else config.mesh_port
+                        model, proc, watchdog = turn.enter_context(_ready_server(name, config, _with_port(cmd, port), env))
                     if proc.poll() is not None:
                         raise RuntimeError(f"Server exited ({proc.returncode})")
                     if i <= 0:
                         with watchdog.request_timeout(config.run_timeout_s):
-                            request("127.0.0.1", config.mesh_port, model, "Hello", 4, timeout)
+                            request("127.0.0.1", port, model, "Hello", 4, timeout)
                         continue
                     if i > 1 or config.max_cpu_temp > 0:
                         cooldown_sleep(config.iter_cooldown if i > 1 else 0, f"{name} run {i}", config.max_cpu_temp)
                     try:
                         with watchdog.request_timeout(config.run_timeout_s):
-                            row = request("127.0.0.1", config.mesh_port, model, get_iteration_prompt(config, i),
+                            row = request("127.0.0.1", port, model, get_iteration_prompt(config, i),
                                           config.max_tokens, timeout)
                         row.iteration = i
                         runs.append(row)

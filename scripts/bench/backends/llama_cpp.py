@@ -81,6 +81,8 @@ class LlamaCppBackend(BenchmarkBackend):
         base_cmd = [str(binary), "-m", str(config.model), "-c", str(config.ctx_size), "--jinja", *flags]
         if http:
             base_cmd.extend(["--host", "127.0.0.1", "--port", str(config.mesh_port), "-np", "1"])
+            if not config.allow_prefix_cache:
+                base_cmd.extend(["--cache-ram", "0"])
             return run_server(self.name, config, base_cmd, env, measure_request)
 
         base_cmd.extend(["--temp", "0", "--perf", "--no-display-prompt", "--single-turn"])
