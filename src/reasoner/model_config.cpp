@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -387,6 +388,8 @@ bool ModelConfig::load_from_gguf(const struct gguf_context * gctx, const Reasoni
 
     // Activation, logit softcapping, and interleaved SWA / heterogeneous attention fields
     ffn_activation          = arch_uses_geglu(arch) ? FFNActivation::GEGLU : FFNActivation::SWIGLU;
+    attention_scale         = read_gguf_float(gctx, arch + ".attention.scale", 0.0f);
+    attn_logit_softcapping  = read_gguf_float(gctx, arch + ".attn_logit_softcapping", 0.0f);
     final_logit_softcapping = read_gguf_float(gctx, arch + ".final_logit_softcapping", 0.0f);
     sliding_window          = read_gguf_int(gctx, arch + ".attention.sliding_window", 0);
     read_gguf_bool_arr(gctx, arch + ".attention.sliding_window_pattern", n_layers, is_swa_layer);
@@ -409,7 +412,19 @@ bool ModelConfig::load_from_gguf(const struct gguf_context * gctx, const Reasoni
     rope_freq_base_swa = read_gguf_float(gctx, arch + ".rope.freq_base_swa", rope_freq_base);
 
     const std::string lower_arch = to_lower_ascii(arch);
-    if (lower_arch == "gemma4") {
+    if (lower_arch == "gemma2") {
+        // Gemma 2 alternates SWA on even layers (0, 2, 4, ...) and global attention on odd layers
+        if (sliding_window > 0 && is_swa_layer.empty()) {
+            is_swa_layer.resize(static_cast<size_t>(n_layers), 0);
+            for (int32_t l = 0; l < n_layers; ++l) {
+                is_swa_layer[static_cast<size_t>(l)] = ((l % 2) == 0) ? 1 : 0;
+            }
+        }
+        // Gemma 2 27B (d_model=4608) uses query_pre_attn_scalar = d_model / n_heads (144) instead of d_head (128)
+        if (attention_scale <= 0.0f && d_model == 4608 && n_heads > 0) {
+            attention_scale = 1.0f / std::sqrt(static_cast<float>(d_model / n_heads));
+        }
+    } else if (lower_arch == "gemma4") {
         attention_scale = 1.0f; // Gemma 4 uses self.scaling = 1.0 (no 1/sqrt(d_head) scaling)
         attn_v_norm     = true; // Weightless RMSNorm on V before KV cache write
 
@@ -451,12 +466,16 @@ void ModelConfig::print_summary() const {
         std::printf("[ModelConfig] SWA : window=%d (%d SWA / %d Global layers) | d_head_swa=%d/%d | rope_swa=(dim=%d, base=%.1f)",
                     sliding_window, n_swa_cnt, n_layers - n_swa_cnt,
                     d_head_k_swa, d_head_v_swa, rope_dim_swa, rope_freq_base_swa);
+        if (attn_logit_softcapping > 0.0f) {
+            std::printf(" | attn_softcap=%.1f", attn_logit_softcapping);
+        }
         if (final_logit_softcapping > 0.0f) {
             std::printf(" | softcap=%.1f", final_logit_softcapping);
         }
         std::printf("\n");
-    } else if (final_logit_softcapping > 0.0f) {
-        std::printf("[ModelConfig] Logit Softcap: %.1f\n", final_logit_softcapping);
+    } else if (attn_logit_softcapping > 0.0f || final_logit_softcapping > 0.0f) {
+        std::printf("[ModelConfig] Softcap: attn=%.1f, final=%.1f\n",
+                    attn_logit_softcapping, final_logit_softcapping);
     }
     if (is_hybrid_ssm()) {
         std::printf("[ModelConfig] SSM : DeltaNet (conv=%d, d_state=%d, groups=%d, dt_rank=%d, inner=%d, attn_interval=%d)\n",

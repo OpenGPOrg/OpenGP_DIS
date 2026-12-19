@@ -116,10 +116,11 @@ struct ModelConfig {
     bool             expert_weights_norm  = false;
     ExpertGatingFunc expert_gating_func   = ExpertGatingFunc::SOFTMAX;
 
-    // Interleaved SWA / per-layer heterogeneous attention & Gemma 4 parameters
+    // Interleaved SWA / per-layer heterogeneous attention & Gemma 2/4 parameters
     FFNActivation        ffn_activation          = FFNActivation::SWIGLU;
     float                attention_scale         = 0.0f;  // 0.0f => 1/sqrt(d_head_k); 1.0f for Gemma 4
     bool                 attn_v_norm             = false; // Weightless RMSNorm on V before KV write (Gemma 4)
+    float                attn_logit_softcapping  = 0.0f;  // > 0 => cap * tanh((Q*K^T*scale) / cap) (Gemma 2)
     float                final_logit_softcapping = 0.0f;  // > 0 => cap * tanh(logits / cap)
     int32_t              sliding_window          = 0;
     int32_t              d_head_k_swa            = 0;

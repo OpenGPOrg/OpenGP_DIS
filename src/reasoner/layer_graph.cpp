@@ -449,7 +449,7 @@ struct ggml_tensor * build_attention_block_ext(struct ggml_context *      ctx,
         struct ggml_tensor * V_all = ggml_permute(
             ctx, kv.read_view_v(ctx, layer_idx, n_kv_read), 0, 2, 1, 3);
         struct ggml_tensor * KQV = ggml_flash_attn_ext(
-            ctx, Q_perm, K_all, V_all, kq_mask, scale, 0.0f, 0.0f);
+            ctx, Q_perm, K_all, V_all, kq_mask, scale, 0.0f, cfg.attn_logit_softcapping);
         KQV_merged = ggml_reshape_2d(
             ctx, KQV, static_cast<int64_t>(d_head_v) * cfg.n_heads, n_tokens);
     } else {
@@ -459,7 +459,15 @@ struct ggml_tensor * build_attention_block_ext(struct ggml_context *      ctx,
         }
         struct ggml_tensor * K_all   = ggml_permute(ctx, K_raw, 0, 2, 1, 3);
         struct ggml_tensor * KQ      = ggml_mul_mat(ctx, K_all, Q_perm);
-        struct ggml_tensor * KQ_soft = ggml_soft_max_ext(ctx, KQ, kq_mask, scale, 0.0f);
+        struct ggml_tensor * KQ_soft = nullptr;
+        if (cfg.attn_logit_softcapping > 0.0f) {
+            KQ      = ggml_scale(ctx, KQ, scale / cfg.attn_logit_softcapping);
+            KQ      = ggml_tanh(ctx, KQ);
+            KQ      = ggml_scale(ctx, KQ, cfg.attn_logit_softcapping);
+            KQ_soft = ggml_soft_max_ext(ctx, KQ, kq_mask, 1.0f, 0.0f);
+        } else {
+            KQ_soft = ggml_soft_max_ext(ctx, KQ, kq_mask, scale, 0.0f);
+        }
 
         struct ggml_tensor * V_raw = kv.read_view_v(ctx, layer_idx, n_total);
         if (ggml_is_quantized(V_raw->type)) {
