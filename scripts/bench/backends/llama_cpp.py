@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
-import time
 from pathlib import Path
 
 from ..types import BackendSummary, BenchmarkConfig, RunResult
-from ..utils import cooldown_sleep, get_iteration_prompt, read_cpu_temp_c, summarize_runs
+from ..utils import (
+    cooldown_sleep,
+    fit_margin_mb,
+    get_iteration_prompt,
+    read_cpu_temp_c,
+    run_guarded_subprocess,
+    summarize_runs,
+)
 from .base import BenchmarkBackend
+from .http_server import measure_request, run_server
 
 _PREFILL_RE = re.compile(
     r"prompt eval time\s*=\s*([0-9.]+)\s*ms\s*/\s*(\d+)\s*tokens\s*\([^,]+,\s*([0-9.]+)\s*tokens per second\)"
@@ -20,12 +26,50 @@ _DECODE_RE = re.compile(
 )
 
 
+def runtime_flags(config: BenchmarkConfig) -> tuple[list[str], dict[str, str], str]:
+    base_cmd: list[str] = []
+    env = os.environ.copy()
+    fit_note = ""
+    if config.device == "cpu":
+        base_cmd.extend(["-ngl", "0", "--device", "none"])
+    else:
+        automatic = config.auto_fit and config.gpu_layers is None and config.llama_n_cpu_moe is None
+        if not automatic:
+            ngl = config.gpu_layers if config.gpu_layers is not None else 999
+            base_cmd.extend(["-ngl", str(ngl)])
+            base_cmd.extend(["--fit", "off"])
+        if config.llama_n_cpu_moe is not None:
+            if config.llama_n_cpu_moe < 0:
+                base_cmd.append("-cmoe")
+                fit_note = ", cmoe=all"
+            elif config.llama_n_cpu_moe > 0:
+                base_cmd.extend(["-ncmoe", str(config.llama_n_cpu_moe)])
+                fit_note = f", ncmoe={config.llama_n_cpu_moe}"
+        elif automatic:
+            base_cmd.extend(["--fit", "on"])
+            margin = fit_margin_mb(config)
+            if margin is not None:
+                base_cmd.extend(["--fit-target", str(margin)])
+            fit_note = ", fit=on"
+        if config.gpu_id is not None:
+            base_cmd.extend(["-mg", "0"])
+            env["CUDA_VISIBLE_DEVICES"] = str(config.gpu_id)
+            env["HIP_VISIBLE_DEVICES"] = str(config.gpu_id)
+            env["GGML_VK_VISIBLE_DEVICES"] = str(config.gpu_id)
+    base_cmd.extend(["-ctk", config.kv_precision, "-ctv", config.kv_precision])
+    if config.threads > 0:
+        base_cmd.extend(["-t", str(config.threads), "-tb", str(config.threads)])
+
+    return base_cmd, env, fit_note
+
+
 class LlamaCppBackend(BenchmarkBackend):
     name = "llama_cpp"
     supported_devices = {"cpu", "gpu", "auto"}
 
     def run(self, config: BenchmarkConfig) -> BackendSummary:
-        binary = Path(config.llama_cpp_bin)
+        http = config.measurement == "http"
+        binary = Path(config.llama_cpp_server_bin if http else config.llama_cpp_bin)
         if not binary.is_file() or not os.access(binary, os.X_OK):
             return BackendSummary(
                 backend=self.name,
@@ -33,62 +77,66 @@ class LlamaCppBackend(BenchmarkBackend):
                 reason=f"Binary not found: {binary}",
             )
 
-        base_cmd = [
-            str(binary),
-            "-m", str(config.model),
-            "-c", str(config.ctx_size),
-            "--temp", "0",
-            "--perf",
-            "--no-display-prompt",
-            "--jinja",
-            "--single-turn",
-        ]
-        env = os.environ.copy()
-        if config.device == "cpu":
-            base_cmd.extend(["-ngl", "0", "--device", "none"])
-        else:
-            ngl = config.gpu_layers if config.gpu_layers is not None else 999
-            base_cmd.extend(["-ngl", str(ngl)])
-            if config.gpu_id is not None:
-                base_cmd.extend(["-mg", str(config.gpu_id)])
-                env["CUDA_VISIBLE_DEVICES"] = str(config.gpu_id)
-                env["HIP_VISIBLE_DEVICES"] = str(config.gpu_id)
-        if config.kv_precision != "f16":
-            base_cmd.extend(["-ctk", config.kv_precision, "-ctv", config.kv_precision])
-        if config.threads > 0:
-            base_cmd.extend(["-t", str(config.threads), "-tb", str(config.threads)])
+        flags, env, fit_note = runtime_flags(config)
+        base_cmd = [str(binary), "-m", str(config.model), "-c", str(config.ctx_size), "--jinja", *flags]
+        if http:
+            base_cmd.extend(["--host", "127.0.0.1", "--port", str(config.mesh_port), "-np", "1"])
+            if not config.allow_prefix_cache:
+                base_cmd.extend(["--cache-ram", "0"])
+            return run_server(self.name, config, base_cmd, env, measure_request)
 
-        print(f"\n>>> Benchmarking llama.cpp ({binary}, device={config.device})")
+        base_cmd.extend(["--temp", "0", "--perf", "--no-display-prompt", "--single-turn"])
+
+        print(f"\n>>> Benchmarking llama.cpp ({binary}, device={config.device}{fit_note})")
         for w in range(config.warmup):
             print(f"  [Warmup {w + 1}/{config.warmup}] running...", flush=True)
-            subprocess.run(
+            res = run_guarded_subprocess(
                 base_cmd + ["-p", "Hello", "-n", "4"],
                 env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
+                timeout_s=config.run_timeout_s,
+                min_free_ram_mb=config.min_free_ram_mb,
+                max_swap_growth_mb=config.max_swap_growth_mb,
             )
+            if res.abort_reason or res.returncode != 0:
+                detail = res.abort_reason or f"Warmup failed (exit={res.returncode})"
+                print(f"  [Warmup {w + 1}/{config.warmup}] ABORTED: {detail}", flush=True)
+                if config.verbose and res.stdout:
+                    print(res.stdout[-1200:])
+                return BackendSummary(backend=self.name, status="error", reason=detail)
 
+        failures = {}
         runs: list[RunResult] = []
         for i in range(1, config.iterations + 1):
-            if i > 1 and config.iter_cooldown > 0:
+            if i > 1 and (config.iter_cooldown > 0 or config.max_cpu_temp > 0):
                 cooldown_sleep(config.iter_cooldown, f"{self.name} iter {i}", max_cpu_temp=config.max_cpu_temp)
             print(f"  [Run {i}/{config.iterations}] ", end="", flush=True)
             iter_prompt = get_iteration_prompt(config, i)
             cmd = base_cmd + ["-p", iter_prompt, "-n", str(config.max_tokens)]
-            t0 = time.perf_counter()
-            proc = subprocess.run(
-                cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
+            proc = run_guarded_subprocess(
+                cmd,
+                env=env,
+                timeout_s=config.run_timeout_s,
+                min_free_ram_mb=config.min_free_ram_mb,
+                max_swap_growth_mb=config.max_swap_growth_mb,
             )
-            wall_ms = (time.perf_counter() - t0) * 1000.0
+            wall_ms = proc.wall_ms
             output = proc.stdout or ""
             temp_c = read_cpu_temp_c()
+
+            if proc.abort_reason:
+                print(f"ABORTED ({proc.abort_reason})")
+                summary = summarize_runs(self.name, runs)
+                summary.status = "partial" if runs else "error"
+                failures[i] = proc.abort_reason
+                summary.failures = failures
+                summary.reason = proc.abort_reason
+                return summary
 
             pm = _PREFILL_RE.search(output)
             dm = _DECODE_RE.search(output)
             if proc.returncode != 0 or not pm or not dm:
-                print(f"FAILED (exit={proc.returncode})")
+                failures[i] = f"Exit {proc.returncode}" if proc.returncode else "Missing phase counters"
+                print(f"FAILED ({failures[i]})")
                 if config.verbose:
                     print(output[-1200:])
                 continue
@@ -114,4 +162,6 @@ class LlamaCppBackend(BenchmarkBackend):
                 )
             )
 
-        return summarize_runs(self.name, runs)
+        summary = summarize_runs(self.name, runs)
+        summary.failures = failures
+        return summary

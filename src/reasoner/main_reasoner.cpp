@@ -16,6 +16,7 @@ using opengp::perception::PerceptionOutput;
 using opengp::perception::PerceptionPipeline;
 using opengp::reasoner::DevicePreference;
 using opengp::reasoner::KVPrecision;
+using opengp::reasoner::MoEExecutionMode;
 using opengp::reasoner::ReasoningEngine;
 using opengp::reasoner::ReasoningOptions;
 using opengp::reasoner::ReasoningOutput;
@@ -35,6 +36,9 @@ void print_usage(const char * prog) {
               << "  --kv-precision <type>    KV cache precision: f16|f32|q8_0|q4_0 (default: f16)\n"
               << "  --ctx-size <N>           Fixed context window size (default: 512; halved on init if VRAM low)\n"
               << "  --vram-util <0.1-0.95>   Max fraction of free VRAM to use (default: 0.80)\n"
+              << "  --moe-mode <mode>        MoE policy: auto|resident|gpu-cache|host-cpu (default: auto)\n"
+              << "  --moe-cache-mb <N>       Cap MoE expert cache budget in MiB (default: 0 = auto)\n"
+              << "  --moe-cache-slots <N>    Force exact MoE cache slots per layout pool (default: 0 = auto)\n"
               << "  --rope-type auto|norm|neox  Override RoPE layout (default: auto)\n"
               << "  --layer-start <N>        Inclusive global start layer (default: 0)\n"
               << "  --layer-end <N>          Exclusive global end layer (default: all)\n"
@@ -128,6 +132,16 @@ int main(int argc, char ** argv) {
         else if (arg == "--threads")     opts.n_threads     = std::atoi(need_val("--threads"));
         else if (arg == "--ctx-size")    opts.ctx_size      = static_cast<size_t>(std::atoll(need_val("--ctx-size")));
         else if (arg == "--vram-util")   opts.vram_utilization = static_cast<float>(std::atof(need_val("--vram-util")));
+        else if (arg == "--moe-cache-mb")    opts.moe_cache_bytes = static_cast<size_t>(std::atoll(need_val("--moe-cache-mb"))) * 1024ULL * 1024ULL;
+        else if (arg == "--moe-cache-slots") opts.moe_cache_slots = std::atoi(need_val("--moe-cache-slots"));
+        else if (arg == "--moe-mode") {
+            std::string m = need_val("--moe-mode");
+            if      (m == "auto")      opts.moe_mode = MoEExecutionMode::AUTO;
+            else if (m == "resident")  opts.moe_mode = MoEExecutionMode::RESIDENT;
+            else if (m == "gpu-cache") opts.moe_mode = MoEExecutionMode::GPU_CACHE;
+            else if (m == "host-cpu")  opts.moe_mode = MoEExecutionMode::HOST_CPU;
+            else { std::fprintf(stderr, "Unknown --moe-mode '%s'\n", m.c_str()); return 1; }
+        }
         else if (arg == "--layer-start") opts.layers.start  = std::atoi(need_val("--layer-start"));
         else if (arg == "--layer-end")   opts.layers.end    = std::atoi(need_val("--layer-end"));
         else if (arg == "--no-final-norm") opts.layers.apply_final_norm = 0;
@@ -234,6 +248,34 @@ int main(int argc, char ** argv) {
                   << " | allocated=" << std::setprecision(2) << (init_ssm.total_bytes() / (1024.0 * 1024.0))
                   << " MB (" << init_ssm.get_n_ssm_layers() << " SSM layers, fixed O(1))\n";
     }
+    if (ws.has_constrained_moe_layers()) {
+        const auto mode = engine.get_active_moe_mode();
+        const auto & cs = engine.get_moe_cache_stats();
+        if (mode == MoEExecutionMode::GPU_CACHE) {
+            const double cov_pct = (cs.total_experts > 0)
+                                       ? (100.0 * static_cast<double>(cs.total_slots) / static_cast<double>(cs.total_experts))
+                                       : 0.0;
+            std::cout << "[MoE Policy] Mode       : GPU_CACHE (pools=" << cs.num_pools
+                      << ", slots=" << cs.total_slots << "/" << cs.total_experts
+                      << " [" << std::setprecision(1) << cov_pct << "%]"
+                      << ", prewarmed=" << cs.prewarmed_layers << "L"
+                      << ", cache_mem=" << std::setprecision(1) << (cs.vram_bytes / (1024.0 * 1024.0)) << " MB";
+            if (cs.pools.size() > 1) {
+                std::cout << " |";
+                for (size_t pi = 0; pi < cs.pools.size(); ++pi) {
+                    const auto & ps = cs.pools[pi];
+                    const double pc = (ps.max_experts > 0)
+                                          ? (100.0 * static_cast<double>(ps.n_slots) / static_cast<double>(ps.max_experts))
+                                          : 0.0;
+                    std::cout << " p" << pi << ":" << ps.n_slots << "/" << ps.max_experts
+                              << "(" << std::setprecision(0) << pc << "%," << ps.n_layers << "L)";
+                }
+            }
+            std::cout << ")\n";
+        } else if (mode == MoEExecutionMode::HOST_CPU) {
+            std::cout << "[MoE Policy] Mode       : HOST_CPU (0.0 MB expert VRAM, zero-copy mmap host experts)\n";
+        }
+    }
 
     // Run Prefill forward pass
     ReasoningOutput r_out;
@@ -258,6 +300,18 @@ int main(int argc, char ** argv) {
               << (engine.get_scratch_bytes() / (1024.0 * 1024.0)) << " MB\n";
     std::cout << "[Integrity] Finite Check: " << (finite ? "PASS (0 NaN, 0 Inf)" : "FAIL")
               << " (NaN=" << nan_cnt << ", Inf=" << inf_cnt << ")\n";
+    if (engine.get_active_moe_mode() == MoEExecutionMode::GPU_CACHE) {
+        const auto & cs = engine.get_moe_cache_stats();
+        std::cout << "[MoE Cache] Telemetry   : hits=" << cs.hits
+                  << ", misses=" << cs.misses
+                  << ", evictions=" << cs.evictions
+                  << ", waves=" << cs.waves
+                  << ", uploaded=" << std::setprecision(1) << (cs.bytes_uploaded / (1024.0 * 1024.0)) << " MB";
+        if (cs.cpu_bypass_layers > 0) {
+            std::cout << ", prefill_cpu_bypass=" << cs.cpu_bypass_layers << "L";
+        }
+        std::cout << "\n";
+    }
 
     if (!r_out.layer_l2_norms.empty()) {
         std::cout << "[Layer L2]  Norms (last token): ";

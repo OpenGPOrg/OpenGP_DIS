@@ -23,7 +23,8 @@ public:
     bool init(const ModelConfig &            config,
               const std::vector<LayerKind> & layer_kinds,
               ggml_backend_t                 backend,
-              KVPrecision                    precision);
+              KVPrecision                    precision,
+              int                            layer_start = 0);
 
     // Pre-allocates fixed KV cache capacity [d_head * n_kv_heads, capacity] for each Attention layer
     bool allocate(size_t capacity);
@@ -58,10 +59,15 @@ private:
 
     ModelConfig            config_;
     std::vector<LayerKind> layer_kinds_;
+    int                    layer_start_    = 0;
     int                    n_local_layers_ = 0;
     int                    n_attn_layers_  = 0;
     ggml_backend_t         backend_        = nullptr;
     enum ggml_type         dtype_          = GGML_TYPE_F16;
+
+    std::vector<int32_t>   d_head_k_;
+    std::vector<int32_t>   d_head_v_;
+    std::vector<int32_t>   n_kv_heads_;
 
     size_t n_past_   = 0;
     size_t capacity_ = 0;

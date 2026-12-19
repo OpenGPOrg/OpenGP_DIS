@@ -1,6 +1,6 @@
 # OpenGP Multi-Backend Benchmarking Guide
 
-This guide explains how to build, run, and interpret reproducible CPU and GPU benchmarks comparing **OpenGP** (`opengp_infer`) against **llama.cpp**, **ik_llama.cpp**, and **mesh-llm** on identical GGUF models using [benchmark_backends.py](./benchmark_backends.py).
+This guide explains how to build, run, and interpret reproducible CPU and GPU benchmarks comparing **OpenGP** (`opengp_infer`) against **llama.cpp**, **ik_llama.cpp**, and **mesh-llm** on the same GGUF file using [benchmark_backends.py](./benchmark_backends.py).
 
 ---
 
@@ -18,23 +18,25 @@ scripts/
     ├── utils.py               # Hardware detection, CPU temp polling, cooldowns, prefix-cache busting
     └── backends/
         ├── base.py            # BenchmarkBackend interface
-        ├── opengp.py          # OpenGP runner (opengp_infer)
+        ├── http_server.py     # Shared request timing and server lifecycle
+        ├── opengp.py          # OpenGP server and CLI
         ├── llama_cpp.py       # mainline llama.cpp runner (llama-completion)
         ├── ik_llama_cpp.py    # ik_llama.cpp runner (llama-cli, optional --ik-rtr)
-        └── mesh_llm.py        # mesh-llm local HTTP server runner (auto port + Skippy runtime)
+        └── mesh_llm.py        # mesh-llm local HTTP server runner (Skippy runtime)
 ```
 
-### Default Binary Locations
-By default, `runner.py` looks for binaries relative to the workspace root (`/path/to/fyp/`):
+### Measurement modes
 
-| Backend | Default Path | Override Flag |
-| :--- | :--- | :--- |
-| `opengp` | `Inference-System/build/opengp_infer` | `--opengp-bin` |
-| `llama_cpp` | `others/llama_cpp/build/bin/llama-completion` | `--llama-cpp-bin` |
-| `ik_llama_cpp` | `others/ik_llama_cpp/build/bin/llama-cli` | `--ik-llama-cpp-bin` |
-| `mesh_llm` | `others/mesh-llm/target/release/mesh-llm` | `--mesh-llm-bin` |
+The default `--measurement http` runs one local server at a time and sends non-streaming chat requests. Every backend uses the same client and timer. `--measurement native` exposes each engine’s own prefill and decode counters for tuning.
 
-Any missing binary is cleanly reported as `skipped` without aborting the rest of the benchmark.
+| Backend | Default HTTP executable | HTTP override | Native executable |
+| --- | --- | --- | --- |
+| OpenGP | `build/opengp_server` in this checkout | `--opengp-server-bin` | `build/opengp_infer` |
+| llama.cpp | `others/llama_cpp/build/bin/llama-server` | `--llama-cpp-server-bin` | `llama-completion` |
+| ik_llama.cpp | `others/ik_llama_cpp/build/bin/llama-server` | `--ik-llama-cpp-server-bin` | `llama-cli` |
+| Mesh | `others/mesh-llm/target/release/mesh-llm` | `--mesh-llm-bin` | same server, native streaming diagnostics |
+
+Supplying an existing CLI binary override selects native mode automatically. Missing requested binaries appear as skipped and give a nonzero process exit status. Other available backends still run.
 
 ---
 
@@ -42,7 +44,7 @@ Any missing binary is cleanly reported as `skipped` without aborting the rest of
 
 ### OpenGP
 ```bash
-cd Inference-System
+cd OpenGP_DIS
 make
 ```
 - `OPENGP_IQK_KQUANTS` defaults to `ON` (trimmed IQK AVX2 tiled CPU prefill GEMM).
@@ -63,12 +65,12 @@ make
 - **llama.cpp (CPU / CUDA):**
   ```bash
   cmake -B build -DGGML_CUDA=OFF   # or -DGGML_CUDA=ON for CUDA
-  cmake --build build -j$(nproc) --target llama-completion
+  cmake --build build -j$(nproc) --target llama-server llama-completion
   ```
 - **ik_llama.cpp (CPU / CUDA):**
   ```bash
-  cmake -B build -DGGML_CUDA=OFF   # or -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 on CUDA 12.0
-  cmake --build build -j$(nproc) --target llama-cli
+  cmake -B build -DLLAMA_BUILD_SERVER=ON -DGGML_CUDA=OFF   # or -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 on CUDA 12.0
+  cmake --build build -j$(nproc) --target llama-server llama-cli
   ```
   *(Note: On CUDA 12.0 + RTX 40-series, `f8.cu` can fail `ptxas` under `sm_89`/`native`; passing `-DCMAKE_CUDA_ARCHITECTURES=86` resolves it cleanly.)*
 - **mesh-llm:**
@@ -82,11 +84,15 @@ make
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-m, --model` | `Inference-System/models/Qwen3-4B-Q4_K_M.gguf` | Path to GGUF model file |
+| `-m, --model` | `OpenGP_DIS/models/Qwen3-4B-Q4_K_M.gguf` | Path to GGUF model file |
 | `-b, --backends` | `opengp,llama_cpp,ik_llama_cpp,mesh_llm` | Comma-separated subset of backends to run |
+| `--measurement` | `http` | Shared request timer or `native` phase diagnostics |
+| `--order-seed` | random for default backend list | Shuffle and record execution order reproducibly. An explicit `-b` list retains its order unless a seed is supplied |
+| `--port` | 19337 | Loopback HTTP port for each server |
+| `--system-prompt` | You are a helpful assistant. | Shared HTTP system message. Pass an empty string for models requiring user-only messages |
 | `--device` | `cpu` | Execution device: `cpu`, `gpu`, or `auto` |
 | `--gpu-flavor` | `auto` | GPU runtime for `mesh-llm`: `auto`, `cuda`, `vulkan`, `rocm`, `metal` |
-| `--gpu-layers` | `999` | Offloaded GPU layers (`-ngl`) for `llama.cpp` / `ik_llama.cpp` |
+| `--gpu-layers` | automatic fit | Offloaded GPU layers (`-ngl`) for `llama.cpp` / `ik_llama.cpp` |
 | `--gpu-id` | auto | GPU device index (sets `--gpu-id` and `CUDA_VISIBLE_DEVICES`) |
 | `--kv-precision` | `f16` | KV cache dtype: `f16`, `f32`, `q8_0`, `q4_0` |
 | `-c, --ctx-size` | `512` | Context window size (use `2048` for standard benchmarks) |
@@ -98,12 +104,12 @@ make
 | `--backend-cooldown` | `15.0` | Seconds to wait between backends (`120.0` recommended on laptops) |
 | `--max-cpu-temp` | `0.0` | Thermal guard in °C: polls CPU sensor and waits until temp drops below threshold (`0` = off) |
 | `--ik-rtr` | off | Pass `-rtr` (runtime weight repacking) to `ik_llama.cpp` on CPU *(disables `mmap`, higher RAM)* |
-| `--allow-prefix-cache` | off | Reuse identical prompt across runs (default **busts KV prefix cache** with unique per-iteration tags so persistent servers like `mesh-llm` cannot cheat prefill) |
+| `--allow-prefix-cache` | off | Keep the HTTP server running across warmup and measured requests, allowing its normal prefix reuse |
 | `--dataset` | none | Path to a real prompt dataset (`.json`, `.jsonl`, `.txt`: ShareGPT, OpenAI/HF `messages`, Alpaca/instruction, or line-delimited text) |
 | `--dataset-format` | `auto` | Schema selector: `auto`, `sharegpt`, `messages`, `alpaca`, `txt` |
 | `--dataset-seed` | `42` | Deterministic shuffle seed so every backend receives the exact same sampled prompts in the exact same order |
 | `--min-prompt-chars` | `64` | Drop trivial/empty prompts shorter than this character count |
-| `--max-prompt-chars` | `0` | Cap prompt length (`0` = auto-cap safely to `ctx_size - max_tokens` at ~3 chars/token so no backend overflows context) |
+| `--max-prompt-chars` | `0` | Cap prompt characters (`0` estimates available context at three characters per token). Actual token counts depend on the tokenizer and template. |
 | `--json-out` | none | Write full per-iteration metrics + summary to JSON |
 | `-v, --verbose` | off | Print backend failure logs and preserve server logs |
 
@@ -111,12 +117,12 @@ make
 
 ## 4. Standard Benchmark Recipes
 
-Run all commands from the workspace root (`/path/to/fyp/`):
+Run from the workspace root (the parent of this checkout and `others/`). Substitute your GGUF path for the example model.
 
 ### A. Quick Smoke Test (CPU, ~1–2 minutes)
 ```bash
-python3 Inference-System/scripts/benchmark_backends.py \
-  -m Inference-System/models/Qwen3-4B-Q4_K_M.gguf \
+python3 OpenGP_DIS/scripts/benchmark_backends.py \
+  -m OpenGP_DIS/models/Qwen3-4B-Q4_K_M.gguf \
   -b opengp,ik_llama_cpp \
   --device cpu -c 2048 -t 32 -n 3 --warmup 1 \
   --iter-cooldown 8 --backend-cooldown 20
@@ -124,9 +130,9 @@ python3 Inference-System/scripts/benchmark_backends.py \
 
 ### B. Full Thermally-Controlled CPU Benchmark (4 Backends, 20 Iterations)
 ```bash
-python3 Inference-System/scripts/benchmark_backends.py \
-  -m Inference-System/models/Qwen3-4B-Q4_K_M.gguf \
-  -b opengp,llama_cpp,ik_llama_cpp,mesh_llm \
+python3 OpenGP_DIS/scripts/benchmark_backends.py \
+  -m OpenGP_DIS/models/Qwen3-4B-Q4_K_M.gguf \
+  --order-seed 42 \
   --device cpu --ctx-size 2048 --kv-precision f16 \
   -t 128 -n 20 --warmup 2 \
   --iter-cooldown 10 --backend-cooldown 120 \
@@ -136,9 +142,9 @@ python3 Inference-System/scripts/benchmark_backends.py \
 
 ### C. Full CUDA GPU Benchmark (4 Backends, 100 Iterations)
 ```bash
-python3 Inference-System/scripts/benchmark_backends.py \
+python3 OpenGP_DIS/scripts/benchmark_backends.py \
   -m /path/to/model-Q4_K_M.gguf \
-  -b opengp,llama_cpp,ik_llama_cpp,mesh_llm \
+  --order-seed 42 \
   --device gpu --gpu-flavor cuda --gpu-id 0 \
   --ctx-size 2048 --kv-precision f16 \
   -t 200 -n 100 --warmup 2 \
@@ -146,12 +152,12 @@ python3 Inference-System/scripts/benchmark_backends.py \
   --json-out results_cuda.json
 ```
 
-### C2. Unbiased Real-Data CUDA Benchmark (ShareGPT Dataset, vLLM Methodology)
-Samples `N` realistic prompts deterministically (`--dataset-seed 42`) and feeds the exact same prompt sequence to all 4 backends, reporting **Aggregate Token-Weighted Throughput** (`sum(tokens) / sum(time)`) alongside per-request mean/median:
+### C2. Real-Data CUDA Benchmark (ShareGPT Dataset)
+Samples `N` realistic prompts deterministically (`--dataset-seed 42`) and feeds the exact same prompt sequence to all 4 backends, reporting aggregate output tokens per second and mean request latency:
 ```bash
-python3 Inference-System/scripts/benchmark_backends.py \
+python3 OpenGP_DIS/scripts/benchmark_backends.py \
   -m /disk2/cse_g4_mesh/models/magnum-12b-v2-Q4_K_S.gguf \
-  -b opengp,llama_cpp,ik_llama_cpp,mesh_llm \
+  --order-seed 42 \
   --device gpu --gpu-flavor cuda --gpu-id 0 \
   --dataset /disk2/cse_g4_mesh/datasets/ShareGPT_V3_unfiltered_cleaned_split_no_imsorry.json \
   --dataset-seed 42 --min-prompt-chars 64 \
@@ -164,7 +170,7 @@ python3 Inference-System/scripts/benchmark_backends.py \
 ### D. Quantized KV Cache Sweep (`f16` vs `q8_0` vs `q4_0`)
 ```bash
 for kv in f16 q8_0 q4_0; do
-  python3 Inference-System/scripts/benchmark_backends.py \
+  python3 OpenGP_DIS/scripts/benchmark_backends.py \
     -m /path/to/model-Q4_K_M.gguf \
     -b opengp,llama_cpp \
     --device gpu --gpu-flavor cuda --kv-precision "$kv" \
@@ -176,8 +182,8 @@ done
 ### E. Distributed Pipeline Parity Verification (Mandatory After Reasoner / Kernel Changes)
 Always verify bit-exact 3-stage pipeline slicing before trusting new speed numbers:
 ```bash
-./Inference-System/build/opengp_reasoner \
-  Inference-System/models/Qwen3-4B-Q4_K_M.gguf \
+./OpenGP_DIS/build/opengp_reasoner \
+  OpenGP_DIS/models/Qwen3-4B-Q4_K_M.gguf \
   --verify-pipeline 3 --device cpu \
   --prompt "Explain how distributed inference works in three concise sentences."
 ```
@@ -185,43 +191,29 @@ Expected: `Finite Check: PASS (0 NaN, 0 Inf)`, `Cosine Similarity : 1.0000000`, 
 
 ---
 
-## 5. How to Interpret Results Fairly (Common Pitfalls)
+## 5. Reading a report
 
-1. **Prefill vs. Decode vs. Total Inference (`Infer ms`) vs. Wall Time (`Wall s`):**
-   - **Prefill (`tok/s`)** measures prompt processing (compute-bound).
-   - **Decode (`tok/s`)** measures autoregressive token generation (memory-bandwidth bound). Use **median decode** (`Decode med`) alongside mean±std to spot thermal-throttle outliers.
-   - **Total Infer (`ms`)** = `prefill_ms + decode_ms`. This is the cleanest apples-to-apples end-to-end latency metric across CLI and server backends.
-   - **Wall (`s`)** includes process startup + model `mmap` load for CLI runners (`opengp`, `llama_cpp`, `ik_llama_cpp`), whereas `mesh-llm` runs as a persistent HTTP daemon (zero per-request model load).
-2. **`mesh-llm` CUDA Prefill Timer Artifact:**
-   - On CUDA, `mesh-llm`'s Skippy runtime frequently reports `20,000–25,000 tok/s` prefill (mathematically exceeding the GPU's physical FLOP roofline) because its timer stops before `cudaStreamSynchronize()`. That unmeasured prefill work spills into `decode_ms`. Always compare **`Total Infer (ms)`** and **`Decode (tok/s)`** against `mesh-llm` on CUDA.
-3. **Check `prompt_tokens` and `generated_tokens` in the JSON:**
-   - Different backends apply slightly different default chat templates (e.g., OpenGP's Qwen chat wrapper adds ~10–18 template tokens compared to raw `ik_llama_cpp`). Higher `prompt_tokens` increases `prefill_ms` slightly even at identical `tok/s`.
-   - Always verify every backend reached `max_tokens` (`generated_tokens`). If one backend emits EOS early on some iterations, its `Infer (ms)` will look artificially small — compare `decode_tps` and normalize `Infer (ms)` to equal token counts.
-4. **CPU Thermal Throttling:**
-   - On 15W laptop CPUs, sustained AVX2 load drops turbo clocks within ~15 seconds. Always use `--iter-cooldown 10 --backend-cooldown 120` (and/or `--max-cpu-temp`) and check the logged per-run `cpu_temp_c` in the JSON before drawing conclusions.
-5. **Memory Fairness (`mmap` vs. `--ik-rtr`):**
-   - By default, `ik_llama_cpp` is benchmarked **without `-rtr`** so all four engines use zero-copy `mmap` under identical memory budgets. Pass `--ik-rtr` only when explicitly studying the RAM-vs-speed trade-off of full-model weight repacking.
+**HTTP output throughput** divides the total completion tokens by the sum of request durations. The timer starts before sending the POST and ends after reading the complete response body. It includes prompt processing, generation and transport. Startup, readiness probes, warmup and cooldown are outside the timer. With the default cache policy, each measured request is the first inference request to a newly started, ready server. First-request initialization can still contribute to the duration. Warmup can prime OS and driver caches. Use `--allow-prefix-cache` to measure repeated requests to a resident process instead.
 
----
+**Request speedup** divides the baseline’s total request time by the candidate’s. Above 1.0 means the candidate finished sooner. The runner checks every scheduled iteration for successful responses, the same request payload hash (excluding the server-specific model ID), the same reported prompt length, the requested completion length and a length-limit finish. If any check fails, the comparison shows the matched count and the JSON lists excluded iterations and reasons. Individual backend rows summarize successful responses, including early stops. Equal token counts establish comparable lengths. Token IDs, chat templates and generated content can still differ.
 
-## 6. Quick JSON Inspection One-Liner
+**Native diagnostics** use each backend’s own phase boundaries. The printed prefill and decode rates divide the respective total reported counts by total phase time. In llama.cpp the decode counter measures single-token evaluations. OpenGP counts emitted tokens and includes sampling and printing in its decode timer. Mesh needs server-reported phase timings. Use native results to track changes within one engine and the default HTTP results for cross-engine latency.
 
-Inspect token counts, timings, and temperatures across saved `results_*.json` files:
+**Device and order** affect results. Use comparable release builds, specify CPU threads for fixed-budget tests, and repeat across backend orders. On NVIDIA, the llama variants derive their auto-fit margin from the available VRAM and the requested utilization. Other devices use the runtime’s available placement controls. The OpenGP HTTP server supports automatic MoE placement. Use its native CLI for explicit MoE placement experiments. Record actual placement from backend logs (`--verbose`) when interpreting GPU results.
+
+## 6. Inspecting saved results
 
 ```bash
-python3 -c '
-import glob, json, os
-for f in sorted(glob.glob("results_*.json")):
-    d = json.load(open(f))
-    print(f"\n=== {os.path.basename(f)} ({d[\"config\"][\"device\"]}, {d[\"config\"][\"iterations\"]} iters) ===")
-    for r in d["results"]:
-        runs = r.get("runs", [])
-        pt = [x["prompt_tokens"] for x in runs]
-        gt = [x["generated_tokens"] for x in runs]
-        temps = [x["cpu_temp_c"] for x in runs if x.get("cpu_temp_c") is not None]
-        t_avg = f"{sum(temps)/len(temps):.1f}C" if temps else "-"
-        print(f"  {r[\"backend\"]:<13} | ptok={min(pt)}..{max(pt):<3} gtok={min(gt)}..{max(gt):<3} | "
-              f"prefill={r[\"avg_prefill_tps\"]:8.2f} | decode={r[\"avg_decode_tps\"]:6.2f} | "
-              f"infer={r[\"avg_total_infer_ms\"]:7.1f}ms | wall={r[\"avg_wall_ms\"]/1000:5.2f}s | {t_avg}")
-'
+python3 - results_cpu_4b.json <<'PYTHON'
+import json
+import sys
+
+with open(sys.argv[1]) as source:
+    report = json.load(source)
+for result in report["results"]:
+    print(result["backend"], result["status"], len(result["runs"]), result["output_tps"])
+for pair in report["comparisons"]:
+    print(pair["candidate"], "relative to", pair["baseline"],
+          pair["request_speedup"], "matched", pair["matched"], "excluded", pair["excluded"])
+PYTHON
 ```

@@ -67,10 +67,11 @@ void LmHead::cleanup() {
     in_vec_       = nullptr;
     out_vec_      = nullptr;
     graph_        = nullptr;
-    argmax_out_   = nullptr;
-    argmax_graph_ = nullptr;
-    active_graph_ = ActiveGraph::NONE;
-    is_gpu_       = false;
+    argmax_out_              = nullptr;
+    argmax_graph_            = nullptr;
+    active_graph_            = ActiveGraph::NONE;
+    final_logit_softcapping_ = 0.0f;
+    is_gpu_                  = false;
 }
 
 bool LmHead::init(const std::string & gguf_filepath,
@@ -118,6 +119,21 @@ bool LmHead::init(const std::string & gguf_filepath,
     d_model_      = static_cast<size_t>(host_w_->ne[0]);
     vocab_size_   = static_cast<size_t>(host_w_->ne[1]);
     weight_bytes_ = ggml_nbytes(host_w_);
+
+    // Optional final logit softcapping (e.g. Gemma 2 / Gemma 4: cap * tanh(logits / cap))
+    final_logit_softcapping_ = 0.0f;
+    int64_t arch_key = gguf_find_key(gctx, "general.architecture");
+    if (arch_key >= 0 && gguf_get_kv_type(gctx, arch_key) == GGUF_TYPE_STRING) {
+        std::string cap_key = std::string(gguf_get_val_str(gctx, arch_key)) + ".final_logit_softcapping";
+        int64_t cap_idx = gguf_find_key(gctx, cap_key.c_str());
+        if (cap_idx >= 0) {
+            if (gguf_get_kv_type(gctx, cap_idx) == GGUF_TYPE_FLOAT32) {
+                final_logit_softcapping_ = gguf_get_val_f32(gctx, cap_idx);
+            } else if (gguf_get_kv_type(gctx, cap_idx) == GGUF_TYPE_FLOAT64) {
+                final_logit_softcapping_ = static_cast<float>(gguf_get_val_f64(gctx, cap_idx));
+            }
+        }
+    }
 
     // mmap the GGUF file read-only for zero-copy weight access
     fd_ = open(gguf_filepath.c_str(), O_RDONLY);
@@ -299,7 +315,7 @@ bool LmHead::init(const std::string & gguf_filepath,
     }
 
     // Build reusable 1-vector unembedding graph (+ optional on-device greedy argmax graph) once
-    const size_t ctx_bytes = ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2;
+    const size_t ctx_bytes = ggml_tensor_overhead() * 24 + ggml_graph_overhead() * 2;
     graph_ctx_ = ggml_init({ ctx_bytes, nullptr, true });
     if (!graph_ctx_) {
         cleanup();
@@ -309,13 +325,20 @@ bool LmHead::init(const std::string & gguf_filepath,
     in_vec_ = ggml_new_tensor_1d(graph_ctx_, GGML_TYPE_F32, static_cast<int64_t>(d_model_));
     ggml_set_input(in_vec_);
 
-    out_vec_ = ggml_mul_mat(graph_ctx_, active_w_, in_vec_);
+    struct ggml_tensor * raw_logits = ggml_mul_mat(graph_ctx_, active_w_, in_vec_);
+    out_vec_ = raw_logits;
+    if (final_logit_softcapping_ > 0.0f) {
+        out_vec_ = ggml_scale(graph_ctx_, out_vec_, 1.0f / final_logit_softcapping_);
+        out_vec_ = ggml_tanh(graph_ctx_, out_vec_);
+        out_vec_ = ggml_scale(graph_ctx_, out_vec_, final_logit_softcapping_);
+    }
     ggml_set_output(out_vec_);
 
     graph_ = ggml_new_graph(graph_ctx_);
     ggml_build_forward_expand(graph_, out_vec_);
 
-    struct ggml_tensor * argmax_node = ggml_argmax(graph_ctx_, out_vec_);
+    // tanh(x / cap) * cap is strictly monotonic for cap > 0, so argmax(raw_logits) == argmax(softcapped)
+    struct ggml_tensor * argmax_node = ggml_argmax(graph_ctx_, raw_logits);
     if (argmax_node && ggml_backend_supports_op(backend_, argmax_node)) {
         argmax_out_ = argmax_node;
         ggml_set_output(argmax_out_);

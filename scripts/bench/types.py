@@ -21,25 +21,39 @@ class RunResult:
 
 
 @dataclass
+class RequestResult:
+    iteration: int
+    prompt_tokens: int
+    generated_tokens: int
+    wall_ms: float
+    finish_reason: str
+    request_sha256: str
+    cpu_temp_c: float | None = None
+
+
+@dataclass
 class BackendSummary:
     backend: str
-    status: str  # "ok", "skipped", "error"
+    status: str  # "ok", "partial", "skipped", "error"
     reason: str = ""
-    runs: list[RunResult] = field(default_factory=list)
-    avg_prefill_tps: float = 0.0
-    median_prefill_tps: float = 0.0
-    std_prefill_tps: float = 0.0
-    avg_decode_tps: float = 0.0
-    median_decode_tps: float = 0.0
-    std_decode_tps: float = 0.0
-    avg_prefill_ms: float = 0.0
-    avg_decode_ms: float = 0.0
-    avg_total_infer_ms: float = 0.0
-    avg_wall_ms: float = 0.0
-    total_prefill_tps: float = 0.0
-    total_decode_tps: float = 0.0
+    runs: list[RunResult | RequestResult] = field(default_factory=list)
+    avg_prefill_tps: float | None = None
+    median_prefill_tps: float | None = None
+    std_prefill_tps: float | None = None
+    avg_decode_tps: float | None = None
+    median_decode_tps: float | None = None
+    std_decode_tps: float | None = None
+    avg_prefill_ms: float | None = None
+    avg_decode_ms: float | None = None
+    avg_total_infer_ms: float | None = None
+    avg_wall_ms: float | None = None
+    total_prefill_tps: float | None = None
+    total_decode_tps: float | None = None
     total_prompt_tokens: int = 0
     total_generated_tokens: int = 0
+    output_tps: float | None = None
+    command: list[str] = field(default_factory=list)
+    failures: dict[int, str] = field(default_factory=dict)
     prompt_tokens: int = 0
     generated_tokens: int = 0
 
@@ -73,7 +87,21 @@ class BenchmarkConfig:
     llama_cpp_bin: Path = Path()
     ik_llama_cpp_bin: Path = Path()
     ik_rtr: bool = False
+    ik_moe_cache_mb: int = 0
+    llama_n_cpu_moe: int | None = None
+    vram_util: float = 0.85
+    moe_mode: str = "auto"
+    auto_fit: bool = True
+    run_timeout_s: float = 180.0
+    min_free_ram_mb: int = 3072
+    max_swap_growth_mb: int = 1024
     mesh_llm_bin: Path = Path()
     mesh_port: int = 19337
     json_out: Path | None = None
     verbose: bool = False
+    measurement: str = "http"
+    opengp_server_bin: Path = Path()
+    llama_cpp_server_bin: Path = Path()
+    ik_llama_cpp_server_bin: Path = Path()
+    order_seed: int | None = None
+    system_prompt: str = "You are a helpful assistant."

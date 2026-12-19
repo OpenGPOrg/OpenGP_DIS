@@ -7,6 +7,7 @@
 #include "reasoner/layer_graph.h"
 #include "reasoner/backend_selector.h"
 #include "reasoner/model_config.h"
+#include "reasoner/moe_executor.h"
 #include "reasoner/weight_store.h"
 #include "reasoner/kv_cache.h"
 #include "reasoner/recurrent_cache.h"
@@ -94,8 +95,11 @@ public:
     bool               is_gpu_active() const { return is_gpu_; }
     bool               is_igpu_active() const { return is_igpu_; }
     bool               is_fused_graph_active() const {
+        if (constrained_moe_.is_active()) return false;
         return is_gpu_ ? (weights_.get_n_resident_layers() > 0) : (layer_range_.count() > 0);
     }
+    MoEExecutionMode      get_active_moe_mode() const { return constrained_moe_.get_active_mode(); }
+    const MoECacheStats & get_moe_cache_stats() const { return constrained_moe_.get_cache_stats(); }
     bool               is_flash_attn_active() const { return gpu_use_flash_attn_; }
     bool               is_swiglu_fused_active() const { return gpu_use_swiglu_; }
     bool               is_set_rows_active() const { return gpu_use_set_rows_; }
@@ -114,10 +118,10 @@ private:
 
     bool initialize_impl(const std::string &      gguf_filepath,
                          const ReasoningOptions & options,
-                         bool                     allow_vulkan_fallback);
+                         bool                     allow_gpu_fallback);
     bool init_backend();
     void probe_gpu_fused_ops();
-    bool preflight_vulkan_ops(std::string & unsupported_desc);
+    bool preflight_gpu_ops(std::string & unsupported_desc);
     void warmup_gpu_backend();
     bool forward_gpu_fused_prefix(int             n_fused,
                                   bool            apply_final_norm,
@@ -165,13 +169,17 @@ private:
     std::vector<int64_t>     kv_row_idx_buf_;
     std::vector<ggml_fp16_t> mask_f16_buf_;
     std::vector<float>       mask_f32_buf_;
+    std::vector<ggml_fp16_t> mask_swa_f16_buf_;
+    std::vector<float>       mask_swa_f32_buf_;
 
-    WeightStore         weights_;
-    KVCache             kv_cache_;
+    WeightStore            weights_;
+    ConstrainedMoEExecutor constrained_moe_;
+    KVCache                kv_cache_;
     RecurrentStateCache recurrent_cache_;
-    size_t              active_ctx_size_    = 0;
-    size_t      peak_scratch_bytes_ = 0;
-    bool        is_initialized_     = false;
+    size_t              active_ctx_size_           = 0;
+    size_t              active_prefill_chunk_size_ = 512;
+    size_t              peak_scratch_bytes_        = 0;
+    bool                is_initialized_            = false;
 };
 
 } // namespace reasoner
