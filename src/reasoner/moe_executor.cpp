@@ -286,6 +286,43 @@ bool ConstrainedMoEExecutor::init(const ModelConfig &      cfg,
 
     if (cache_.init(host_layers, layer_constrained, primary_backend, cache_budget,
                     opts.moe_cache_slots, min_slots)) {
+        // In AUTO mode on GPU, avoid severe PCIe eviction thrashing during decode when VRAM can
+        // only hold a tiny fraction of experts (< 25% coverage or < 2 tokens' working set across
+        // all owned MoE layers). Falling back to HOST_CPU keeps all fixed weights/KV/SSM resident
+        // on GPU while executing experts in-place from zero-copy mmap host RAM.
+        if (opts.moe_mode == MoEExecutionMode::AUTO && is_gpu && opts.moe_cache_slots == 0) {
+            size_t n_moe_layers = 0;
+            for (bool c : layer_constrained) {
+                if (c) ++n_moe_layers;
+            }
+            const auto & cs = cache_.get_stats();
+            const double coverage = (cs.total_experts > 0)
+                                        ? (static_cast<double>(cs.total_slots) / static_cast<double>(cs.total_experts))
+                                        : 0.0;
+            const size_t min_working_set =
+                n_moe_layers * static_cast<size_t>(std::max<int>(1, cfg.n_experts_used)) * 2ULL;
+            constexpr double kAutoMinGpuCacheCoverage = 0.25;
+
+            if (coverage < kAutoMinGpuCacheCoverage ||
+                (cs.total_experts > min_working_set && cs.total_slots < min_working_set)) {
+                std::fprintf(stderr,
+                             "[!] ConstrainedMoEExecutor: GPU_CACHE coverage %.1f%% (%zu/%zu slots, %.1f MB) "
+                             "is below AUTO thrash threshold (%.0f%% / %zu slots) — "
+                             "using HOST_CPU zero-VRAM expert execution\n",
+                             coverage * 100.0, cs.total_slots, cs.total_experts,
+                             cs.vram_bytes / (1024.0 * 1024.0),
+                             kAutoMinGpuCacheCoverage * 100.0, min_working_set);
+                cache_.release();
+                if (!init_cpu_expert_backend(cpu_threads)) {
+                    release();
+                    return false;
+                }
+                active_mode_ = MoEExecutionMode::HOST_CPU;
+                active_      = true;
+                return true;
+            }
+        }
+
         // Pre-warm complete leading MoE layers into VRAM at init via contiguous bulk H2D copies
         // (eliminates cold-cache PCIe uploads during first prefill and sequentializes disk reads).
         // Skip when forced_slots_per_pool > 0 or !is_gpu (synthetic CPU cache eviction tests).

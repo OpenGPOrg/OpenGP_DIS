@@ -72,6 +72,62 @@ def read_meminfo_mb() -> dict[str, int]:
     }
 
 
+def read_gpu_vram_mb() -> tuple[int, int] | None:
+    """Return (free_mib, total_mib) for GPU 0 via nvidia-smi, or None if unavailable."""
+    if not shutil.which("nvidia-smi"):
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--id=0",
+                "--query-gpu=memory.free,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
+            if len(parts) == 2:
+                return int(float(parts[0])), int(float(parts[1]))
+    except Exception:
+        pass
+    return None
+
+
+def check_gpu_vram_guard(device: str, min_free_vram_pct: float, stage: str) -> bool:
+    """Abort GPU sweeps cleanly when another process is occupying too much VRAM."""
+    if device == "cpu" or min_free_vram_pct <= 0.0:
+        return True
+    vram = read_gpu_vram_mb()
+    if vram is None:
+        return True
+    free_mib, total_mib = vram
+    if total_mib <= 0:
+        return True
+    pct_free = 100.0 * free_mib / total_mib
+    print(
+        f"[*] GPU VRAM check ({stage}): {free_mib} / {total_mib} MiB free "
+        f"({pct_free:.1f}% | required >= {min_free_vram_pct:.1f}%)",
+        flush=True,
+    )
+    if pct_free < min_free_vram_pct:
+        print(
+            f"[-] ABORTING GPU sweep: only {pct_free:.1f}% VRAM is free ({free_mib}/{total_mib} MiB), "
+            f"below --min-free-vram-pct {min_free_vram_pct:.1f}%.\n"
+            f"    Another process is likely using the GPU (check `nvidia-smi`).\n"
+            f"    Re-run when the GPU is idle (with --skip-existing to resume), or pass "
+            f"--min-free-vram-pct 0 to force a low-VRAM stress test.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    return True
+
+
 def compute_min_free_ram_mb() -> int:
     mem = read_meminfo_mb()
     if not mem:
@@ -299,6 +355,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to mesh-llm binary (default: `which mesh-llm` if in PATH, else others/mesh-llm/target/release/mesh-llm)",
     )
 
+    parser.add_argument(
+        "--min-free-vram-pct",
+        type=float,
+        default=80.0,
+        help="Abort GPU sweep if free NVIDIA VRAM is below this percentage (default: 80.0; 0 to disable)",
+    )
     parser.add_argument("--skip-existing", action="store_true", help="Skip models that already have a saved JSON report")
     parser.add_argument("--dry-run", action="store_true", help="Print discovered models and planned commands without running")
     parser.add_argument("-v", "--verbose", action="store_true", help="Pass -v to benchmark_backends.py")
@@ -316,6 +378,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.iterations < 1:
         print("[-] Error: --iterations must be >= 1", file=sys.stderr)
         return 1
+    if not 0.0 <= args.min_free_vram_pct <= 100.0:
+        print("[-] Error: --min-free-vram-pct must be between 0 and 100", file=sys.stderr)
+        return 1
 
     models = discover_gguf_models(args.model_dir)
     if not models:
@@ -332,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"JSON out dir : {args.json_out_dir}")
     print(f"Fixed params : ctx={FIXED_CTX_SIZE}, max_tokens={FIXED_MAX_TOKENS}, kv={FIXED_KV_PRECISION}, "
           f"iters={args.iterations}, vram_util={FIXED_VRAM_UTIL:.2f}, min_free_ram={min_free_ram_mb} MiB, "
-          f"max_swap_growth={FIXED_MAX_SWAP_GROWTH_MB} MiB")
+          f"max_swap_growth={FIXED_MAX_SWAP_GROWTH_MB} MiB, min_free_vram={args.min_free_vram_pct:.0f}%")
     if args.measurement == "http":
         print(f"Binaries     : opengp={args.opengp_server_bin}")
         print(f"               llama_cpp={args.llama_cpp_server_bin}")
@@ -348,6 +413,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  [{idx}/{len(models)}] {m.name} ({gib:.2f} GiB)")
     print("=" * 96, flush=True)
 
+    if not args.dry_run and not check_gpu_vram_guard(args.device, args.min_free_vram_pct, "preflight"):
+        return 2
+
     records: list[dict[str, Any]] = []
     model_cooldown = FIXED_MODEL_COOLDOWN_CPU_S if args.device == "cpu" else FIXED_MODEL_COOLDOWN_GPU_S
 
@@ -361,6 +429,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             print("  DRY-RUN CMD:", " ".join(cmd), flush=True)
             continue
+
+        if not check_gpu_vram_guard(args.device, args.min_free_vram_pct, f"before {model_path.name}"):
+            return 2
 
         if args.skip_existing and json_out.is_file():
             try:
