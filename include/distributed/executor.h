@@ -33,8 +33,9 @@ struct HeadPromptOptions {
     float       min_p         = 0.05f;
     float       repeat_penalty = 1.15f;
     uint32_t    seed          = 0;
-    std::string http_host     = "0.0.0.0";
-    int         http_port     = 8080;
+    std::string http_host       = "0.0.0.0";
+    int         http_port       = 8080;
+    bool        enable_thinking = true;
 };
 
 struct StageAssignment {

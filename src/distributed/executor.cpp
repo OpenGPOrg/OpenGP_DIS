@@ -790,6 +790,9 @@ void DistributedExecutor::worker_data_loop() {
                 std::fprintf(stderr, "[-] Worker: ReasoningEngine::forward_packet failed\n");
                 break;
             }
+            if (in_msg.step_id == 0 && reasoning_.get_config().is_hybrid_ssm()) {
+                reasoning_.save_recurrent_checkpoint();
+            }
         }
 
         if (stage_.is_tail) {
@@ -1403,8 +1406,17 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
         size_t max_stop_len = 0;
         for (const auto & s : stop_seqs) max_stop_len = std::max(max_stop_len, s.size());
 
+        bool enable_thinking = popts.enable_thinking;
+        if (const auto * v = body.find("enable_thinking"); v && v->is_bool()) {
+            enable_thinking = v->as_bool();
+        } else if (const auto * kw = body.find("chat_template_kwargs"); kw && kw->is_object()) {
+            if (const auto * et = kw->find("enable_thinking"); et && et->is_bool()) {
+                enable_thinking = et->as_bool();
+            }
+        }
+
         perception::PerceptionOutput p_out;
-        if (!perception_.process_messages(messages, p_out, tools_json) || p_out.n_tokens == 0) {
+        if (!perception_.process_messages(messages, p_out, tools_json, enable_thinking) || p_out.n_tokens == 0) {
             conn.send_json(500, "Internal Server Error", make_error_json("Perception pipeline failed", "server_error"));
             return;
         }
@@ -1423,9 +1435,17 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
                cached_tokens[prefix_len] == p_out.token_ids[prefix_len]) {
             ++prefix_len;
         }
-        if (reasoning_.get_config().is_hybrid_ssm() &&
-            prefix_len < reasoning_.get_kv_cache().get_n_past()) {
-            prefix_len = 0;
+        if (reasoning_.get_config().is_hybrid_ssm()) {
+            const size_t n_past = reasoning_.get_kv_cache().get_n_past();
+            if (prefix_len < n_past) {
+                if (reasoning_.has_recurrent_checkpoint() &&
+                    reasoning_.recurrent_checkpoint_pos() > 0 &&
+                    prefix_len >= reasoning_.recurrent_checkpoint_pos()) {
+                    prefix_len = reasoning_.recurrent_checkpoint_pos();
+                } else {
+                    prefix_len = 0;
+                }
+            }
         }
 
         if (prefix_len == 0) {
@@ -1494,6 +1514,9 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             return;
         }
         cached_tokens = p_out.token_ids;
+        if (reasoning_.get_config().is_hybrid_ssm()) {
+            reasoning_.save_recurrent_checkpoint();
+        }
         auto t_pp_end = std::chrono::high_resolution_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp_end - t_pp_start).count();
         const CommTrafficStats pp_net = comm_ ? comm_->get_traffic_stats() : CommTrafficStats{};

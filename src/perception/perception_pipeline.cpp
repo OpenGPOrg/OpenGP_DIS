@@ -70,13 +70,14 @@ bool PerceptionPipeline::process_messages(const std::vector<ChatMessage> & messa
 
 bool PerceptionPipeline::process_messages(const std::vector<ChatMessage> & messages,
                                           PerceptionOutput &               output,
-                                          const std::vector<std::string> & tools_json) {
+                                          const std::vector<std::string> & tools_json,
+                                          bool                             enable_thinking) {
     if (!is_initialized_) {
         std::fprintf(stderr, "[-] PerceptionPipeline: Pipeline is not initialized!\n");
         return false;
     }
 
-    return process_formatted(PromptTemplate::format_messages(config_, messages, tools_json), output);
+    return process_formatted(PromptTemplate::format_messages(config_, messages, tools_json, enable_thinking), output);
 }
 
 bool PerceptionPipeline::process_formatted(const std::string & formatted_text,

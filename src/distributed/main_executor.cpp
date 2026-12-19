@@ -43,7 +43,8 @@ void print_usage(const char * prog) {
               << "  --seed <N>               PRNG seed (default: 0)\n\n"
               << "Server Options (--role server):\n"
               << "  --host <ip>              HTTP bind IP (default: 0.0.0.0)\n"
-              << "  --port <N>               HTTP listen port (default: 8080)\n";
+              << "  --port <N>               HTTP listen port (default: 8080)\n"
+              << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n";
 }
 } // namespace
 
@@ -98,6 +99,7 @@ int main(int argc, char ** argv) {
         else if (arg == "--seed")           { popts.seed = static_cast<uint32_t>(std::strtoul(need("--seed").c_str(), nullptr, 10)); }
         else if (arg == "--host")           { popts.http_host = need("--host"); }
         else if (arg == "--port")           { popts.http_port = std::atoi(need("--port").c_str()); }
+        else if (arg == "--no-think")       { popts.enable_thinking = false; }
         else {
             std::cerr << "[-] Unknown argument: " << arg << "\n";
             return 1;

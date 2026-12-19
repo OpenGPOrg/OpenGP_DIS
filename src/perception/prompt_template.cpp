@@ -56,7 +56,8 @@ std::string PromptTemplate::format_messages(const TokenizerConfig &          con
 
 std::string PromptTemplate::format_messages(const TokenizerConfig &          config,
                                             const std::vector<ChatMessage> & messages,
-                                            const std::vector<std::string> & tools_json) {
+                                            const std::vector<std::string> & tools_json,
+                                            bool                             enable_thinking) {
     const std::string tools_block = build_tools_system_block(tools_json);
 
     // 1. Qwen / ChatML format
@@ -84,7 +85,8 @@ std::string PromptTemplate::format_messages(const TokenizerConfig &          con
             }
             out += "<|im_start|>" + msg.role + "\n" + content + "<|im_end|>\n";
         }
-        out += "<|im_start|>assistant\n";
+        out += enable_thinking ? "<|im_start|>assistant\n"
+                               : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
         return out;
     }
 

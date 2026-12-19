@@ -22,7 +22,11 @@ void RecurrentStateCache::cleanup() {
     }
     conv_states_.clear();
     ssm_states_.clear();
-    n_ssm_layers_ = 0;
+    ckpt_conv_.clear();
+    ckpt_ssm_.clear();
+    has_checkpoint_ = false;
+    checkpoint_pos_ = 0;
+    n_ssm_layers_   = 0;
 }
 
 bool RecurrentStateCache::init(const ModelConfig &            config,
@@ -88,6 +92,77 @@ void RecurrentStateCache::reset() {
     for (struct ggml_tensor * t : ssm_states_) {
         if (t) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
     }
+    clear_checkpoint();
+}
+
+void RecurrentStateCache::clear_checkpoint() {
+    has_checkpoint_ = false;
+    checkpoint_pos_ = 0;
+}
+
+bool RecurrentStateCache::save_checkpoint(size_t n_past) {
+    if (n_ssm_layers_ == 0) {
+        has_checkpoint_ = true;
+        checkpoint_pos_ = n_past;
+        return true;
+    }
+    if (!buf_) return false;
+
+    const size_t n_conv = conv_states_.size();
+    const size_t n_ssm  = ssm_states_.size();
+    ckpt_conv_.resize(n_conv);
+    ckpt_ssm_.resize(n_ssm);
+
+    for (size_t l = 0; l < n_conv; ++l) {
+        struct ggml_tensor * t = conv_states_[l];
+        if (!t) {
+            ckpt_conv_[l].clear();
+            continue;
+        }
+        const size_t nb = ggml_nbytes(t);
+        ckpt_conv_[l].resize(nb);
+        ggml_backend_tensor_get(t, ckpt_conv_[l].data(), 0, nb);
+    }
+    for (size_t l = 0; l < n_ssm; ++l) {
+        struct ggml_tensor * t = ssm_states_[l];
+        if (!t) {
+            ckpt_ssm_[l].clear();
+            continue;
+        }
+        const size_t nb = ggml_nbytes(t);
+        ckpt_ssm_[l].resize(nb);
+        ggml_backend_tensor_get(t, ckpt_ssm_[l].data(), 0, nb);
+    }
+
+    checkpoint_pos_ = n_past;
+    has_checkpoint_ = true;
+    return true;
+}
+
+bool RecurrentStateCache::restore_checkpoint(size_t target_pos) {
+    if (!has_checkpoint_ || checkpoint_pos_ != target_pos) return false;
+    if (n_ssm_layers_ == 0) return true;
+    if (!buf_) return false;
+    if (ckpt_conv_.size() != conv_states_.size() || ckpt_ssm_.size() != ssm_states_.size()) {
+        return false;
+    }
+
+    for (size_t l = 0; l < conv_states_.size(); ++l) {
+        struct ggml_tensor * t = conv_states_[l];
+        if (!t) continue;
+        const size_t nb = ggml_nbytes(t);
+        if (ckpt_conv_[l].size() != nb) return false;
+        ggml_backend_tensor_set(t, ckpt_conv_[l].data(), 0, nb);
+    }
+    for (size_t l = 0; l < ssm_states_.size(); ++l) {
+        struct ggml_tensor * t = ssm_states_[l];
+        if (!t) continue;
+        const size_t nb = ggml_nbytes(t);
+        if (ckpt_ssm_[l].size() != nb) return false;
+        ggml_backend_tensor_set(t, ckpt_ssm_[l].data(), 0, nb);
+    }
+
+    return true;
 }
 
 struct ggml_tensor * RecurrentStateCache::get_conv_state(int local_layer_idx) const {

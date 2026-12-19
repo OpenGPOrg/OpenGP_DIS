@@ -6,6 +6,7 @@
 #include "reasoner/weight_store.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace opengp {
@@ -28,6 +29,13 @@ public:
     void reset();
     void release() { cleanup(); }
 
+    // Host-RAM checkpointing so Hybrid SSM models can roll back to pre-generation prompt state
+    bool   save_checkpoint(size_t n_past);
+    bool   restore_checkpoint(size_t target_pos);
+    void   clear_checkpoint();
+    bool   has_checkpoint() const { return has_checkpoint_; }
+    size_t checkpoint_pos() const { return checkpoint_pos_; }
+
     struct ggml_tensor * get_conv_state(int local_layer_idx) const;
     struct ggml_tensor * get_ssm_state(int local_layer_idx) const;
 
@@ -43,6 +51,11 @@ private:
 
     std::vector<struct ggml_tensor *> conv_states_; // [ssm_conv_kernel - 1, ssm_qkv_dim] (F32)
     std::vector<struct ggml_tensor *> ssm_states_;  // [ssm_state_size, ssm_state_size, ssm_time_step_rank, 1] (F32)
+
+    bool                              has_checkpoint_ = false;
+    size_t                            checkpoint_pos_ = 0;
+    std::vector<std::vector<uint8_t>> ckpt_conv_;
+    std::vector<std::vector<uint8_t>> ckpt_ssm_;
 };
 
 } // namespace reasoner

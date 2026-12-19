@@ -79,11 +79,21 @@ public:
     void reset_kv_cache();
     void truncate_kv_cache(size_t new_n_past) {
         if (config_.is_hybrid_ssm()) {
-            reset_kv_cache();
+            if (recurrent_cache_.restore_checkpoint(new_n_past)) {
+                kv_cache_.truncate(new_n_past);
+            } else {
+                reset_kv_cache();
+            }
         } else {
             kv_cache_.truncate(new_n_past);
         }
     }
+
+    bool save_recurrent_checkpoint() {
+        return recurrent_cache_.save_checkpoint(kv_cache_.get_n_past());
+    }
+    bool   has_recurrent_checkpoint() const { return recurrent_cache_.has_checkpoint(); }
+    size_t recurrent_checkpoint_pos() const { return recurrent_cache_.checkpoint_pos(); }
 
     const ModelConfig &      get_config() const { return config_; }
     const ReasoningOptions & get_options() const { return options_; }

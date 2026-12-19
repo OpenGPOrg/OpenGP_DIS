@@ -35,7 +35,8 @@ public:
     // Format multi-turn conversation history + OpenAI tool definitions
     static std::string format_messages(const TokenizerConfig &          config,
                                        const std::vector<ChatMessage> & messages,
-                                       const std::vector<std::string> & tools_json);
+                                       const std::vector<std::string> & tools_json,
+                                       bool                             enable_thinking = true);
 };
 
 } // namespace perception
