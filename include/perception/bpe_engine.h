@@ -25,6 +25,9 @@ public:
     // SentencePiece (SPM / Unigram) full-text tokenizer using GGUF token scores
     std::vector<int32_t> tokenize_spm(const std::string & text, bool add_space_prefix) const;
 
+    // SentencePiece-style escaped-whitespace BPE tokenizer (Gemma 4: ' ' -> '▁', raw UTF-8 + BPE merges)
+    std::vector<int32_t> tokenize_escaped_bpe(const std::string & text, bool add_space_prefix) const;
+
     // Direct string lookup
     int32_t token_to_id(const std::string & token) const;
     std::string id_to_token(int32_t id) const;
@@ -52,7 +55,8 @@ private:
 
     TokenizerType type_ = TokenizerType::BPE;
 
-    // Helper: BPE tournament on a single chunk
+    // Helper: BPE tournament on a single chunk or pre-mapped initial IDs
+    void bpe_merge_ids(const std::vector<int32_t> & initial_ids, std::vector<int32_t> & out_ids) const;
     void bpe_tournament(const std::string & chunk, std::vector<int32_t> & out_ids) const;
     void spm_tokenize_segment(const std::string & escaped_text, std::vector<int32_t> & out_ids) const;
 };

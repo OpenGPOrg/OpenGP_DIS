@@ -10,7 +10,14 @@ namespace perception {
 bool TokenizerConfig::parse_from_gguf(const struct gguf_context * gctx) {
     if (!gctx) return false;
 
-    // 1. Model architecture
+    // 1. Model architecture (both general.architecture and tokenizer.ggml.model)
+    int64_t gen_arch_key = gguf_find_key(gctx, "general.architecture");
+    if (gen_arch_key >= 0 && gguf_get_kv_type(gctx, gen_arch_key) == GGUF_TYPE_STRING) {
+        general_architecture = gguf_get_val_str(gctx, gen_arch_key);
+    } else {
+        general_architecture = "unknown";
+    }
+
     int64_t model_key = gguf_find_key(gctx, "tokenizer.ggml.model");
     if (model_key >= 0) {
         model_architecture = gguf_get_val_str(gctx, model_key);
@@ -55,16 +62,26 @@ bool TokenizerConfig::parse_from_gguf(const struct gguf_context * gctx) {
     pad_token_id = (pad_key >= 0) ? (int32_t)gguf_get_val_u32(gctx, pad_key) : -1;
 
     // 6. Tokenizer type resolution
-    if (n_merges > 0 || model_architecture == "gpt2" || pre_tokenizer == "llama3" || pre_tokenizer == "qwen2") {
+    if (n_merges > 0 || model_architecture == "gpt2" || model_architecture == "gemma4" ||
+        pre_tokenizer == "llama3" || pre_tokenizer == "qwen2") {
         tokenizer_type = TokenizerType::BPE;
     } else {
         tokenizer_type = TokenizerType::SPM_UNIGRAM;
     }
 
+    const bool is_gemma4_tok = (model_architecture == "gemma4" || pre_tokenizer == "gemma4");
+    escape_whitespaces = (tokenizer_type == TokenizerType::SPM_UNIGRAM) || is_gemma4_tok;
+
     add_space_prefix = (tokenizer_type == TokenizerType::SPM_UNIGRAM);
     int64_t sp_key = gguf_find_key(gctx, "tokenizer.ggml.add_space_prefix");
     if (sp_key >= 0) {
         add_space_prefix = gguf_get_val_bool(gctx, sp_key);
+    }
+
+    add_bos_token = is_gemma4_tok;
+    int64_t bos_flag_key = gguf_find_key(gctx, "tokenizer.ggml.add_bos_token");
+    if (bos_flag_key >= 0 && gguf_get_kv_type(gctx, bos_flag_key) == GGUF_TYPE_BOOL) {
+        add_bos_token = gguf_get_val_bool(gctx, bos_flag_key) || is_gemma4_tok;
     }
 
     // 7. Dynamic EOT / Stop Condition Detection (Model-Agnostic, Zero Hardcoding)
@@ -86,12 +103,15 @@ bool TokenizerConfig::parse_from_gguf(const struct gguf_context * gctx) {
             if (!piece) continue;
 
             std::string piece_str(piece);
-            // Dynamic check for stop tokens (e.g. <|eot_id|>, <|im_end|>, <|end_of_text|>, </s>)
-            if (is_control || piece_str.find("<|") != std::string::npos) {
-                if (piece_str == "<|eot_id|>" || 
-                    piece_str == "<|im_end|>" || 
-                    piece_str == "<|end_of_text|>" || 
+            // Dynamic check for stop tokens (e.g. <|eot_id|>, <|im_end|>, <turn|>, <end_of_turn>, </s>)
+            if (is_control || piece_str.find("<|") != std::string::npos ||
+                piece_str == "<turn|>" || piece_str == "<end_of_turn>") {
+                if (piece_str == "<|eot_id|>" ||
+                    piece_str == "<|im_end|>" ||
+                    piece_str == "<|end_of_text|>" ||
                     piece_str == "<|endoftext|>" ||
+                    piece_str == "<turn|>" ||
+                    piece_str == "<end_of_turn>" ||
                     piece_str == "</s>") {
                     if (std::find(eot_token_ids.begin(), eot_token_ids.end(), (int32_t)i) == eot_token_ids.end()) {
                         eot_token_ids.push_back((int32_t)i);

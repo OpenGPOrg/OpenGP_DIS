@@ -3,10 +3,30 @@
 **OpenGP** is a self-contained C++17 LLM inference engine built from first principles on vendored GGML/GGUF (`vendor/ggml/`). It splits LLM execution into three independent, noun-named phases:
 
 1. **Perception (`perception`)** — Prompt templating, dynamic regex pre-tokenization, $\mathcal{O}(M \log M)$ BPE merge tournament, zero-VRAM Host `mmap` `token_embd.weight` lookup, and $H_0 \in \mathbb{R}^{n \times d_{\text{model}}}$ assembly.
-2. **Reasoner (`reasoner`)** — Model-agnostic Transformer block graph execution (`RMSNorm`, `Q/K/V`, optional `QK-Norm`, `RoPE` `NORM`/`NEOX`, unified `MHA/GQA/MQA`, `SwiGLU`), fixed upfront KV Cache with init-time auto-halving, NVIDIA CUDA + Apple Metal + Vulkan (AMD/Intel/iGPU) + multi-threaded CPU auto-fallback, hybrid GPU-resident / Host-`mmap` layer streaming, and modular `[layer_start .. layer_end)` slicing for distributed execution.
-3. **Responder (`responder`)** — Unembedding `lm_head` (`output.weight` or tied fallback, auto GPU/CPU), Repetition Penalty + Temperature + Top-K + Min-P + Top-P Nucleus `Sampler`, dynamic EOT stop detection, streaming UTF-8 `Detokenizer`, and autoregressive Decode loop.
+2. **Reasoner (`reasoner`)** — Model-agnostic Transformer / Hybrid SSM / Sparse MoE graph execution (`RMSNorm`, `Q/K/V`, optional `QK-Norm`, `V-Norm`, `RoPE` `NORM`/`NEOX`, unified `MHA/GQA/MQA`, interleaved `SWA`, `Gated DeltaNet SSM`, `SwiGLU`/`GeGLU`, top-K `MoE` with shared/dual-branch experts), fixed upfront KV Cache with init-time auto-halving, bounded per-layout GPU LRU expert cache with zero-copy Host-`mmap` CPU offload, NVIDIA CUDA + Apple Metal + Vulkan (AMD/Intel/iGPU) + multi-threaded CPU auto-fallback, and modular `[layer_start .. layer_end)` slicing for distributed execution.
+3. **Responder (`responder`)** — Unembedding `lm_head` (`output.weight` or tied fallback, optional logit softcapping, auto GPU/CPU), Repetition Penalty + Temperature + Top-K + Min-P + Top-P Nucleus `Sampler`, dynamic EOT stop detection, streaming UTF-8 `Detokenizer`, and autoregressive Decode loop.
 
 > 📖 **Architecture & Deep Dive:** See [`docs/architecture/OPENGP_DEVELOPER_GUIDE.md`](docs/architecture/OPENGP_DEVELOPER_GUIDE.md) for the complete inference flow diagrams, module API reference, and VRAM/RAM layout.
+
+---
+
+## Supported Architectures
+
+OpenGP reads `general.architecture` and `<arch>.*` hyperparameters directly from GGUF headers (text-only GGUF models):
+
+### Verified & Benchmarked
+| Category | GGUF Architecture | Key Features | Verified Models |
+| :--- | :--- | :--- | :--- |
+| **Dense (SwiGLU)** | `llama` | RMSNorm, MHA/GQA/MQA, `NORM` RoPE, SwiGLU | LLaMA 2/3, Mistral/Magnum 12B, Falcon 3 10B, Ornith 9B, Triangulum 5B |
+| **Dense (SwiGLU + NEOX)** | `qwen2`, `qwen3` | `NEOX` RoPE, QKV bias (`qwen2`), `QK-Norm` (`qwen3`) | Qwen 2 / 2.5, Qwen 3 (8B, 14B) |
+| **Hybrid SSM + Attention** | `qwen35` | Gated DeltaNet SSM (`O(1)` state) + Gated Full Attention | Qwen 3.5 4B |
+| **Dense (GeGLU + SWA)** | `gemma3`, `gemma4` *(Dense)* | GeGLU, 4-norm sandwich, interleaved SWA + Global (`K=V`), V-norm, proportional RoPE, logit softcap | Gemma 3 1B, Gemma 4 12B *(31B compatible)* |
+| **Sparse MoE** | `qwen2moe`, `qwen3moe`, `llama` *(MoE)* | Top-K routing (`softmax`/`sigmoid`/`softmax_weight`), shared experts, bounded GPU LRU cache + `HOST_CPU` offload | Qwen2-1.5-MoE, Qwen3-MoE 30B-A3B, Qwen3-Coder 30B-A3B, MultiverseBuddy 15B-MoE |
+| **Hybrid SSM + MoE** | `qwen35moe` | Gated DeltaNet SSM + Gated Attention + fused `ffn_gate_up_exps` + shared expert + MTP stripping | Qwen 3.6 35B-A3B |
+| **Dual-Branch MoE** | `gemma4` *(MoE)* | Parallel dense GeGLU + routed GeGLU experts, scaled router, folded `ffn_down_exps.scale`, SWA + Global | Gemma 4 26B-A4B |
+
+- **Metadata-Compatible (Generic GGUF Graph):** Standard RMSNorm + SwiGLU/GeGLU + `NORM`/`NEOX` RoPE models using standard `blk.N.*` tensor naming are supported without hardcoding, including `gemma`, `gemma2`, `phi3` (fused `wqkv`), `falcon`, `starcoder2`, `olmo2`, `internlm2`, and Mixtral/OLMoE-style stacked-expert MoEs.
+- **Not Yet Supported (Fail-Closed):** Gemma 4 Edge (`E2B`/`E4B` with shared KV layers or per-layer input embeddings), DeepSeek-V2/V3/R1 (MLA & grouped routing `expert_group_count > 1`), per-layer varying `expert_used_count`, and vision/multimodal encoders.
 
 ---
 
@@ -41,11 +61,14 @@ make
 ---
 
 ### 2. Run End-to-End Inference (`opengp_infer`)
-Place any supported Transformer GGUF model (e.g., LLaMA-3.1, Qwen3, Mistral, Stories) in `models/`:
+Place any supported GGUF model (e.g., LLaMA 3, Qwen 3 / 3.5 / 3.6 MoE, Gemma 3 / 4, Mistral) in `models/`:
 
 ```bash
-# Single-prompt generation (default ctx=512, auto CUDA GPU or CPU fallback)
+# Single-prompt generation (default ctx=512, auto CUDA/Metal/Vulkan GPU or CPU fallback)
 ./build/opengp_infer --model models/your_model.gguf --prompt "What is the capital of France?"
+
+# Large MoE model on constrained VRAM (auto bounded GPU LRU expert cache or HOST_CPU offload)
+./build/opengp_infer --model models/qwen3-moe.Q4_K_M.gguf --ctx-size 1024 --vram-util 0.90 --moe-mode auto --prompt "Explain MoE routing."
 
 # Custom context window & unlimited tokens until EOT (--max-tokens 0)
 ./build/opengp_infer --model models/your_model.gguf --ctx-size 4096 --max-tokens 0 -i
@@ -109,6 +132,7 @@ See [`docs/DISTRIBUTED_PHASE1_SETUP_GUIDE.md`](docs/DISTRIBUTED_PHASE1_SETUP_GUI
 
 - **Zero Hardcoding:** Reads `general.architecture`, `<arch>.*` hyperparameters, RoPE mode (`NORM` vs. `NEOX`), `rope_freqs.weight`, `attn_q/k_norm`, and stop tokens directly from GGUF headers.
 - **KV-First Memory Budgeting & Auto-Halving:** Reserves/allocates the fixed KV Cache (`--ctx-size`, default `512`) first—halving cleanly at init if VRAM is constrained—then pins as many leading layers as fit permanently in VRAM while streaming remaining layers through a single reusable GPU staging buffer from zero-copy Host `mmap`.
+- **Memory-Safe Sparse MoE Execution:** Keeps stacked MoE expert tensors strictly Host-`mmap`-backed and manages VRAM via a fixed-budget, equal-coverage per-layout LRU `MoEExpertCache` (`--moe-mode auto|resident|gpu-cache|host-cpu`, `--moe-cache-mb`, `--vram-util`), featuring bulk startup pre-warming, Hybrid Prefill CPU Bypass for high-miss prompts, and an automatic `HOST_CPU` fallback when cache coverage falls below `25%` to prevent PCIe thrashing.
 - **Automatic Hardware Adaptability:** Runtime priority is **CUDA → Metal → Vulkan → CPU**. Uses NVIDIA CUDA (`OPENGP_HAS_CUDA=1`), Apple Metal (`OPENGP_HAS_METAL=1`), or Vulkan (`OPENGP_HAS_VULKAN=1`, with startup smoke-test, op-support preflight, shared-memory budgeting, and an automatic iGPU-vs-CPU micro-benchmark in `AUTO` mode so entry-level iGPUs stay on CPU unless forced with `--device gpu`) automatically when beneficial, falling back cleanly to multi-threaded CPU (`--device cpu` / `--threads <N>` / `OPENGP_DISABLE_VULKAN=1`) on driver/hardware failures or CPU-only machines.
 - **Distributed Volunteer Ready:** `ReasoningEngine` accepts a `LayerRange` (`--layer-start`, `--layer-end`, `--no-final-norm`) so a node only maps weights and allocates KV Cache for its assigned layer slice, exchanging `ActivationPacket`s via `forward_packet()`.
 

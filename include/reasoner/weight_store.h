@@ -30,19 +30,31 @@ struct LayerWeights {
     LayerKind kind     = LayerKind::STANDARD_ATTENTION;
     FFNKind   ffn_kind = FFNKind::DENSE_SWIGLU;
 
-    // Shared layer norms & Dense SwiGLU FFN weights (used when ffn_kind == DENSE_SWIGLU)
-    struct ggml_tensor * attn_norm = nullptr; // blk.l.attn_norm.weight
-    struct ggml_tensor * ffn_norm  = nullptr; // blk.l.ffn_norm.weight (or post_attention_norm.weight)
-    struct ggml_tensor * w_gate    = nullptr; // blk.l.ffn_gate.weight
-    struct ggml_tensor * w_up      = nullptr; // blk.l.ffn_up.weight
-    struct ggml_tensor * w_down    = nullptr; // blk.l.ffn_down.weight
+    // Shared layer norms & Dense SwiGLU/GeGLU FFN weights (used when ffn_kind == DENSE_SWIGLU)
+    struct ggml_tensor * attn_norm       = nullptr; // blk.l.attn_norm.weight
+    struct ggml_tensor * attn_post_norm  = nullptr; // blk.l.post_attention_norm.weight (when ffn_norm also exists: Gemma 2/3/4)
+    struct ggml_tensor * ffn_norm        = nullptr; // blk.l.ffn_norm.weight (or post_attention_norm.weight fallback)
+    struct ggml_tensor * ffn_post_norm   = nullptr; // blk.l.post_ffw_norm.weight (Gemma 2/3/4)
+    struct ggml_tensor * layer_out_scale = nullptr; // blk.l.layer_output_scale.weight (Gemma 4)
+    struct ggml_tensor * w_gate          = nullptr; // blk.l.ffn_gate.weight
+    struct ggml_tensor * w_up            = nullptr; // blk.l.ffn_up.weight
+    struct ggml_tensor * w_down          = nullptr; // blk.l.ffn_down.weight
 
     // Routed MoE FFN weights (used when ffn_kind == SPARSE_MOE)
-    struct ggml_tensor * ffn_gate_inp   = nullptr; // blk.l.ffn_gate_inp.weight   [d_model, E]
-    struct ggml_tensor * ffn_gate_inp_b = nullptr; // blk.l.ffn_gate_inp.bias     [E] (optional)
-    struct ggml_tensor * ffn_gate_exps  = nullptr; // blk.l.ffn_gate_exps.weight  [d_model, d_ff_exp, E]
-    struct ggml_tensor * ffn_up_exps    = nullptr; // blk.l.ffn_up_exps.weight    [d_model, d_ff_exp, E]
-    struct ggml_tensor * ffn_down_exps  = nullptr; // blk.l.ffn_down_exps.weight  [d_ff_exp, d_model, E]
+    // Supports either separate (ffn_gate_exps + ffn_up_exps) or fused (ffn_gate_up_exps) layouts.
+    struct ggml_tensor * ffn_gate_inp     = nullptr; // blk.l.ffn_gate_inp.weight     [d_model, E]
+    struct ggml_tensor * ffn_gate_inp_b   = nullptr; // blk.l.ffn_gate_inp.bias       [E] (optional)
+    struct ggml_tensor * ffn_gate_inp_s   = nullptr; // blk.l.ffn_gate_inp.scale      [d_model] (Gemma 4 MoE router scale)
+    struct ggml_tensor * ffn_gate_up_exps = nullptr; // blk.l.ffn_gate_up_exps.weight [d_model, 2*d_ff_exp, E] (fused)
+    struct ggml_tensor * ffn_gate_exps    = nullptr; // blk.l.ffn_gate_exps.weight    [d_model, d_ff_exp, E]
+    struct ggml_tensor * ffn_up_exps      = nullptr; // blk.l.ffn_up_exps.weight      [d_model, d_ff_exp, E]
+    struct ggml_tensor * ffn_down_exps    = nullptr; // blk.l.ffn_down_exps.weight    [d_ff_exp, d_model, E]
+    struct ggml_tensor * ffn_down_exps_s  = nullptr; // blk.l.ffn_down_exps.scale     [E] (Gemma 4 per-expert scalar)
+
+    // Optional Dual-Branch MoE norms (Gemma 4 26B-A4B: parallel dense MLP + routed MoE)
+    struct ggml_tensor * ffn_pre_norm_2   = nullptr; // blk.l.pre_ffw_norm_2.weight   [d_model]
+    struct ggml_tensor * ffn_post_norm_1  = nullptr; // blk.l.post_ffw_norm_1.weight  [d_model]
+    struct ggml_tensor * ffn_post_norm_2  = nullptr; // blk.l.post_ffw_norm_2.weight  [d_model]
 
     // Optional Shared Expert FFN weights (e.g. Qwen2-MoE, Qwen3.5-MoE)
     struct ggml_tensor * ffn_gate_inp_shexp = nullptr; // blk.l.ffn_gate_inp_shexp.weight [d_model]
@@ -51,9 +63,10 @@ struct LayerWeights {
     struct ggml_tensor * ffn_down_shexp     = nullptr; // blk.l.ffn_down_shexp.weight     [d_ff_shexp, d_model]
 
     // Standard / Gated Attention weights
+    struct ggml_tensor * wqkv        = nullptr; // blk.l.attn_qkv.weight (optional fused QKV for attention layers)
     struct ggml_tensor * wq          = nullptr; // blk.l.attn_q.weight
     struct ggml_tensor * wk          = nullptr; // blk.l.attn_k.weight
-    struct ggml_tensor * wv          = nullptr; // blk.l.attn_v.weight
+    struct ggml_tensor * wv          = nullptr; // blk.l.attn_v.weight (optional on Gemma 4 Global K=V layers)
     struct ggml_tensor * wo          = nullptr; // blk.l.attn_output.weight
     struct ggml_tensor * attn_q_norm = nullptr; // blk.l.attn_q_norm.weight
     struct ggml_tensor * attn_k_norm = nullptr; // blk.l.attn_k_norm.weight
@@ -61,6 +74,7 @@ struct LayerWeights {
     struct ggml_tensor * bk          = nullptr; // blk.l.attn_k.bias
     struct ggml_tensor * bv          = nullptr; // blk.l.attn_v.bias
     struct ggml_tensor * bo          = nullptr; // blk.l.attn_output.bias
+    bool                 k_equals_v  = false;   // True on Gemma 4 Global layers where V reuses pre-norm K projection
 
     // Gated DeltaNet SSM weights (used when kind == GATED_DELTANET_SSM)
     struct ggml_tensor * attn_qkv    = nullptr; // blk.l.attn_qkv.weight
@@ -81,6 +95,12 @@ struct LayerWeights {
 
     bool has_shared_expert() const {
         return ffn_gate_shexp != nullptr && ffn_up_shexp != nullptr && ffn_down_shexp != nullptr;
+    }
+    bool has_fused_gate_up_exps() const {
+        return ffn_gate_up_exps != nullptr;
+    }
+    bool has_dual_branch_moe() const {
+        return ffn_kind == FFNKind::SPARSE_MOE && w_gate != nullptr && w_up != nullptr && w_down != nullptr;
     }
 };
 

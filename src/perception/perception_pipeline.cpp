@@ -76,16 +76,21 @@ bool PerceptionPipeline::process_messages(const std::vector<ChatMessage> & messa
 
 bool PerceptionPipeline::process_formatted(const std::string & formatted_text,
                                            PerceptionOutput &  output) {
-    // Stage 2: Pre-Tokenization Regex Chunker
-    output.chunks = regex_chunker_.split(formatted_text);
+    // Stage 2-4: Tokenization (SPM Unigram, Gemma 4 escaped-whitespace BPE, or standard GPT-2 byte-level BPE)
+    if (config_.tokenizer_type == TokenizerType::SPM_UNIGRAM) {
+        output.chunks    = { formatted_text };
+        output.token_ids = bpe_engine_.tokenize_spm(formatted_text, config_.add_space_prefix);
+    } else if (config_.escape_whitespaces) {
+        output.chunks    = { formatted_text };
+        output.token_ids = bpe_engine_.tokenize_escaped_bpe(formatted_text, config_.add_space_prefix);
+    } else {
+        output.chunks    = regex_chunker_.split(formatted_text);
+        output.token_ids = bpe_engine_.tokenize_chunks(output.chunks);
+    }
 
-    // Stage 3 & 4: Byte-Level BPE Merge Tournament
-    output.token_ids = bpe_engine_.tokenize_chunks(output.chunks);
-
-    // If model has a BOS token and it's not present at pos 0, inject it
+    // If model requires BOS (e.g. Gemma 4 or raw completion / SPM) and it's not present at pos 0, inject it
     if (config_.bos_token_id >= 0 && (output.token_ids.empty() || output.token_ids[0] != config_.bos_token_id)) {
-        // Only inject if model is raw completion or standard SPM
-        if (config_.chat_template.empty()) {
+        if (config_.add_bos_token || config_.chat_template.empty()) {
             output.token_ids.insert(output.token_ids.begin(), config_.bos_token_id);
         }
     }
@@ -102,9 +107,10 @@ bool PerceptionPipeline::process_formatted(const std::string & formatted_text,
     // Stage 6, 7, 8: Host-RAM Row Gathering, Dequantization, and Staging Buffer Assembly
     output.H_0.resize(output.n_tokens * output.d_model);
 
-    // Scaling check (Gemma uses sqrt(d_model), others use 1.0)
+    // Scaling check (Gemma 1/2/3/4 uses sqrt(d_model), others use 1.0)
     float scale = 1.0f;
-    if (config_.model_architecture.find("gemma") != std::string::npos) {
+    if (config_.general_architecture.find("gemma") != std::string::npos ||
+        config_.model_architecture.find("gemma") != std::string::npos) {
         scale = std::sqrt((float)output.d_model);
     }
 
@@ -116,7 +122,8 @@ bool PerceptionPipeline::embed_token(int32_t token_id, float * out_vec) const {
     if (!is_initialized_ || !out_vec) return false;
 
     float scale = 1.0f;
-    if (config_.model_architecture.find("gemma") != std::string::npos) {
+    if (config_.general_architecture.find("gemma") != std::string::npos ||
+        config_.model_architecture.find("gemma") != std::string::npos) {
         scale = std::sqrt(static_cast<float>(embed_table_.get_d_model()));
     }
     return embed_table_.gather_and_dequant({ token_id }, out_vec, scale);

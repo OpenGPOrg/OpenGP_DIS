@@ -81,11 +81,12 @@ private:
     struct ggml_cgraph *  argmax_graph_ = nullptr;
     enum class ActiveGraph { NONE, LOGITS, ARGMAX } active_graph_ = ActiveGraph::NONE;
 
-    size_t vocab_size_   = 0;
-    size_t d_model_      = 0;
-    size_t weight_bytes_ = 0;
-    bool   is_gpu_       = false;
-    bool   is_tied_      = false;
+    size_t vocab_size_              = 0;
+    size_t d_model_                 = 0;
+    size_t weight_bytes_            = 0;
+    float  final_logit_softcapping_ = 0.0f;
+    bool   is_gpu_                  = false;
+    bool   is_tied_                 = false;
     std::string backend_name_;
 };
 

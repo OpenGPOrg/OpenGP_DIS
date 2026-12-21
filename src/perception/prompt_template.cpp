@@ -40,7 +40,40 @@ std::string PromptTemplate::format_messages(const TokenizerConfig &          con
         return out;
     }
 
-    // 3. Raw / Fallback completion mode (e.g. Stories-15M or base foundation models)
+    // 3. Gemma 4 Turn format (<|turn>role\n...<turn|>\n<|turn>model\n)
+    if (config.general_architecture == "gemma4" || config.model_architecture == "gemma4" ||
+        config.chat_template.find("<|turn>") != std::string::npos) {
+        std::string out;
+        for (const auto & msg : messages) {
+            const std::string role = (msg.role == "assistant") ? "model" : msg.role;
+            out += "<|turn>" + role + "\n" + msg.content + "<turn|>\n";
+        }
+        out += "<|turn>model\n";
+        return out;
+    }
+
+    // 4. Gemma 2/3 Turn format (<start_of_turn>role\n...<end_of_turn>\n<start_of_turn>model\n)
+    if (config.chat_template.find("<start_of_turn>") != std::string::npos) {
+        std::string out;
+        std::string pending_sys;
+        for (const auto & msg : messages) {
+            if (msg.role == "system") {
+                pending_sys += msg.content;
+                continue;
+            }
+            const std::string role = (msg.role == "assistant") ? "model" : msg.role;
+            out += "<start_of_turn>" + role + "\n";
+            if (!pending_sys.empty() && role != "model") {
+                out += pending_sys + "\n\n";
+                pending_sys.clear();
+            }
+            out += msg.content + "<end_of_turn>\n";
+        }
+        out += "<start_of_turn>model\n";
+        return out;
+    }
+
+    // 5. Raw / Fallback completion mode (e.g. Stories-15M or base foundation models)
     std::string out;
     for (size_t i = 0; i < messages.size(); ++i) {
         if (i > 0) out += "\n";

@@ -252,9 +252,26 @@ int main(int argc, char ** argv) {
         const auto mode = engine.get_active_moe_mode();
         const auto & cs = engine.get_moe_cache_stats();
         if (mode == MoEExecutionMode::GPU_CACHE) {
+            const double cov_pct = (cs.total_experts > 0)
+                                       ? (100.0 * static_cast<double>(cs.total_slots) / static_cast<double>(cs.total_experts))
+                                       : 0.0;
             std::cout << "[MoE Policy] Mode       : GPU_CACHE (pools=" << cs.num_pools
-                      << ", total_slots=" << cs.total_slots
-                      << ", cache_mem=" << std::setprecision(1) << (cs.vram_bytes / (1024.0 * 1024.0)) << " MB)\n";
+                      << ", slots=" << cs.total_slots << "/" << cs.total_experts
+                      << " [" << std::setprecision(1) << cov_pct << "%]"
+                      << ", prewarmed=" << cs.prewarmed_layers << "L"
+                      << ", cache_mem=" << std::setprecision(1) << (cs.vram_bytes / (1024.0 * 1024.0)) << " MB";
+            if (cs.pools.size() > 1) {
+                std::cout << " |";
+                for (size_t pi = 0; pi < cs.pools.size(); ++pi) {
+                    const auto & ps = cs.pools[pi];
+                    const double pc = (ps.max_experts > 0)
+                                          ? (100.0 * static_cast<double>(ps.n_slots) / static_cast<double>(ps.max_experts))
+                                          : 0.0;
+                    std::cout << " p" << pi << ":" << ps.n_slots << "/" << ps.max_experts
+                              << "(" << std::setprecision(0) << pc << "%," << ps.n_layers << "L)";
+                }
+            }
+            std::cout << ")\n";
         } else if (mode == MoEExecutionMode::HOST_CPU) {
             std::cout << "[MoE Policy] Mode       : HOST_CPU (0.0 MB expert VRAM, zero-copy mmap host experts)\n";
         }
@@ -289,7 +306,11 @@ int main(int argc, char ** argv) {
                   << ", misses=" << cs.misses
                   << ", evictions=" << cs.evictions
                   << ", waves=" << cs.waves
-                  << ", uploaded=" << std::setprecision(1) << (cs.bytes_uploaded / (1024.0 * 1024.0)) << " MB\n";
+                  << ", uploaded=" << std::setprecision(1) << (cs.bytes_uploaded / (1024.0 * 1024.0)) << " MB";
+        if (cs.cpu_bypass_layers > 0) {
+            std::cout << ", prefill_cpu_bypass=" << cs.cpu_bypass_layers << "L";
+        }
+        std::cout << "\n";
     }
 
     if (!r_out.layer_l2_norms.empty()) {
