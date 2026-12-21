@@ -54,9 +54,9 @@ func (d *dcutrTracer) Trace(evt *holepunch.Event) {
 }
 
 type nodeInstance struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	h             host.Host
+	ctx             context.Context
+	cancel          context.CancelFunc
+	h               host.Host
 	allowLoopback   bool
 	enableIPv4      bool
 	enableIPv6      bool
@@ -70,7 +70,7 @@ type nodeInstance struct {
 	inbox   map[peer.ID]chan []byte
 }
 
-var (
+var ( // for openGP we only need one nodeInstance for a process but since its a vendor code we support generic
 	instMu  sync.Mutex
 	nextID  = 1
 	instMap = make(map[int]*nodeInstance)
@@ -185,8 +185,10 @@ func isPrivateOrVirtualIP(addr ma.Multiaddr) bool {
 	return false
 }
 
+// here CSV is the wire format which is used across C <-> Go Bridge : CSV -  comma-separated string
+//
 //export opengp_libp2p_init
-func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHolePunching C.int, allowLoopback C.int, enableIPv4 C.int, forceRelay C.int, strictDirectUDP C.int, enableIPv6 C.int, forceDCUtR C.int) C.int {
+func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHolePunching C.int, allowLoopback C.int, enableIPv4 C.int, forceRelay C.int, strictDirectUDP C.int, enableIPv6 C.int, forceDCUtR C.int) C.int { // here the return integer value will act as a Nodeinstance descriptor which is given to openGP
 	listenList := splitCSV(C.GoString(listenAddrsCSV))
 	relayList := splitCSV(C.GoString(relayAddrsCSV))
 	allowLo := allowLoopback != 0
@@ -248,9 +250,9 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 
 	ctx, cancel := context.WithCancel(context.Background())
 	inst := &nodeInstance{
-		ctx:           ctx,
-		cancel:        cancel,
-		h:             h,
+		ctx:             ctx,
+		cancel:          cancel,
+		h:               h,
 		allowLoopback:   allowLo,
 		enableIPv4:      useV4,
 		enableIPv6:      useV6,
@@ -258,7 +260,7 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 		strictDirectUDP: strictUDP,
 		forceDCUtR:      fDCUtR,
 		streams:         make(map[peer.ID]network.Stream),
-		inbox:         make(map[peer.ID]chan []byte),
+		inbox:           make(map[peer.ID]chan []byte),
 	}
 
 	h.SetStreamHandler(actProtocol, inst.handleStream)
@@ -314,7 +316,7 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 
 	instMu.Lock()
 	id := nextID
-	nextID++
+	nextID++ // eventhough opengp uses one nodeinstance . i has written to manage multiple host to bring generic behaviour
 	instMap[id] = inst
 	instMu.Unlock()
 

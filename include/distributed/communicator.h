@@ -14,11 +14,11 @@ namespace opengp {
 namespace distributed {
 
 enum class WireMsgType : uint8_t {
-    ACT_INTERMEDIATE = 1, // Layer boundary ActivationPacket -> next peer
-    ACT_FINAL_HIDDEN = 2  // Tail -> Head [1 x d_model] last-token hidden state
+    ACT_INTERMEDIATE = 1, // Layer boundary ActivationPacket -> next peer during prefil it may send multi token packet along with pos
+    ACT_FINAL_HIDDEN = 2  // Tail -> Head [1 x d_model] last-token hidden state it is became a special type since it only sends 1 token size packet without pos
 };
 
-enum class WireDtype : uint8_t {
+enum class WireDtype : uint8_t { // it need to be selected via configuraion
     FP32 = 0,
     FP16 = 1
 };

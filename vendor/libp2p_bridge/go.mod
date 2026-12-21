@@ -1,4 +1,4 @@
-module opengp/libp2p_bridge
+module opengp/libp2p_bridge //main module path -  go mod tidy
 
 go 1.26.0
 

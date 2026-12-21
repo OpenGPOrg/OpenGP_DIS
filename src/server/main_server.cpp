@@ -429,7 +429,7 @@ int main(int argc, char ** argv) {
 
         // Phase 1: Format full chat history -> BPE tokens + embeddings
         PerceptionOutput p_out;
-        if (!perception.process_messages(messages, p_out, {}, enable_thinking) || p_out.n_tokens == 0) {
+        if (!perception.process_messages(messages, p_out, enable_thinking) || p_out.n_tokens == 0) {
             conn.send_json(500, "Internal Server Error", make_error_json("Perception pipeline failed", "server_error"));
             return;
         }

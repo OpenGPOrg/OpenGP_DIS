@@ -42,12 +42,7 @@ public:
 
     // Multi-turn conversation history variant of process()
     bool process_messages(const std::vector<ChatMessage> & messages,
-                          PerceptionOutput &               output);
-
-    // Multi-turn conversation history + OpenAI tool definitions
-    bool process_messages(const std::vector<ChatMessage> & messages,
                           PerceptionOutput &               output,
-                          const std::vector<std::string> & tools_json,
                           bool                             enable_thinking = true);
 
     // Single-token embedding helper for Phase 3 Autoregressive Decode loop
