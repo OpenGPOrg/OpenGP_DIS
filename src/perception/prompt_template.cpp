@@ -15,7 +15,8 @@ std::string PromptTemplate::format(const TokenizerConfig & config,
 }
 
 std::string PromptTemplate::format_messages(const TokenizerConfig &          config,
-                                            const std::vector<ChatMessage> & messages) {
+                                            const std::vector<ChatMessage> & messages,
+                                            bool                             enable_thinking) {
     // 1. Qwen / ChatML format
     if (config.pre_tokenizer == "qwen2" || config.pre_tokenizer == "qwen35" ||
         config.chat_template.find("<|im_start|>") != std::string::npos) {
@@ -23,7 +24,8 @@ std::string PromptTemplate::format_messages(const TokenizerConfig &          con
         for (const auto & msg : messages) {
             out += "<|im_start|>" + msg.role + "\n" + msg.content + "<|im_end|>\n";
         }
-        out += "<|im_start|>assistant\n";
+        out += enable_thinking ? "<|im_start|>assistant\n"
+                               : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
         return out;
     }
 

@@ -223,6 +223,12 @@ bool HttpConnection::send_sse_data(const std::string & data) {
     return write_all(frame.data(), frame.size());
 }
 
+bool HttpConnection::send_sse_comment(const std::string & comment) {
+    if (!responded_) return false;
+    std::string frame = ": " + comment + "\n\n";
+    return write_all(frame.data(), frame.size());
+}
+
 HttpServer::HttpServer(std::string host, int port) : host_(std::move(host)), port_(port) {}
 
 HttpServer::~HttpServer() {

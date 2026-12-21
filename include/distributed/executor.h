@@ -31,10 +31,11 @@ struct HeadPromptOptions {
     int         top_k         = 40;
     float       top_p         = 0.90f;
     float       min_p         = 0.05f;
-    float       repeat_penalty = 1.10f;
+    float       repeat_penalty = 1.15f;
     uint32_t    seed          = 0;
-    std::string http_host     = "0.0.0.0";
-    int         http_port     = 8080;
+    std::string http_host       = "0.0.0.0";
+    int         http_port       = 8080;
+    bool        enable_thinking = true;
 };
 
 struct StageAssignment {
@@ -80,15 +81,18 @@ private:
                                 size_t &                  out_effective_ctx,
                                 std::string &             out_error);
     void handle_inspect_model(const server::JsonValue & msg);
+    void handle_prepare_transport(const server::JsonValue & msg);
     void handle_assign_stage(const server::JsonValue & msg);
     void handle_reset_session(const server::JsonValue & msg);
     void handle_unload_stage(const server::JsonValue & msg);
+    server::JsonValue build_session_config_json() const;
 
     void start_worker_data_thread();
     void stop_worker_data_thread();
     void worker_data_loop();
 
     ExecutorConfig                     cfg_;
+    CommunicatorConfig                 session_comm_cfg_;
     HardwareProfile                    hw_;
     std::map<std::string, std::string> models_map_;
     std::string                        self_node_id_;

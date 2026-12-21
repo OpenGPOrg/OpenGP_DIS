@@ -14,11 +14,11 @@ namespace opengp {
 namespace distributed {
 
 enum class WireMsgType : uint8_t {
-    ACT_INTERMEDIATE = 1, // Layer boundary ActivationPacket -> next peer
-    ACT_FINAL_HIDDEN = 2  // Tail -> Head [1 x d_model] last-token hidden state
+    ACT_INTERMEDIATE = 1, // Layer boundary ActivationPacket -> next peer during prefil it may send multi token packet along with pos
+    ACT_FINAL_HIDDEN = 2  // Tail -> Head [1 x d_model] last-token hidden state it is became a special type since it only sends 1 token size packet without pos
 };
 
-enum class WireDtype : uint8_t {
+enum class WireDtype : uint8_t { // it need to be selected via configuraion
     FP32 = 0,
     FP16 = 1
 };
@@ -75,17 +75,20 @@ struct CommTrafficStats {
     uint64_t rx_packets = 0;
 };
 
-// Abstract node_id-addressed peer communicator (Phase 1: IPv4 TCP, Phase 2: VSI_P2P)
+// Abstract node_id-addressed peer communicator (IPv4 TCP | libp2p)
 class ICommunicator {
 public:
     virtual ~ICommunicator() = default;
+
+    // Optional early host initialization before Coordinator REGISTER (so advertised_endpoint() is known).
+    virtual bool pre_register_init(const CommunicatorConfig & cfg) { (void)cfg; return true; }
+    virtual std::string advertised_endpoint() const { return ""; }
 
     virtual bool init(const CommunicatorConfig & cfg, const std::string & self_node_id) = 0;
 
     virtual void update_peer_directory(const std::unordered_map<std::string, std::string> & id_to_endpoint) = 0;
 
     // Called during ASSIGN_STAGE -> STAGE_READY window.
-    // Phase 1 ensures TCP listener is bound; Phase 2 triggers VSI_P2P discovery + hole punch.
     virtual bool prepare_links(const std::string & prev_node_id,
                                const std::string & next_node_id,
                                const std::string & head_node_id) = 0;

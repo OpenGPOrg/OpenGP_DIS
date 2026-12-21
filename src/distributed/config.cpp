@@ -33,6 +33,19 @@ bool read_bool(const JsonValue * obj, const char * key, bool def) {
     const JsonValue * v = obj->find(key);
     return (v && v->is_bool()) ? v->as_bool(def) : def;
 }
+
+std::vector<std::string> read_str_array(const JsonValue * obj, const char * key) {
+    std::vector<std::string> out;
+    if (!obj || !obj->is_object()) return out;
+    const JsonValue * v = obj->find(key);
+    if (!v || !v->is_array()) return out;
+    for (const JsonValue & item : v->as_array()) {
+        if (item.is_string() && !item.as_string().empty()) {
+            out.push_back(item.as_string());
+        }
+    }
+    return out;
+}
 } // namespace
 
 bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & out, std::string & err) {
@@ -83,21 +96,25 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
         out.communicator.tcp_nodelay        = read_bool(cm, "tcp_nodelay", out.communicator.tcp_nodelay);
         out.communicator.max_message_mb     = read_int(cm, "max_message_mb", out.communicator.max_message_mb);
 
-        if (const JsonValue * vp = cm->find("vsi_p2p")) {
-            out.communicator.vsi_p2p.signaling_ws_url =
-                read_str(vp, "signaling_ws_url", out.communicator.vsi_p2p.signaling_ws_url);
-            out.communicator.vsi_p2p.cc_profile =
-                read_str(vp, "cc_profile", out.communicator.vsi_p2p.cc_profile);
-            out.communicator.vsi_p2p.config_path =
-                read_str(vp, "config_path", out.communicator.vsi_p2p.config_path);
-            out.communicator.vsi_p2p.auto_accept =
-                read_bool(vp, "auto_accept", out.communicator.vsi_p2p.auto_accept);
-            out.communicator.vsi_p2p.allow_loopback =
-                read_bool(vp, "allow_loopback", out.communicator.vsi_p2p.allow_loopback);
-            out.communicator.vsi_p2p.enable_ipv4 =
-                read_bool(vp, "enable_ipv4", out.communicator.vsi_p2p.enable_ipv4);
-            out.communicator.vsi_p2p.probe_timeout_ms =
-                read_int(vp, "probe_timeout_ms", out.communicator.vsi_p2p.probe_timeout_ms);
+        if (const JsonValue * lp = cm->find("libp2p")) {
+            auto la = read_str_array(lp, "listen_addrs");
+            if (!la.empty()) out.communicator.libp2p.listen_addrs = std::move(la);
+            auto ra = read_str_array(lp, "relay_addrs");
+            if (!ra.empty()) out.communicator.libp2p.relay_addrs = std::move(ra);
+            out.communicator.libp2p.enable_hole_punching =
+                read_bool(lp, "enable_hole_punching", out.communicator.libp2p.enable_hole_punching);
+            out.communicator.libp2p.allow_loopback =
+                read_bool(lp, "allow_loopback", out.communicator.libp2p.allow_loopback);
+            out.communicator.libp2p.enable_ipv4 =
+                read_bool(lp, "enable_ipv4", out.communicator.libp2p.enable_ipv4);
+            out.communicator.libp2p.enable_ipv6 =
+                read_bool(lp, "enable_ipv6", out.communicator.libp2p.enable_ipv6);
+            out.communicator.libp2p.force_relay =
+                read_bool(lp, "force_relay", out.communicator.libp2p.force_relay);
+            out.communicator.libp2p.strict_direct_udp =
+                read_bool(lp, "strict_direct_udp", out.communicator.libp2p.strict_direct_udp);
+            out.communicator.libp2p.force_dcutr =
+                read_bool(lp, "force_dcutr", out.communicator.libp2p.force_dcutr);
         }
     }
 

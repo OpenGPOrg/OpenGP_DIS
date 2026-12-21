@@ -23,6 +23,7 @@ public:
     bool send_cors_preflight();
     bool begin_sse();
     bool send_sse_data(const std::string & data);
+    bool send_sse_comment(const std::string & comment);
 
 private:
     bool write_all(const char * data, size_t len);

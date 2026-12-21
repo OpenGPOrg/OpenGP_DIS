@@ -22,6 +22,14 @@ models/*
 # Logs & temp
 *.log
 /tmp/
+logs/
+
+# Local workbench scripts & runtime configs (never commit)
+scripts/
+config/cluster_auto_*.json
+config/autotest_schedule.json
+config/dashboard_token.txt
+config/model_requests.json
 
 #pycache 
 __pycache__/

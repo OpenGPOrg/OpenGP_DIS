@@ -42,7 +42,8 @@ public:
 
     // Multi-turn conversation history variant of process()
     bool process_messages(const std::vector<ChatMessage> & messages,
-                          PerceptionOutput &               output);
+                          PerceptionOutput &               output,
+                          bool                             enable_thinking = true);
 
     // Single-token embedding helper for Phase 3 Autoregressive Decode loop
     bool embed_token(int32_t token_id, float * out_vec) const;

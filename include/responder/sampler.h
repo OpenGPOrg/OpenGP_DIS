@@ -14,8 +14,8 @@ struct SamplerConfig {
     int      top_k          = 40;    // 0 = disabled
     float    top_p          = 0.90f; // >= 1.0f = disabled (Nucleus sampling)
     float    min_p          = 0.05f; // <= 0.0f = disabled
-    float    repeat_penalty = 1.10f; // 1.0f = disabled
-    size_t   repeat_last_n  = 64;    // Sliding window of recent tokens to penalize
+    float    repeat_penalty = 1.15f; // 1.0f = disabled
+    size_t   repeat_last_n  = 256;   // Sliding window of recent tokens to penalize
     uint32_t seed           = 0;     // 0 = random seed via std::random_device
 };
 

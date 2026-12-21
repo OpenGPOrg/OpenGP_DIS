@@ -64,13 +64,14 @@ bool PerceptionPipeline::process(const std::string & user_prompt,
 }
 
 bool PerceptionPipeline::process_messages(const std::vector<ChatMessage> & messages,
-                                          PerceptionOutput &               output) {
+                                          PerceptionOutput &               output,
+                                          bool                             enable_thinking) {
     if (!is_initialized_) {
         std::fprintf(stderr, "[-] PerceptionPipeline: Pipeline is not initialized!\n");
         return false;
     }
 
-    return process_formatted(PromptTemplate::format_messages(config_, messages), output);
+    return process_formatted(PromptTemplate::format_messages(config_, messages, enable_thinking), output);
 }
 
 bool PerceptionPipeline::process_formatted(const std::string & formatted_text,

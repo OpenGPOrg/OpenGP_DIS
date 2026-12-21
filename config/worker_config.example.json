@@ -1,0 +1,10 @@
+{
+  "coordinator": {
+    "ws_url": "ws://129.159.229.155:8765"
+  },
+  "node": {
+    "models_dir": "./models",
+    "device": "auto",
+    "vram_contribution_pct": 0.85
+  }
+}

@@ -1,6 +1,6 @@
 {
   "coordinator": {
-    "ws_url": "ws://127.0.0.1:8765",
+    "ws_url": "ws://129.159.229.155:8765",
     "heartbeat_interval_sec": 5.0,
     "reconnect_backoff_ms": 2000
   },
@@ -14,24 +14,29 @@
     "lm_head_device": "auto"
   },
   "communicator": {
-    "transport": "ipv4_tcp",
+    "transport": "libp2p",
     "activation_dtype": "fp16",
     "final_hidden_dtype": "fp32",
     "listen_host": "0.0.0.0",
     "listen_port": 9001,
-    "advertise_host": "127.0.0.1",
-    "connect_timeout_ms": 5000,
-    "io_timeout_ms": 120000,
+    "advertise_host": "",
+    "connect_timeout_ms": 15000,
+    "io_timeout_ms": 600000,
     "tcp_nodelay": true,
-    "max_message_mb": 64,
-    "vsi_p2p": {
-      "signaling_ws_url": "ws://127.0.0.1:8766",
-      "cc_profile": "wan",
-      "config_path": "config/vsi_cc_config.json",
-      "auto_accept": true,
+    "max_message_mb": 128,
+    "libp2p": {
+      "listen_addrs": [],
+      "relay_addrs": [
+        "/ip4/140.245.231.0/udp/4001/quic-v1/p2p/12D3KooWHXiSn9ppqZgXbFNeZfzVZLmMAsNGD32EGi3LXzqZQmrT",
+        "/ip4/140.245.231.0/tcp/4001/p2p/12D3KooWHXiSn9ppqZgXbFNeZfzVZLmMAsNGD32EGi3LXzqZQmrT"
+      ],
+      "enable_hole_punching": true,
       "allow_loopback": false,
-      "enable_ipv4": true,
-      "probe_timeout_ms": 10000
+      "enable_ipv4": false,
+      "enable_ipv6": true,
+      "force_relay": false,
+      "strict_direct_udp": true,
+      "force_dcutr": false
     }
   }
 }

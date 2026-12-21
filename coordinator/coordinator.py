@@ -200,7 +200,8 @@ class CoordinatorServer:
         head_id = str(msg.get("node_id", ""))
         model_id = str(msg.get("model_id", ""))
         req_ctx = int(msg.get("requested_ctx_size", 512))
-        kv_prec = str(msg.get("kv_precision", "f16"))
+        session_cfg = msg.get("session_config") or {}
+        kv_prec = str(session_cfg.get("kv_precision") or msg.get("kv_precision", "f16"))
         min_nodes = int(msg.get("min_nodes", 1))
         wait_timeout = float(msg.get("wait_timeout_sec", 30.0))
 
@@ -270,16 +271,58 @@ class CoordinatorServer:
         )
 
         session_id = f"sess-{uuid.uuid4().hex[:12]}"
-        peer_dir = {st.node_id: st.endpoint for st in stages}
         self._sessions[session_id] = stages
 
+        # Phase A: Push Master's session_config so all nodes initialize the same transport & wire format
+        async def prepare_one(st: PlannedStage) -> Dict[str, Any]:
+            node = self._nodes[st.node_id]
+            node.state = "ASSIGNED"
+            node.session_id = session_id
+            payload = {
+                "type": "PREPARE_TRANSPORT",
+                "session_id": session_id,
+                "session_config": session_cfg,
+            }
+            return await self._rpc(node, payload, timeout=45.0)
+
+        def _release_session_nodes() -> None:
+            for st in stages:
+                n = self._nodes.get(st.node_id)
+                if n and n.session_id == session_id:
+                    n.state = "IDLE"
+                    n.session_id = ""
+
+        try:
+            prep_resps = await asyncio.gather(*(prepare_one(st) for st in stages))
+        except Exception as exc:
+            _release_session_nodes()
+            await self._send_json(head.ws, {"type": "PIPELINE_ERROR", "error": f"PREPARE_TRANSPORT error: {exc}"})
+            return
+
+        for st, resp in zip(stages, prep_resps):
+            if not resp.get("ok", False):
+                err = resp.get("error", "transport setup failed")
+                log.error("Stage %s failed PREPARE_TRANSPORT: %s", st.node_id, err)
+                _release_session_nodes()
+                await self._send_json(head.ws, {"type": "PIPELINE_ERROR", "error": f"{st.node_id}: {err}"})
+                return
+            ep = str(resp.get("endpoint", "")).strip()
+            if ep:
+                st.endpoint = ep
+                node = self._nodes.get(st.node_id)
+                if node:
+                    node.endpoint = ep
+
+        peer_dir = {st.node_id: st.endpoint for st in stages}
+
         log.info(
-            "Matchmaking session=%s model=%s (L=%d, ctx=%d, kv=%s) across %d node(s):",
+            "Matchmaking session=%s model=%s (L=%d, ctx=%d, kv=%s, transport=%s) across %d node(s):",
             session_id,
             model_id,
             n_layers,
             req_ctx,
             kv_prec,
+            (session_cfg.get("communicator") or {}).get("transport", "default"),
             len(stages),
         )
         for st in stages:
@@ -295,11 +338,9 @@ class CoordinatorServer:
                 st.endpoint,
             )
 
-        # Assign stages in parallel and align effective_ctx_size = min(actual_ctx_size)
+        # Phase B: Assign stages in parallel and align effective_ctx_size = min(actual_ctx_size)
         async def assign_one(st: PlannedStage) -> Dict[str, Any]:
             node = self._nodes[st.node_id]
-            node.state = "ASSIGNED"
-            node.session_id = session_id
             payload = {
                 "type": "ASSIGN_STAGE",
                 "session_id": session_id,
@@ -321,6 +362,7 @@ class CoordinatorServer:
         try:
             ready_resps = await asyncio.gather(*(assign_one(st) for st in stages))
         except Exception as exc:
+            _release_session_nodes()
             await self._send_json(head.ws, {"type": "PIPELINE_ERROR", "error": f"ASSIGN_STAGE error: {exc}"})
             return
 
@@ -328,6 +370,7 @@ class CoordinatorServer:
             if not resp.get("ok", False):
                 err = resp.get("error", "stage failed")
                 log.error("Stage %s failed ASSIGN_STAGE: %s", st.node_id, err)
+                _release_session_nodes()
                 await self._send_json(head.ws, {"type": "PIPELINE_ERROR", "error": f"{st.node_id}: {err}"})
                 return
 
@@ -390,8 +433,8 @@ async def run_server(host: str, port: int, stale_timeout: float, heartbeat_inter
         host,
         port,
         max_size=32 * 1024 * 1024,
-        ping_interval=20.0,
-        ping_timeout=20.0,
+        ping_interval=None,
+        ping_timeout=None,
     ):
         await asyncio.Future()
 
@@ -400,7 +443,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="OpenGP Distributed Coordinator (WebSocket Control Plane)")
     parser.add_argument("--host", default="0.0.0.0", help="Bind IP (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8765, help="Listen port (default: 8765)")
-    parser.add_argument("--stale-timeout", type=float, default=20.0, help="Worker heartbeat timeout in seconds")
+    parser.add_argument("--stale-timeout", type=float, default=600.0, help="Worker heartbeat timeout in seconds")
     parser.add_argument("--heartbeat-interval", type=float, default=5.0, help="Requested worker heartbeat interval")
     args = parser.parse_args()
     try:

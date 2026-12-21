@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace opengp {
 namespace distributed {
@@ -22,18 +23,20 @@ struct NodeConfig {
     std::string lm_head_device        = "auto";  // auto | gpu | cpu
 };
 
-struct VsiP2pConfig {
-    std::string signaling_ws_url = "ws://127.0.0.1:8766"; // Independent VSI_P2P signaling server
-    std::string cc_profile       = "wan";
-    std::string config_path      = "config/vsi_cc_config.json";
-    bool        auto_accept      = true;
-    bool        allow_loopback   = false;
-    bool        enable_ipv4      = true;
-    int         probe_timeout_ms = 10000;
+struct Libp2pConfig {
+    std::vector<std::string> listen_addrs; // Optional multiaddrs; empty = QUIC+TCP on IPv6 (+IPv4 if enabled)
+    std::vector<std::string> relay_addrs;  // Optional Circuit Relay v2 /p2p/... multiaddrs
+    bool                     enable_hole_punching = true;
+    bool                     allow_loopback       = false;
+    bool                     enable_ipv4          = true;
+    bool                     enable_ipv6          = true;
+    bool                     force_relay          = false;
+    bool                     strict_direct_udp    = false;
+    bool                     force_dcutr          = false;
 };
 
 struct CommunicatorConfig {
-    std::string  transport          = "ipv4_tcp"; // ipv4_tcp | vsi_p2p
+    std::string  transport          = "ipv4_tcp"; // ipv4_tcp | libp2p
     std::string  activation_dtype   = "fp16";     // fp16 | fp32
     std::string  final_hidden_dtype = "fp32";     // fp32 | fp16
     std::string  listen_host        = "0.0.0.0";
@@ -43,7 +46,7 @@ struct CommunicatorConfig {
     int          io_timeout_ms      = 120000;
     bool         tcp_nodelay        = true;
     int          max_message_mb     = 64;
-    VsiP2pConfig vsi_p2p;
+    Libp2pConfig libp2p;
 };
 
 struct ExecutorConfig {

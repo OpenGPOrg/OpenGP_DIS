@@ -21,7 +21,8 @@ public:
 
     // Format multi-turn conversation history into model-appropriate prompt frame
     static std::string format_messages(const TokenizerConfig &          config,
-                                       const std::vector<ChatMessage> & messages);
+                                       const std::vector<ChatMessage> & messages,
+                                       bool                             enable_thinking = true);
 };
 
 } // namespace perception

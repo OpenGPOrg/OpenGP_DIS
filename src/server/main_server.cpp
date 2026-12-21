@@ -168,7 +168,8 @@ void print_usage(const char * prog) {
               << "  --host <ip>              Bind address (default: 0.0.0.0)\n"
               << "  --port <N>               Listen port (default: 8080)\n"
               << "  --model-name <id>        Model ID advertised in /v1/models (default: filename)\n"
-              << "  --max-tokens <N>         Default max completion tokens (default: 512)\n\n"
+              << "  --max-tokens <N>         Default max completion tokens (default: 512)\n"
+              << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n\n"
               << "Execution & Memory:\n"
               << "  --device auto|gpu|cpu    Reasoning device preference (default: auto)\n"
               << "  --lm-head auto|gpu|cpu   LM Head placement (default: auto)\n"
@@ -195,7 +196,8 @@ int main(int argc, char ** argv) {
     std::string       model_name;
     std::string       host        = "0.0.0.0";
     int               port        = 8080;
-    size_t            default_max = 512;
+    size_t            default_max             = 512;
+    bool              default_enable_thinking = true;
     ReasoningOptions  r_opts;
     r_opts.ctx_size               = 4096;
     RespondingOptions p3_opts;
@@ -233,6 +235,7 @@ int main(int argc, char ** argv) {
         else if (arg == "--repeat-penalty") p3_opts.sampler.repeat_penalty = static_cast<float>(std::atof(need_val("--repeat-penalty")));
         else if (arg == "--repeat-last-n")  p3_opts.sampler.repeat_last_n  = static_cast<size_t>(std::atoll(need_val("--repeat-last-n")));
         else if (arg == "--seed")           p3_opts.sampler.seed           = static_cast<uint32_t>(std::stoul(need_val("--seed")));
+        else if (arg == "--no-think")       default_enable_thinking = false;
         else if (arg == "--help" || arg == "-h") { print_usage(argv[0]); return 0; }
         else if (arg == "--device") {
             std::string d = need_val("--device");
@@ -415,9 +418,18 @@ int main(int argc, char ** argv) {
         size_t max_stop_len = 0;
         for (const auto & s : stop_seqs) max_stop_len = std::max(max_stop_len, s.size());
 
+        bool enable_thinking = default_enable_thinking;
+        if (const auto * v = body.find("enable_thinking"); v && v->is_bool()) {
+            enable_thinking = v->as_bool();
+        } else if (const auto * kw = body.find("chat_template_kwargs"); kw && kw->is_object()) {
+            if (const auto * et = kw->find("enable_thinking"); et && et->is_bool()) {
+                enable_thinking = et->as_bool();
+            }
+        }
+
         // Phase 1: Format full chat history -> BPE tokens + embeddings
         PerceptionOutput p_out;
-        if (!perception.process_messages(messages, p_out) || p_out.n_tokens == 0) {
+        if (!perception.process_messages(messages, p_out, enable_thinking) || p_out.n_tokens == 0) {
             conn.send_json(500, "Internal Server Error", make_error_json("Perception pipeline failed", "server_error"));
             return;
         }
@@ -430,16 +442,23 @@ int main(int argc, char ** argv) {
             return;
         }
 
-        // KV-cache prefix reuse across turns (disabled for recurrent Hybrid SSM models)
+        // KV-cache prefix reuse across turns (Hybrid SSM restores pre-generation checkpoint)
         size_t n_reuse = 0;
-        if (!reasoning.get_config().is_hybrid_ssm()) {
-            const size_t kv_past = reasoning.get_kv_cache().get_n_past();
-            const size_t limit   = std::min({ cached_tokens.size(), p_out.token_ids.size(), kv_past });
-            while (n_reuse < limit && cached_tokens[n_reuse] == p_out.token_ids[n_reuse]) {
-                ++n_reuse;
-            }
-            if (n_reuse == p_out.n_tokens && n_reuse > 0) {
-                --n_reuse; // Forward at least 1 token to produce h_last
+        const size_t kv_past = reasoning.get_kv_cache().get_n_past();
+        const size_t limit   = std::min({ cached_tokens.size(), p_out.token_ids.size(), kv_past });
+        while (n_reuse < limit && cached_tokens[n_reuse] == p_out.token_ids[n_reuse]) {
+            ++n_reuse;
+        }
+        if (n_reuse == p_out.n_tokens && n_reuse > 0) {
+            --n_reuse; // Forward at least 1 token to produce h_last
+        }
+        if (reasoning.get_config().is_hybrid_ssm() && n_reuse < kv_past) {
+            if (reasoning.has_recurrent_checkpoint() &&
+                reasoning.recurrent_checkpoint_pos() > 0 &&
+                n_reuse >= reasoning.recurrent_checkpoint_pos()) {
+                n_reuse = reasoning.recurrent_checkpoint_pos();
+            } else {
+                n_reuse = 0;
             }
         }
 
@@ -461,6 +480,9 @@ int main(int argc, char ** argv) {
             return;
         }
         cached_tokens.assign(p_out.token_ids.begin(), p_out.token_ids.end());
+        if (reasoning.get_config().is_hybrid_ssm()) {
+            reasoning.save_recurrent_checkpoint();
+        }
 
         const std::string comp_id = "chatcmpl-opengp-" + std::to_string(++req_seq);
         const int64_t     created = unix_now();
