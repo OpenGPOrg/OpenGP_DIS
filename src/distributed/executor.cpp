@@ -1083,7 +1083,22 @@ void DistributedExecutor::worker_data_loop() {
                 std::fprintf(stderr, "[Worker] Flow paused after fault detection — waiting for Coordinator instructions\n");
                 fault_wait_logged = true;
             }
-            ::poll(nullptr, 0, poll_ms);
+            // Still accept ACT_TAIL_REPLAY while paused so replacement node finishes tail hydration before RESUME_SESSION
+            WireActivationMsg paused_msg;
+            if (comm_ && comm_->recv_packet(stage_.prev_node_id, paused_msg, poll_ms) &&
+                paused_msg.msg_type == WireMsgType::ACT_TAIL_REPLAY) {
+                reasoner::ActivationPacket pin, pout;
+                if (decode_activation_packet(paused_msg, pin)) {
+                    std::lock_guard<std::mutex> lk(engine_mu_);
+                    pin.next_layer = stage_.layer_start;
+                    reasoning_.forward_packet(pin, pout);
+                    std::cout << "[Recovery] Replayed batched tail (" << pin.n_tokens
+                              << " tok(s)) -> n_past=" << reasoning_.get_kv_cache().get_n_past() << "\n" << std::flush;
+                }
+                WireActivationMsg ack_msg = encode_ack(
+                    paused_msg.session_id, paused_msg.step_id, paused_msg.next_layer, paused_msg.step_id);
+                comm_->send_packet(stage_.prev_node_id, ack_msg);
+            }
             continue;
         }
         fault_wait_logged = false;
