@@ -3,6 +3,7 @@
 #include "distributed/communicator.h"
 #include "distributed/config.h"
 #include "distributed/control_client.h"
+#include "distributed/fault_detector.h"
 #include "distributed/system_probe.h"
 #include "perception/perception_pipeline.h"
 #include "reasoner/reasoner_engine.h"
@@ -75,7 +76,12 @@ public:
 
 private:
     bool init_and_register(const ExecutorConfig & cfg);
+    void send_ws_json(const server::JsonValue & msg);
     void send_heartbeat(const std::string & state, const std::string & session_id);
+    void report_peer_fault(const FaultEvent & ev);
+    bool wait_for_ack_from(const std::string & peer_id,
+                           uint32_t            expected_packet_id,
+                           WireActivationMsg * out_piggyback_final = nullptr);
     bool handle_control_message(const server::JsonValue & msg,
                                 bool &                    out_pipeline_ready,
                                 size_t &                  out_effective_ctx,
@@ -93,10 +99,13 @@ private:
 
     ExecutorConfig                     cfg_;
     CommunicatorConfig                 session_comm_cfg_;
+    FaultDetectionConfig               session_fd_cfg_;
+    FaultDetectionFacade               fault_detector_;
     HardwareProfile                    hw_;
     std::map<std::string, std::string> models_map_;
     std::string                        self_node_id_;
 
+    std::mutex                     ws_send_mu_;
     WsControlClient                ws_;
     std::unique_ptr<ICommunicator> comm_;
 
@@ -109,6 +118,7 @@ private:
 
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> data_stop_{false};
+    std::atomic<bool> session_faulted_{false};
     std::thread       data_thread_;
 };
 

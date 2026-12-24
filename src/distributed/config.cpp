@@ -118,6 +118,14 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
         }
     }
 
+    if (const JsonValue * fd = root.find("fault_detection")) {
+        out.fault_detection.mode                   = read_str(fd, "mode", out.fault_detection.mode);
+        out.fault_detection.ack_timeout_ms         = read_int(fd, "ack_timeout_ms", out.fault_detection.ack_timeout_ms);
+        out.fault_detection.coordinator_timeout_ms = read_int(fd, "coordinator_timeout_ms", out.fault_detection.coordinator_timeout_ms);
+        out.fault_detection.inference_heartbeat_ms = read_int(fd, "inference_heartbeat_ms", out.fault_detection.inference_heartbeat_ms);
+        out.fault_detection.poll_interval_ms       = read_int(fd, "poll_interval_ms", out.fault_detection.poll_interval_ms);
+    }
+
     return true;
 }
 

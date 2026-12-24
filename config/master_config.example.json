@@ -38,5 +38,12 @@
       "strict_direct_udp": true,
       "force_dcutr": false
     }
+  },
+  "fault_detection": {
+    "mode": "composite",
+    "ack_timeout_ms": 5000,
+    "coordinator_timeout_ms": 5000,
+    "inference_heartbeat_ms": 1000,
+    "poll_interval_ms": 200
   }
 }

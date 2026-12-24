@@ -102,6 +102,7 @@ set(OPENGP_DISTRIBUTED_SOURCES
     src/distributed/system_probe.cpp
     src/distributed/communicator.cpp
     src/distributed/tcp_communicator.cpp
+    src/distributed/fault_detector.cpp
     src/distributed/control_client.cpp
     src/distributed/executor.cpp
 )

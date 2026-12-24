@@ -261,6 +261,11 @@ bool DistributedExecutor::init_and_register(const ExecutorConfig & cfg) {
     return true;
 }
 
+void DistributedExecutor::send_ws_json(const JsonValue & msg) {
+    std::lock_guard<std::mutex> lk(ws_send_mu_);
+    ws_.send_text(msg.dump());
+}
+
 void DistributedExecutor::send_heartbeat(const std::string & state, const std::string & session_id) {
     JsonValue hb = JsonValue::object();
     hb.set("type", JsonValue::from_string("HEARTBEAT"));
@@ -271,7 +276,59 @@ void DistributedExecutor::send_heartbeat(const std::string & state, const std::s
                                           reasoning_.get_kv_cache().total_bytes())
                                        : 0;
     hb.set("vram_used_bytes", JsonValue::from_int(static_cast<int64_t>(vram_used)));
-    ws_.send_text(hb.dump());
+    send_ws_json(hb);
+}
+
+void DistributedExecutor::report_peer_fault(const FaultEvent & ev) {
+    JsonValue r = JsonValue::object();
+    r.set("type", JsonValue::from_string("REPORT_PEER_FAULT"));
+    r.set("node_id", JsonValue::from_string(self_node_id_));
+    r.set("session_id", JsonValue::from_string(ev.session_id.empty() ? stage_.session_id : ev.session_id));
+    r.set("failed_node_id", JsonValue::from_string(ev.failed_node_id));
+    r.set("step_id", JsonValue::from_int(static_cast<int64_t>(ev.step_id)));
+    r.set("reason", JsonValue::from_string(ev.reason.empty() ? "ack_timeout" : ev.reason));
+    send_ws_json(r);
+}
+
+bool DistributedExecutor::wait_for_ack_from(const std::string & peer_id,
+                                            uint32_t            expected_packet_id,
+                                            WireActivationMsg * out_piggyback_final) {
+    const int poll_ms = (session_fd_cfg_.poll_interval_ms > 0) ? session_fd_cfg_.poll_interval_ms : 200;
+    while (!data_stop_ && !stop_requested_) {
+        FaultEvent fev;
+        if (session_faulted_.load() || fault_detector_.poll_for_fault(fev)) {
+            if (!session_faulted_.load()) {
+                std::fprintf(stderr,
+                             "[-] [FaultDetection] Peer '%s' faulted (step=%u, reason=%s) — reporting to Coordinator and waiting\n",
+                             fev.failed_node_id.c_str(), fev.step_id, fev.reason.c_str());
+                report_peer_fault(fev);
+                session_faulted_.store(true);
+            }
+            return false;
+        }
+
+        WireActivationMsg msg;
+        if (!comm_->recv_packet(peer_id, msg, poll_ms)) {
+            continue;
+        }
+        if (msg.msg_type == WireMsgType::ACT_ACK) {
+            uint32_t ack_pid = 0;
+            if (decode_ack(msg, ack_pid)) {
+                fault_detector_.register_incoming_ack(peer_id, ack_pid);
+                if (ack_pid == expected_packet_id) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if (out_piggyback_final && msg.msg_type == WireMsgType::ACT_FINAL_HIDDEN) {
+            // 2-node ring (prev == next): ACT_FINAL_HIDDEN arrived before/instead of ACT_ACK
+            fault_detector_.register_incoming_ack(peer_id, expected_packet_id);
+            *out_piggyback_final = std::move(msg);
+            return true;
+        }
+    }
+    return false;
 }
 
 void DistributedExecutor::handle_inspect_model(const JsonValue & msg) {
@@ -340,9 +397,17 @@ JsonValue DistributedExecutor::build_session_config_json() const {
     cm.set("max_message_mb", JsonValue::from_int(cfg_.communicator.max_message_mb));
     cm.set("libp2p", std::move(lp));
 
+    JsonValue fd = JsonValue::object();
+    fd.set("mode", JsonValue::from_string(cfg_.fault_detection.mode));
+    fd.set("ack_timeout_ms", JsonValue::from_int(cfg_.fault_detection.ack_timeout_ms));
+    fd.set("coordinator_timeout_ms", JsonValue::from_int(cfg_.fault_detection.coordinator_timeout_ms));
+    fd.set("inference_heartbeat_ms", JsonValue::from_int(cfg_.fault_detection.inference_heartbeat_ms));
+    fd.set("poll_interval_ms", JsonValue::from_int(cfg_.fault_detection.poll_interval_ms));
+
     JsonValue sc = JsonValue::object();
     sc.set("kv_precision", JsonValue::from_string(cfg_.node.kv_precision));
     sc.set("communicator", std::move(cm));
+    sc.set("fault_detection", std::move(fd));
     return sc;
 }
 
@@ -360,9 +425,17 @@ void DistributedExecutor::handle_prepare_transport(const JsonValue & msg) {
         comm_.reset();
     }
 
-    // Start from local machine bind settings, then apply Master's session communicator config
+    // Start from local machine bind settings, then apply Master's session communicator & fault-detection config
     session_comm_cfg_ = cfg_.communicator;
+    session_fd_cfg_   = cfg_.fault_detection;
     if (const JsonValue * sc = msg.find("session_config")) {
+        if (const JsonValue * fd = sc->find("fault_detection")) {
+            session_fd_cfg_.mode                   = jstr(*fd, "mode", session_fd_cfg_.mode);
+            session_fd_cfg_.ack_timeout_ms         = jint(*fd, "ack_timeout_ms", session_fd_cfg_.ack_timeout_ms);
+            session_fd_cfg_.coordinator_timeout_ms = jint(*fd, "coordinator_timeout_ms", session_fd_cfg_.coordinator_timeout_ms);
+            session_fd_cfg_.inference_heartbeat_ms = jint(*fd, "inference_heartbeat_ms", session_fd_cfg_.inference_heartbeat_ms);
+            session_fd_cfg_.poll_interval_ms       = jint(*fd, "poll_interval_ms", session_fd_cfg_.poll_interval_ms);
+        }
         if (const JsonValue * cm = sc->find("communicator")) {
             session_comm_cfg_.transport          = jstr(*cm, "transport", session_comm_cfg_.transport);
             session_comm_cfg_.activation_dtype   = jstr(*cm, "activation_dtype", session_comm_cfg_.activation_dtype);
@@ -430,8 +503,14 @@ void DistributedExecutor::handle_prepare_transport(const JsonValue & msg) {
         ep = session_comm_cfg_.advertise_host + ":" + std::to_string(session_comm_cfg_.listen_port);
     }
 
+    fault_detector_.configure(session_fd_cfg_);
+    session_faulted_.store(false);
+
     std::cout << "[Executor] Session transport ready: transport=" << session_comm_cfg_.transport
-              << ", endpoint=" << ep << ", wire=" << session_comm_cfg_.activation_dtype << "\n";
+              << ", endpoint=" << ep << ", wire=" << session_comm_cfg_.activation_dtype
+              << ", fault_detection=" << fault_detector_.strategy_name()
+              << " (ack_timeout=" << session_fd_cfg_.ack_timeout_ms
+              << "ms, coord_timeout=" << session_fd_cfg_.coordinator_timeout_ms << "ms)\n";
 
     resp.set("ok", JsonValue::from_bool(true));
     resp.set("endpoint", JsonValue::from_string(ep));
@@ -566,6 +645,8 @@ void DistributedExecutor::handle_assign_stage(const JsonValue & msg) {
     resp.set("backend", JsonValue::from_string(reasoning_.get_backend_name()));
     ws_.send_text(resp.dump());
 
+    session_faulted_.store(false);
+    fault_detector_.reset_session(st.session_id);
     if (!st.is_head) {
         start_worker_data_thread();
     }
@@ -589,6 +670,8 @@ void DistributedExecutor::handle_reset_session(const JsonValue & msg) {
             }
             reasoning_.reset_kv_cache();
             if (stage_.is_head) responding_.reset();
+            session_faulted_.store(false);
+            fault_detector_.reset_session(stage_.session_id);
         }
     }
     JsonValue resp = JsonValue::object();
@@ -615,6 +698,8 @@ void DistributedExecutor::handle_unload_stage(const JsonValue & msg) {
         }
         responding_.cleanup();
         stage_loaded_ = false;
+        session_faulted_.store(false);
+        fault_detector_.reset_session("");
         if (comm_) {
             comm_->reset_links();
             comm_->close_all();
@@ -643,6 +728,19 @@ bool DistributedExecutor::handle_control_message(const JsonValue & msg,
         handle_reset_session(msg);
     } else if (mtype == "UNLOAD_STAGE") {
         handle_unload_stage(msg);
+    } else if (mtype == "NODE_FAULT") {
+        fault_detector_.ingest_coordinator_event(msg);
+        const std::string failed_nid = jstr(msg, "failed_node_id");
+        const std::string sid        = jstr(msg, "session_id");
+        const std::string reason     = jstr(msg, "reason", "unknown");
+        const int         ls         = jint(msg, "failed_layer_start", -1);
+        const int         le         = jint(msg, "failed_layer_end", -1);
+        const int         step_id    = jint(msg, "step_id", 0);
+        const std::string reporter   = jstr(msg, "reporter_node_id", "coordinator");
+        std::fprintf(stderr,
+                     "[!] [FaultDetection] NODE_FAULT session=%s failed_node=%s layers=[%d..%d) step=%d reason=%s reporter=%s — pausing flow & waiting\n",
+                     sid.c_str(), failed_nid.c_str(), ls, le, step_id, reason.c_str(), reporter.c_str());
+        session_faulted_.store(true);
     } else if (mtype == "PIPELINE_READY") {
         out_effective_ctx  = static_cast<size_t>(jint(msg, "effective_ctx_size", 512));
         out_pipeline_ready = true;
@@ -670,13 +768,38 @@ void DistributedExecutor::worker_data_loop() {
     const WireDtype inter_dtype = parse_wire_dtype(session_comm_cfg_.activation_dtype);
     const WireDtype final_dtype = parse_wire_dtype(session_comm_cfg_.final_hidden_dtype);
 
+    const int poll_ms = (session_fd_cfg_.poll_interval_ms > 0) ? session_fd_cfg_.poll_interval_ms : 200;
+    bool fault_wait_logged = false;
+
     std::cout << "[Worker] Ready for P2P activations from '" << stage_.prev_node_id
               << "' -> forwarding to '"
               << (stage_.is_tail ? stage_.head_node_id : stage_.next_node_id) << "'\n";
 
     while (!data_stop_ && !stop_requested_) {
+        FaultEvent fev;
+        if (session_faulted_.load() || fault_detector_.poll_for_fault(fev)) {
+            if (!session_faulted_.load()) {
+                report_peer_fault(fev);
+                session_faulted_.store(true);
+            }
+            if (!fault_wait_logged) {
+                std::fprintf(stderr, "[Worker] Flow paused after fault detection — waiting for Coordinator instructions\n");
+                fault_wait_logged = true;
+            }
+            ::poll(nullptr, 0, poll_ms);
+            continue;
+        }
+        fault_wait_logged = false;
+
         WireActivationMsg in_msg;
-        if (!comm_->recv_packet(stage_.prev_node_id, in_msg, 200)) {
+        if (!comm_->recv_packet(stage_.prev_node_id, in_msg, poll_ms)) {
+            continue;
+        }
+        if (in_msg.msg_type == WireMsgType::ACT_ACK) {
+            uint32_t ack_pid = 0;
+            if (decode_ack(in_msg, ack_pid)) {
+                fault_detector_.register_incoming_ack(stage_.prev_node_id, ack_pid);
+            }
             continue;
         }
 
@@ -684,6 +807,13 @@ void DistributedExecutor::worker_data_loop() {
         if (!decode_activation_packet(in_msg, pkt_in)) {
             std::fprintf(stderr, "[-] Worker: failed to decode incoming WireActivationMsg\n");
             continue;
+        }
+
+        // Send pre-compute ACT_ACK immediately after decoding to separate delivery liveness from compute time
+        if (fault_detector_.uses_ack() && in_msg.session_id == hash_session_id(stage_.session_id)) {
+            WireActivationMsg ack_msg = encode_ack(
+                in_msg.session_id, in_msg.step_id, in_msg.next_layer, in_msg.step_id);
+            comm_->send_packet(stage_.prev_node_id, ack_msg);
         }
 
         reasoner::ActivationPacket pkt_out;
@@ -728,7 +858,23 @@ void DistributedExecutor::worker_data_loop() {
             if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
                 std::fprintf(stderr, "[-] Worker: failed to send activation to '%s'\n",
                              stage_.next_node_id.c_str());
+                if (fault_detector_.uses_ack()) {
+                    FaultEvent ev;
+                    ev.session_id     = stage_.session_id;
+                    ev.failed_node_id = stage_.next_node_id;
+                    ev.step_id        = in_msg.step_id;
+                    ev.reason         = "send_failed";
+                    report_peer_fault(ev);
+                    session_faulted_.store(true);
+                }
                 continue;
+            }
+            if (fault_detector_.uses_ack()) {
+                fault_detector_.register_outgoing_packet_with_id(
+                    stage_.next_node_id, in_msg.step_id, in_msg.step_id);
+                if (!wait_for_ack_from(stage_.next_node_id, in_msg.step_id)) {
+                    continue;
+                }
             }
         }
     }
@@ -742,7 +888,7 @@ int DistributedExecutor::run_worker(const ExecutorConfig & cfg) {
 
     while (!stop_requested_) {
         std::string raw;
-        int r = ws_.recv_text(raw, 1000);
+        int r = ws_.recv_text(raw, 200);
         if (r < 0) {
             std::fprintf(stderr, "[!] Lost Coordinator connection; reconnecting...\n");
             stop_worker_data_thread();
@@ -763,7 +909,10 @@ int DistributedExecutor::run_worker(const ExecutorConfig & cfg) {
 
         auto now = std::chrono::steady_clock::now();
         double elapsed = std::chrono::duration<double>(now - last_hb).count();
-        if (elapsed >= cfg_.coordinator.heartbeat_interval_sec) {
+        const double hb_interval = stage_loaded_
+            ? std::max(0.2, static_cast<double>(session_fd_cfg_.inference_heartbeat_ms) / 1000.0)
+            : cfg_.coordinator.heartbeat_interval_sec;
+        if (elapsed >= hb_interval) {
             send_heartbeat(stage_loaded_ ? "ASSIGNED" : "IDLE", stage_.session_id);
             last_hb = now;
         }
@@ -831,18 +980,30 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
     scfg.seed           = popts.seed;
     responding_.set_sampler_config(scfg);
 
-    // Keep Coordinator heartbeats & WS PING/PONG alive during long distributed generation
+    // Keep Coordinator heartbeats & WS control events (e.g. NODE_FAULT) alive during long distributed generation
     std::atomic<bool> hb_stop{false};
     std::thread hb_thread([&]() {
         auto last_hb = std::chrono::steady_clock::now();
         while (!hb_stop) {
-            std::string dummy;
-            if (ws_.recv_text(dummy, 200) < 0) {
+            std::string raw;
+            int r = ws_.recv_text(raw, 200);
+            if (r < 0) {
                 break;
+            }
+            if (r > 0) {
+                JsonValue msg;
+                std::string jerr;
+                if (JsonValue::parse(raw, msg, jerr)) {
+                    bool dummy_ready = false;
+                    size_t dummy_ctx = 0;
+                    std::string dummy_err;
+                    handle_control_message(msg, dummy_ready, dummy_ctx, dummy_err);
+                }
             }
             auto now = std::chrono::steady_clock::now();
             double elapsed = std::chrono::duration<double>(now - last_hb).count();
-            if (elapsed >= cfg_.coordinator.heartbeat_interval_sec) {
+            const double hb_interval = std::max(0.2, static_cast<double>(session_fd_cfg_.inference_heartbeat_ms) / 1000.0);
+            if (elapsed >= hb_interval) {
                 send_heartbeat("BUSY", stage_.session_id);
                 last_hb = now;
             }
@@ -887,18 +1048,77 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
             return true;
         }
 
+        if (session_faulted_.load()) {
+            std::fprintf(stderr, "[-] Head: session is in faulted state — stopping step %u\n", step_id);
+            return false;
+        }
+
         WireActivationMsg out_msg = encode_activation_packet(pkt_after_head, sess_hash, step_id, inter_dtype);
         if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
             std::fprintf(stderr, "[-] Head: send_packet to '%s' failed\n", stage_.next_node_id.c_str());
+            if (fault_detector_.uses_ack()) {
+                FaultEvent ev;
+                ev.session_id     = stage_.session_id;
+                ev.failed_node_id = stage_.next_node_id;
+                ev.step_id        = step_id;
+                ev.reason         = "send_failed";
+                report_peer_fault(ev);
+                session_faulted_.store(true);
+            }
             return false;
         }
 
         WireActivationMsg final_msg;
-        if (!comm_->recv_packet(stage_.prev_node_id, final_msg, session_comm_cfg_.io_timeout_ms)) {
-            std::fprintf(stderr, "[-] Head: recv_packet from tail '%s' timed out\n",
-                         stage_.prev_node_id.c_str());
-            return false;
+        bool got_final = false;
+        if (fault_detector_.uses_ack()) {
+            fault_detector_.register_outgoing_packet_with_id(stage_.next_node_id, step_id, step_id);
+            WireActivationMsg piggyback;
+            if (!wait_for_ack_from(stage_.next_node_id, step_id,
+                                   (stage_.prev_node_id == stage_.next_node_id) ? &piggyback : nullptr)) {
+                return false;
+            }
+            if (piggyback.msg_type == WireMsgType::ACT_FINAL_HIDDEN) {
+                final_msg = std::move(piggyback);
+                got_final = true;
+            }
         }
+
+        if (!got_final) {
+            const int poll_ms = (session_fd_cfg_.poll_interval_ms > 0) ? session_fd_cfg_.poll_interval_ms : 200;
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(session_comm_cfg_.io_timeout_ms);
+            while (!stop_requested_.load()) {
+                FaultEvent fev;
+                if (session_faulted_.load() || fault_detector_.poll_for_fault(fev)) {
+                    if (!session_faulted_.load()) {
+                        std::fprintf(stderr,
+                                     "[-] [FaultDetection] Peer '%s' faulted (step=%u, reason=%s) — reporting to Coordinator\n",
+                                     fev.failed_node_id.c_str(), fev.step_id, fev.reason.c_str());
+                        report_peer_fault(fev);
+                        session_faulted_.store(true);
+                    }
+                    return false;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    std::fprintf(stderr, "[-] Head: recv_packet from tail '%s' timed out\n",
+                                 stage_.prev_node_id.c_str());
+                    return false;
+                }
+                if (!comm_->recv_packet(stage_.prev_node_id, final_msg, poll_ms)) {
+                    continue;
+                }
+                if (final_msg.msg_type == WireMsgType::ACT_ACK) {
+                    uint32_t ack_pid = 0;
+                    if (decode_ack(final_msg, ack_pid)) {
+                        fault_detector_.register_incoming_ack(stage_.prev_node_id, ack_pid);
+                    }
+                    continue;
+                }
+                got_final = true;
+                break;
+            }
+        }
+        if (!got_final) return false;
         return decode_final_hidden(final_msg, out_last_hidden);
     };
 
@@ -1135,7 +1355,8 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             }
             auto now = std::chrono::steady_clock::now();
             double elapsed = std::chrono::duration<double>(now - last_hb).count();
-            if (elapsed >= cfg_.coordinator.heartbeat_interval_sec) {
+            const double hb_interval = std::max(0.2, static_cast<double>(session_fd_cfg_.inference_heartbeat_ms) / 1000.0);
+            if (elapsed >= hb_interval) {
                 send_heartbeat("BUSY", stage_.session_id);
                 last_hb = now;
             }
@@ -1200,18 +1421,77 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             return true;
         }
 
+        if (session_faulted_.load()) {
+            std::fprintf(stderr, "[-] Head: session is in faulted state — stopping step %u\n", step_id);
+            return false;
+        }
+
         WireActivationMsg out_msg = encode_activation_packet(pkt_after_head, sess_hash, step_id, inter_dtype);
         if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
             std::fprintf(stderr, "[-] Head: send_packet to '%s' failed\n", stage_.next_node_id.c_str());
+            if (fault_detector_.uses_ack()) {
+                FaultEvent ev;
+                ev.session_id     = stage_.session_id;
+                ev.failed_node_id = stage_.next_node_id;
+                ev.step_id        = step_id;
+                ev.reason         = "send_failed";
+                report_peer_fault(ev);
+                session_faulted_.store(true);
+            }
             return false;
         }
 
         WireActivationMsg final_msg;
-        if (!comm_->recv_packet(stage_.prev_node_id, final_msg, session_comm_cfg_.io_timeout_ms)) {
-            std::fprintf(stderr, "[-] Head: recv_packet from tail '%s' timed out\n",
-                         stage_.prev_node_id.c_str());
-            return false;
+        bool got_final = false;
+        if (fault_detector_.uses_ack()) {
+            fault_detector_.register_outgoing_packet_with_id(stage_.next_node_id, step_id, step_id);
+            WireActivationMsg piggyback;
+            if (!wait_for_ack_from(stage_.next_node_id, step_id,
+                                   (stage_.prev_node_id == stage_.next_node_id) ? &piggyback : nullptr)) {
+                return false;
+            }
+            if (piggyback.msg_type == WireMsgType::ACT_FINAL_HIDDEN) {
+                final_msg = std::move(piggyback);
+                got_final = true;
+            }
         }
+
+        if (!got_final) {
+            const int poll_ms = (session_fd_cfg_.poll_interval_ms > 0) ? session_fd_cfg_.poll_interval_ms : 200;
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(session_comm_cfg_.io_timeout_ms);
+            while (!stop_requested_.load()) {
+                FaultEvent fev;
+                if (session_faulted_.load() || fault_detector_.poll_for_fault(fev)) {
+                    if (!session_faulted_.load()) {
+                        std::fprintf(stderr,
+                                     "[-] [FaultDetection] Peer '%s' faulted (step=%u, reason=%s) — reporting to Coordinator\n",
+                                     fev.failed_node_id.c_str(), fev.step_id, fev.reason.c_str());
+                        report_peer_fault(fev);
+                        session_faulted_.store(true);
+                    }
+                    return false;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    std::fprintf(stderr, "[-] Head: recv_packet from tail '%s' timed out\n",
+                                 stage_.prev_node_id.c_str());
+                    return false;
+                }
+                if (!comm_->recv_packet(stage_.prev_node_id, final_msg, poll_ms)) {
+                    continue;
+                }
+                if (final_msg.msg_type == WireMsgType::ACT_ACK) {
+                    uint32_t ack_pid = 0;
+                    if (decode_ack(final_msg, ack_pid)) {
+                        fault_detector_.register_incoming_ack(stage_.prev_node_id, ack_pid);
+                    }
+                    continue;
+                }
+                got_final = true;
+                break;
+            }
+        }
+        if (!got_final) return false;
         return decode_final_hidden(final_msg, out_last_hidden);
     };
 
@@ -1314,6 +1594,11 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
                     if (s.is_string() && !s.as_string().empty()) stop_seqs.push_back(s.as_string());
                 }
             }
+        }
+        if (perception_.get_config().chat_template.find("__ASSISTANT__:") != std::string::npos) {
+            stop_seqs.push_back("\n__USER__:");
+            stop_seqs.push_back("__USER__:");
+            stop_seqs.push_back("\n__SYSTEM__:");
         }
         size_t max_stop_len = 0;
         for (const auto & s : stop_seqs) max_stop_len = std::max(max_stop_len, s.size());

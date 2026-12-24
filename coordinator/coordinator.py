@@ -62,6 +62,8 @@ class CoordinatorServer:
         self._nodes: Dict[str, ConnectedNode] = {}
         self._pending: Dict[str, asyncio.Future] = {}
         self._sessions: Dict[str, List[PlannedStage]] = {}
+        self._session_timeout_sec: Dict[str, float] = {}
+        self._faulted_session_nodes: set = set()
 
     def _next_node_id(self) -> str:
         self._seq += 1
@@ -88,6 +90,79 @@ class CoordinatorServer:
         for nid in stale:
             log.warning("Removing stale node %s (no heartbeat > %.1fs)", nid, self.stale_timeout_sec)
             self._nodes.pop(nid, None)
+
+    async def _broadcast_node_fault(
+        self,
+        session_id: str,
+        failed_node_id: str,
+        reason: str,
+        reporter_node_id: str = "coordinator",
+        step_id: int = 0,
+    ) -> None:
+        stages = self._sessions.get(session_id)
+        if not stages or not failed_node_id:
+            return
+        dedup_key = (session_id, failed_node_id)
+        if dedup_key in self._faulted_session_nodes:
+            return
+        self._faulted_session_nodes.add(dedup_key)
+
+        failed_layer_start = -1
+        failed_layer_end = -1
+        for st in stages:
+            if st.node_id == failed_node_id:
+                failed_layer_start = st.layer_start
+                failed_layer_end = st.layer_end
+                break
+
+        log.warning(
+            "[FaultDetection] Session %s: node %s failed (layers=[%d..%d), step=%d, reason=%s, reporter=%s) — notifying all %d peers",
+            session_id,
+            failed_node_id,
+            failed_layer_start,
+            failed_layer_end,
+            step_id,
+            reason,
+            reporter_node_id,
+            len(stages),
+        )
+
+        payload = {
+            "type": "NODE_FAULT",
+            "session_id": session_id,
+            "failed_node_id": failed_node_id,
+            "failed_layer_start": failed_layer_start,
+            "failed_layer_end": failed_layer_end,
+            "step_id": step_id,
+            "reason": reason,
+            "reporter_node_id": reporter_node_id,
+        }
+        for st in stages:
+            node = self._nodes.get(st.node_id)
+            if not node:
+                continue
+            try:
+                await self._send_json(node.ws, payload)
+            except Exception:
+                pass
+
+    async def watchdog_loop(self) -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            now = time.monotonic()
+            for sid, stages in list(self._sessions.items()):
+                timeout_sec = self._session_timeout_sec.get(sid, 5.0)
+                for st in stages:
+                    node = self._nodes.get(st.node_id)
+                    if not node:
+                        continue
+                    if (now - node.last_seen) > timeout_sec:
+                        await self._broadcast_node_fault(
+                            session_id=sid,
+                            failed_node_id=st.node_id,
+                            reason="heartbeat_stale",
+                        )
+            self._prune_stale_nodes()
 
     async def handle_ws(self, ws: Any, path: str = "/") -> None:
         node_id: Optional[str] = None
@@ -117,6 +192,20 @@ class CoordinatorServer:
                     asyncio.create_task(self._on_session_broadcast(msg, "RESET_SESSION"))
                 elif mtype == "UNLOAD_STAGE":
                     asyncio.create_task(self._on_session_broadcast(msg, "UNLOAD_STAGE"))
+                elif mtype == "REPORT_PEER_FAULT":
+                    sid = str(msg.get("session_id", ""))
+                    failed_nid = str(msg.get("failed_node_id", ""))
+                    reason = str(msg.get("reason", "ack_timeout"))
+                    step_id = int(msg.get("step_id", 0))
+                    asyncio.create_task(
+                        self._broadcast_node_fault(
+                            session_id=sid,
+                            failed_node_id=failed_nid,
+                            reason=reason,
+                            reporter_node_id=node_id or "unknown",
+                            step_id=step_id,
+                        )
+                    )
                 elif mtype == "LIST_NODES":
                     self._prune_stale_nodes()
                     await self._send_json(
@@ -145,6 +234,15 @@ class CoordinatorServer:
             if node_id and self._nodes.get(node_id) and self._nodes[node_id].ws is ws:
                 log.info("Node disconnected: %s", node_id)
                 self._nodes.pop(node_id, None)
+                for sid, stages in list(self._sessions.items()):
+                    if any(st.node_id == node_id for st in stages):
+                        asyncio.create_task(
+                            self._broadcast_node_fault(
+                                session_id=sid,
+                                failed_node_id=node_id,
+                                reason="ws_disconnect",
+                            )
+                        )
 
     async def _on_register(self, ws: Any, msg: Dict[str, Any]) -> str:
         node_id = msg.get("node_id") or self._next_node_id()
@@ -272,6 +370,9 @@ class CoordinatorServer:
 
         session_id = f"sess-{uuid.uuid4().hex[:12]}"
         self._sessions[session_id] = stages
+        fd_cfg = session_cfg.get("fault_detection") or {}
+        coord_timeout_ms = float(fd_cfg.get("coordinator_timeout_ms", 5000))
+        self._session_timeout_sec[session_id] = max(1.0, coord_timeout_ms / 1000.0)
 
         # Phase A: Push Master's session_config so all nodes initialize the same transport & wire format
         async def prepare_one(st: PlannedStage) -> Dict[str, Any]:
@@ -291,6 +392,9 @@ class CoordinatorServer:
                 if n and n.session_id == session_id:
                     n.state = "IDLE"
                     n.session_id = ""
+            self._sessions.pop(session_id, None)
+            self._session_timeout_sec.pop(session_id, None)
+            self._faulted_session_nodes = {k for k in self._faulted_session_nodes if k[0] != session_id}
 
         try:
             prep_resps = await asyncio.gather(*(prepare_one(st) for st in stages))
@@ -421,29 +525,41 @@ class CoordinatorServer:
                 head.ws,
                 {"type": f"{action}_ACK", "request_id": req_id, "session_id": session_id, "ok": ok},
             )
+        if action == "RESET_SESSION":
+            self._faulted_session_nodes = {k for k in self._faulted_session_nodes if k[0] != session_id}
         if action == "UNLOAD_STAGE":
             self._sessions.pop(session_id, None)
+            self._session_timeout_sec.pop(session_id, None)
+            self._faulted_session_nodes = {k for k in self._faulted_session_nodes if k[0] != session_id}
 
 
 async def run_server(host: str, port: int, stale_timeout: float, heartbeat_interval: float) -> None:
     coord = CoordinatorServer(stale_timeout_sec=stale_timeout, heartbeat_interval_sec=heartbeat_interval)
     log.info("Listening on ws://%s:%d (stale_timeout=%.1fs)", host, port, stale_timeout)
-    async with websockets.serve(
-        coord.handle_ws,
-        host,
-        port,
-        max_size=32 * 1024 * 1024,
-        ping_interval=None,
-        ping_timeout=None,
-    ):
-        await asyncio.Future()
+    watchdog_task = asyncio.create_task(coord.watchdog_loop())
+    try:
+        async with websockets.serve(
+            coord.handle_ws,
+            host,
+            port,
+            max_size=32 * 1024 * 1024,
+            ping_interval=None,
+            ping_timeout=None,
+        ):
+            await asyncio.Future()
+    finally:
+        watchdog_task.cancel()
+        try:
+            await watchdog_task
+        except asyncio.CancelledError:
+            pass
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="OpenGP Distributed Coordinator (WebSocket Control Plane)")
     parser.add_argument("--host", default="0.0.0.0", help="Bind IP (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8765, help="Listen port (default: 8765)")
-    parser.add_argument("--stale-timeout", type=float, default=600.0, help="Worker heartbeat timeout in seconds")
+    parser.add_argument("--stale-timeout", type=float, default=20.0, help="Idle worker heartbeat timeout in seconds (default: 20.0)")
     parser.add_argument("--heartbeat-interval", type=float, default=5.0, help="Requested worker heartbeat interval")
     args = parser.parse_args()
     try:

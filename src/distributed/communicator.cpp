@@ -138,6 +138,39 @@ bool decode_final_hidden(const WireActivationMsg & msg,
     return true;
 }
 
+WireActivationMsg encode_ack(uint64_t session_id,
+                             uint32_t step_id,
+                             uint32_t next_layer,
+                             uint32_t packet_id) {
+    WireActivationMsg msg;
+    msg.msg_type           = WireMsgType::ACT_ACK;
+    msg.dtype              = WireDtype::FP32;
+    msg.final_norm_applied = false;
+    msg.session_id         = session_id;
+    msg.step_id            = step_id;
+    msg.n_tokens           = 0;
+    msg.d_model            = 0;
+    msg.next_layer         = next_layer;
+    msg.payload.resize(4);
+    msg.payload[0] = static_cast<uint8_t>(packet_id & 0xFFu);
+    msg.payload[1] = static_cast<uint8_t>((packet_id >> 8) & 0xFFu);
+    msg.payload[2] = static_cast<uint8_t>((packet_id >> 16) & 0xFFu);
+    msg.payload[3] = static_cast<uint8_t>((packet_id >> 24) & 0xFFu);
+    return msg;
+}
+
+bool decode_ack(const WireActivationMsg & msg,
+                uint32_t &                out_packet_id) {
+    if (msg.msg_type != WireMsgType::ACT_ACK || msg.payload.size() != 4) {
+        return false;
+    }
+    out_packet_id = static_cast<uint32_t>(msg.payload[0])
+                  | (static_cast<uint32_t>(msg.payload[1]) << 8)
+                  | (static_cast<uint32_t>(msg.payload[2]) << 16)
+                  | (static_cast<uint32_t>(msg.payload[3]) << 24);
+    return true;
+}
+
 bool serialize_wire_msg(const WireActivationMsg & msg,
                         size_t                    max_payload_bytes,
                         std::vector<uint8_t> &    out_bytes) {

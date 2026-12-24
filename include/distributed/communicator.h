@@ -15,7 +15,8 @@ namespace distributed {
 
 enum class WireMsgType : uint8_t {
     ACT_INTERMEDIATE = 1, // Layer boundary ActivationPacket -> next peer during prefil it may send multi token packet along with pos
-    ACT_FINAL_HIDDEN = 2  // Tail -> Head [1 x d_model] last-token hidden state it is became a special type since it only sends 1 token size packet without pos
+    ACT_FINAL_HIDDEN = 2, // Tail -> Head [1 x d_model] last-token hidden state it is became a special type since it only sends 1 token size packet without pos
+    ACT_ACK          = 3  // Pre-compute receiver -> sender liveness ACK (4-byte packet_id in payload, 44B total on wire)
 };
 
 enum class WireDtype : uint8_t { // it need to be selected via configuraion
@@ -58,6 +59,15 @@ bool decode_activation_packet(const WireActivationMsg &  msg,
 
 bool decode_final_hidden(const WireActivationMsg & msg,
                          std::vector<float> &      out_hidden_vec);
+
+// Tiny 44-byte pre-compute acknowledgement (4-byte little-endian packet_id in payload)
+WireActivationMsg encode_ack(uint64_t session_id,
+                             uint32_t step_id,
+                             uint32_t next_layer,
+                             uint32_t packet_id);
+
+bool decode_ack(const WireActivationMsg & msg,
+                uint32_t &                out_packet_id);
 
 // Pure buffer framing helpers shared across datagram/stream transports (OGPA v1)
 bool serialize_wire_msg(const WireActivationMsg & msg,

@@ -49,10 +49,19 @@ struct CommunicatorConfig {
     Libp2pConfig libp2p;
 };
 
+struct FaultDetectionConfig {
+    std::string mode                   = "composite"; // ack_timeout | coordinator | composite
+    int         ack_timeout_ms         = 5000;
+    int         coordinator_timeout_ms = 5000;
+    int         inference_heartbeat_ms = 1000;
+    int         poll_interval_ms       = 200;
+};
+
 struct ExecutorConfig {
-    CoordinatorConfig  coordinator;
-    NodeConfig         node;
-    CommunicatorConfig communicator;
+    CoordinatorConfig    coordinator;
+    NodeConfig           node;
+    CommunicatorConfig   communicator;
+    FaultDetectionConfig fault_detection;
 
     static bool load_from_file(const std::string & path, ExecutorConfig & out, std::string & err);
 };
