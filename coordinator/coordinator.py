@@ -90,7 +90,10 @@ class CoordinatorServer:
 
     def _prune_stale_nodes(self) -> None:
         now = time.monotonic()
-        stale = [nid for nid, n in self._nodes.items() if (now - n.last_seen) > self.stale_timeout_sec]
+        stale = [
+            nid for nid, n in self._nodes.items()
+            if (now - n.last_seen) > self.stale_timeout_sec and n.session_id not in self._recovering_sessions
+        ]
         for nid in stale:
             log.warning("Removing stale node %s (no heartbeat > %.1fs)", nid, self.stale_timeout_sec)
             self._nodes.pop(nid, None)
@@ -328,6 +331,7 @@ class CoordinatorServer:
 
             # Clear fault state, refresh heartbeats, and resume all stages
             self._faulted_session_nodes = {k for k in self._faulted_session_nodes if k[0] != session_id}
+            self._nodes.setdefault(repl.node_id, repl)
             now = time.monotonic()
             for st in stages:
                 n = self._nodes.get(st.node_id)

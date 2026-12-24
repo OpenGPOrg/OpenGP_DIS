@@ -870,6 +870,7 @@ void DistributedExecutor::handle_recover_stage(const JsonValue & msg) {
     const auto init_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t_init_start).count();
     std::cout << "[Recovery] Model slice loaded in " << init_ms << " ms\n" << std::flush;
+    send_heartbeat("ASSIGNED", st.session_id);
 
     // Pull all major checkpoints for <session_id>_<failed_layer_start - 1> from passive RS+Kademlia cluster
     const size_t max_bytes = static_cast<size_t>(session_comm_cfg_.max_message_mb) * 1024ULL * 1024ULL;
@@ -881,14 +882,17 @@ void DistributedExecutor::handle_recover_stage(const JsonValue & msg) {
             std::chrono::steady_clock::now() - t_pull_start).count();
         std::cout << "[Recovery] Pulled " << blobs.size() << " checkpoint blob(s) in " << pull_ms
                   << " ms — replaying batched KV cache...\n" << std::flush;
+        send_heartbeat("ASSIGNED", st.session_id);
 
         const auto t_replay_start = std::chrono::steady_clock::now();
         size_t replayed_tokens = 0;
+        constexpr size_t kReplaySubBatch = 8;
         for (const auto & b : blobs) {
             std::vector<WireActivationMsg> msgs;
             if (!unpack_activation_batch(b.payload, max_bytes, msgs)) continue;
 
-            // Concatenate all unpacked activations in this checkpoint blob into one batched forward pass
+            // Concatenate all unpacked activations in this checkpoint blob, then replay in small sub-batches
+            // so we can send Coordinator heartbeats between passes and avoid stale-node pruning on slow CPUs.
             reasoner::ActivationPacket batched_in;
             batched_in.next_layer         = st.layer_start;
             batched_in.final_norm_applied = false;
@@ -909,13 +913,34 @@ void DistributedExecutor::handle_recover_stage(const JsonValue & msg) {
                 batched_in.n_tokens += pin.n_tokens;
             }
             if (has_data && batched_in.n_tokens > 0) {
-                reasoner::ActivationPacket batched_out;
-                if (!reasoning_.forward_packet(batched_in, batched_out)) {
-                    std::fprintf(stderr, "[-] [Recovery] Failed replaying batched checkpoint pos=%u (%zu toks)\n",
-                                 b.start_pos, batched_in.n_tokens);
-                    break;
+                bool blob_ok = true;
+                for (size_t off = 0; off < batched_in.n_tokens; off += kReplaySubBatch) {
+                    const size_t cnt = std::min(kReplaySubBatch, batched_in.n_tokens - off);
+                    reasoner::ActivationPacket sub_in;
+                    sub_in.d_model            = batched_in.d_model;
+                    sub_in.next_layer         = st.layer_start;
+                    sub_in.final_norm_applied = false;
+                    sub_in.n_tokens           = cnt;
+                    const size_t h_off = off * batched_in.d_model;
+                    const size_t h_end = h_off + cnt * batched_in.d_model;
+                    sub_in.hidden_states.assign(
+                        batched_in.hidden_states.begin() + static_cast<std::ptrdiff_t>(h_off),
+                        batched_in.hidden_states.begin() + static_cast<std::ptrdiff_t>(h_end));
+                    sub_in.pos_ids.assign(
+                        batched_in.pos_ids.begin() + static_cast<std::ptrdiff_t>(off),
+                        batched_in.pos_ids.begin() + static_cast<std::ptrdiff_t>(off + cnt));
+
+                    reasoner::ActivationPacket sub_out;
+                    if (!reasoning_.forward_packet(sub_in, sub_out)) {
+                        std::fprintf(stderr, "[-] [Recovery] Failed replaying batched checkpoint pos=%u off=%zu (%zu toks)\n",
+                                     b.start_pos, off, cnt);
+                        blob_ok = false;
+                        break;
+                    }
+                    replayed_tokens += cnt;
+                    send_heartbeat("ASSIGNED", st.session_id);
                 }
-                replayed_tokens += batched_in.n_tokens;
+                if (!blob_ok) break;
             }
         }
         const auto replay_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1042,7 +1067,7 @@ void DistributedExecutor::handle_resume_session(const JsonValue & msg) {
         resume_signaled_ = true;
     }
     resume_cv_.notify_all();
-    std::cout << "[Recovery] RESUME_SESSION received — pipeline flow resumed!\n";
+    std::cout << "[Recovery] RESUME_SESSION received — pipeline flow resumed!\n" << std::flush;
 }
 
 bool DistributedExecutor::wait_for_recovery_resume() {
