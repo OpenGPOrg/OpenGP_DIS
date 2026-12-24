@@ -850,36 +850,73 @@ void DistributedExecutor::handle_recover_stage(const JsonValue & msg) {
     ropts.layers.end              = st.layer_end;
     ropts.layers.apply_final_norm = st.apply_final_norm ? 1 : 0;
 
+    std::cout << "[Recovery] Starting RECOVER_STAGE session=" << st.session_id
+              << " layers=[" << st.layer_start << ".." << st.layer_end << ")"
+              << " group=" << group_key << "\n" << std::flush;
+
+    const auto t_init_start = std::chrono::steady_clock::now();
     if (!reasoning_.initialize(st.model_path, ropts)) {
         resp.set("ok", JsonValue::from_bool(false));
         resp.set("error", JsonValue::from_string("Replacement ReasoningEngine::initialize failed"));
         send_ws_json(resp);
         return;
     }
+    const auto init_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t_init_start).count();
+    std::cout << "[Recovery] Model slice loaded in " << init_ms << " ms\n" << std::flush;
 
     // Pull all major checkpoints for <session_id>_<failed_layer_start - 1> from passive RS+Kademlia cluster
     const size_t max_bytes = static_cast<size_t>(session_comm_cfg_.max_message_mb) * 1024ULL * 1024ULL;
     HttpPassiveStorageClient client(session_pc_cfg_.daemon_url);
     std::vector<RestoredCheckpointBlob> blobs;
+    const auto t_pull_start = std::chrono::steady_clock::now();
     if (!group_key.empty() && client.restore_group(group_key, blobs, session_pc_cfg_.http_timeout_ms)) {
-        size_t replayed_msgs = 0;
+        const auto pull_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_pull_start).count();
+        std::cout << "[Recovery] Pulled " << blobs.size() << " checkpoint blob(s) in " << pull_ms
+                  << " ms — replaying batched KV cache...\n" << std::flush;
+
+        const auto t_replay_start = std::chrono::steady_clock::now();
+        size_t replayed_tokens = 0;
         for (const auto & b : blobs) {
             std::vector<WireActivationMsg> msgs;
             if (!unpack_activation_batch(b.payload, max_bytes, msgs)) continue;
+
+            // Concatenate all unpacked activations in this checkpoint blob into one batched forward pass
+            reasoner::ActivationPacket batched_in;
+            batched_in.next_layer         = st.layer_start;
+            batched_in.final_norm_applied = false;
+            bool has_data = false;
             for (const auto & am : msgs) {
-                reasoner::ActivationPacket pin, pout;
+                reasoner::ActivationPacket pin;
                 if (!decode_activation_packet(am, pin)) continue;
-                pin.next_layer = st.layer_start;
-                if (!reasoning_.forward_packet(pin, pout)) {
-                    std::fprintf(stderr, "[-] [Recovery] Failed replaying checkpoint pos=%u\n", b.start_pos);
+                if (!has_data) {
+                    batched_in.d_model = pin.d_model;
+                    has_data           = true;
+                } else if (pin.d_model != batched_in.d_model) {
+                    continue;
+                }
+                batched_in.hidden_states.insert(batched_in.hidden_states.end(),
+                                                pin.hidden_states.begin(), pin.hidden_states.end());
+                batched_in.pos_ids.insert(batched_in.pos_ids.end(),
+                                          pin.pos_ids.begin(), pin.pos_ids.end());
+                batched_in.n_tokens += pin.n_tokens;
+            }
+            if (has_data && batched_in.n_tokens > 0) {
+                reasoner::ActivationPacket batched_out;
+                if (!reasoning_.forward_packet(batched_in, batched_out)) {
+                    std::fprintf(stderr, "[-] [Recovery] Failed replaying batched checkpoint pos=%u (%zu toks)\n",
+                                 b.start_pos, batched_in.n_tokens);
                     break;
                 }
-                ++replayed_msgs;
+                replayed_tokens += batched_in.n_tokens;
             }
         }
+        const auto replay_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_replay_start).count();
         std::cout << "[Recovery] Hydrated " << blobs.size() << " checkpoint(s) ("
-                  << replayed_msgs << " step(s)) from group=" << group_key
-                  << " -> n_past=" << reasoning_.get_kv_cache().get_n_past() << "\n";
+                  << replayed_tokens << " tok(s) in " << replay_ms << " ms) from group=" << group_key
+                  << " -> n_past=" << reasoning_.get_kv_cache().get_n_past() << "\n" << std::flush;
     } else {
         std::fprintf(stderr, "[!] [Recovery] No passive checkpoints restored for group=%s (n_past=0; relying on tail replay)\n",
                      group_key.c_str());
@@ -966,6 +1003,7 @@ void DistributedExecutor::handle_resume_session(const JsonValue & msg) {
 
 bool DistributedExecutor::wait_for_recovery_resume() {
     const int wait_ms = (session_pc_cfg_.recovery_wait_ms > 0) ? session_pc_cfg_.recovery_wait_ms : 60000;
+    std::fprintf(stderr, "[Recovery] Head paused on fault — waiting up to %dms for Coordinator RESUME_SESSION...\n", wait_ms);
     std::unique_lock<std::mutex> lk(resume_mu_);
     resume_signaled_ = false;
     bool ok = resume_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
@@ -1282,8 +1320,10 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
         }
 
         if (session_faulted_.load()) {
-            std::fprintf(stderr, "[-] Head: session is in faulted state — stopping step %u\n", step_id);
-            return false;
+            if (!session_pc_cfg_.enabled || !wait_for_recovery_resume()) {
+                std::fprintf(stderr, "[-] Head: session is in faulted state — stopping step %u\n", step_id);
+                return false;
+            }
         }
 
         WireActivationMsg out_msg = encode_activation_packet(pkt_after_head, sess_hash, step_id, inter_dtype);
@@ -1676,8 +1716,10 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
         }
 
         if (session_faulted_.load()) {
-            std::fprintf(stderr, "[-] Head: session is in faulted state — stopping step %u\n", step_id);
-            return false;
+            if (!session_pc_cfg_.enabled || !wait_for_recovery_resume()) {
+                std::fprintf(stderr, "[-] Head: session is in faulted state — stopping step %u\n", step_id);
+                return false;
+            }
         }
 
         WireActivationMsg out_msg = encode_activation_packet(pkt_after_head, sess_hash, step_id, inter_dtype);
