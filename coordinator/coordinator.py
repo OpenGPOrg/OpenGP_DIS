@@ -256,6 +256,7 @@ class CoordinatorServer:
                 next_node_id=failed_stage.next_node_id,
                 head_node_id=failed_stage.head_node_id,
                 endpoint=repl_ep,
+                score=failed_stage.score,
             )
             stages[failed_idx] = new_stage
             n_stages = len(stages)
