@@ -775,6 +775,9 @@ bool DistributedExecutor::handle_control_message(const JsonValue & msg,
         std::fprintf(stderr,
                      "[!] [FaultDetection] NODE_FAULT session=%s failed_node=%s layers=[%d..%d) step=%d reason=%s reporter=%s — pausing flow & waiting\n",
                      sid.c_str(), failed_nid.c_str(), ls, le, step_id, reason.c_str(), reporter.c_str());
+        if (!stage_.is_head) {
+            fault_detector_.reset_session(stage_.session_id);
+        }
         session_faulted_.store(true);
     } else if (mtype == "RECOVER_STAGE") {
         handle_recover_stage(msg);
@@ -1176,6 +1179,10 @@ void DistributedExecutor::worker_data_loop() {
             if (in_msg.step_id == 0 && reasoning_.get_config().is_hybrid_ssm()) {
                 reasoning_.save_recurrent_checkpoint();
             }
+        }
+
+        if (session_faulted_.load()) {
+            continue; // Session paused during compute — do not forward stale step into paused replacement
         }
 
         if (stage_.is_tail) {
