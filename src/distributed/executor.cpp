@@ -966,24 +966,60 @@ void DistributedExecutor::handle_send_tail_activations(const JsonValue & msg) {
     const size_t      from_pos = static_cast<size_t>(std::max(0, jint(msg, "from_pos", 0)));
 
     auto tail = checkpoint_buf_.get_tail_from(from_pos);
-    size_t sent_ok = 0;
-    if (comm_ && !target.empty()) {
-        for (auto am : tail) {
-            am.msg_type = WireMsgType::ACT_TAIL_REPLAY;
-            if (comm_->send_packet(target, am)) {
-                ++sent_ok;
+    size_t sent_tokens = 0;
+    bool   acked       = false;
+    if (comm_ && !target.empty() && !tail.empty()) {
+        // Concatenate all unflushed tail activations into one batched ACT_TAIL_REPLAY packet
+        reasoner::ActivationPacket batched_in;
+        batched_in.final_norm_applied = false;
+        bool has_data = false;
+        uint64_t sid_hash = tail.front().session_id;
+        uint32_t last_step = tail.back().step_id;
+        WireDtype dtype = tail.front().dtype;
+        for (const auto & am : tail) {
+            reasoner::ActivationPacket pin;
+            if (!decode_activation_packet(am, pin)) continue;
+            if (!has_data) {
+                batched_in.d_model    = pin.d_model;
+                batched_in.next_layer = pin.next_layer;
+                has_data              = true;
+            } else if (pin.d_model != batched_in.d_model) {
+                continue;
+            }
+            batched_in.hidden_states.insert(batched_in.hidden_states.end(),
+                                            pin.hidden_states.begin(), pin.hidden_states.end());
+            batched_in.pos_ids.insert(batched_in.pos_ids.end(),
+                                      pin.pos_ids.begin(), pin.pos_ids.end());
+            batched_in.n_tokens += pin.n_tokens;
+        }
+        if (has_data && batched_in.n_tokens > 0) {
+            WireActivationMsg out = encode_activation_packet(batched_in, sid_hash, last_step, dtype);
+            out.msg_type = WireMsgType::ACT_TAIL_REPLAY;
+            if (comm_->send_packet(target, out)) {
+                sent_tokens = batched_in.n_tokens;
+                // Wait for replacement's post-replay ACT_ACK (up to 15s) before RESUME_SESSION
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                WireActivationMsg ack_msg;
+                while (std::chrono::steady_clock::now() < deadline && !stop_requested_.load()) {
+                    if (comm_->recv_packet(target, ack_msg, 200)) {
+                        if (ack_msg.msg_type == WireMsgType::ACT_ACK) {
+                            acked = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
-    std::cout << "[Recovery] Sent " << sent_ok << "/" << tail.size()
-              << " unflushed tail activation(s) directly to '" << target
-              << "' (from_pos=" << from_pos << ")\n";
+    std::cout << "[Recovery] Sent batched tail (" << sent_tokens << " tok(s) from "
+              << tail.size() << " buffered msg(s)) directly to '" << target
+              << "' (from_pos=" << from_pos << ", acked=" << (acked ? "true" : "false") << ")\n" << std::flush;
 
     JsonValue resp = JsonValue::object();
     resp.set("type", JsonValue::from_string("SEND_TAIL_ACTIVATIONS_ACK"));
     resp.set("request_id", JsonValue::from_string(req_id));
     resp.set("ok", JsonValue::from_bool(true));
-    resp.set("sent", JsonValue::from_int(static_cast<int64_t>(sent_ok)));
+    resp.set("sent", JsonValue::from_int(static_cast<int64_t>(sent_tokens)));
     send_ws_json(resp);
 }
 
@@ -1062,7 +1098,13 @@ void DistributedExecutor::worker_data_loop() {
                 std::lock_guard<std::mutex> lk(engine_mu_);
                 pin.next_layer = stage_.layer_start;
                 reasoning_.forward_packet(pin, pout);
+                std::cout << "[Recovery] Replayed batched tail (" << pin.n_tokens
+                          << " tok(s)) -> n_past=" << reasoning_.get_kv_cache().get_n_past() << "\n" << std::flush;
             }
+            // Send ACK *after* replay completes so sender holds RESUME_SESSION until KV is ready
+            WireActivationMsg ack_msg = encode_ack(
+                in_msg.session_id, in_msg.step_id, in_msg.next_layer, in_msg.step_id);
+            comm_->send_packet(stage_.prev_node_id, ack_msg);
             continue; // Hydrate KV only — do not forward downstream
         }
         if (in_msg.msg_type == WireMsgType::ACT_ACK) {
