@@ -1,5 +1,11 @@
 # OpenGP: Modular, Distributed-Ready C++ LLM Inference Engine
 
+> [!WARNING]
+> **Experimental Research Branch (`exp/pipeline-attack-eval`) — Lab Use Only**
+> This branch contains opt-in adversarial fault-injection controls (`--attack-*` CLI flags and the optional `"attack"` config block) for studying malicious-worker vulnerabilities in decentralized pipeline-parallel LLM inference.
+> - **Disabled by default** (`--attack-mode none`): honest execution is unchanged unless explicitly enabled.
+> - **Controlled environments only**: intended strictly for local/LAN research evaluation and reproducibility. Do **not** merge into `main` or deploy in production or third-party clusters.
+
 **OpenGP** is a self-contained C++17 LLM inference engine built from first principles on vendored GGML/GGUF (`vendor/ggml/`). It splits LLM execution into three independent, noun-named phases:
 
 1. **Perception (`perception`)** — Prompt templating, dynamic regex pre-tokenization, $\mathcal{O}(M \log M)$ BPE merge tournament, zero-VRAM Host `mmap` `token_embd.weight` lookup, and $H_0 \in \mathbb{R}^{n \times d_{\text{model}}}$ assembly.
@@ -86,35 +92,93 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target opengp_executor -j$(nproc)
 ```
 
-Start the Coordinator on a reachable host/VM:
+Start the Coordinator on a reachable host/VM (or locally on your LAN PC):
 
 ```bash
 pip install -r coordinator/requirements.txt
 python3 coordinator/coordinator.py --host 0.0.0.0 --port 8765
 ```
 
-Configure `config/executor_config.json` on each node:
-- Set `"transport"` to `"vsi_p2p"` (WAN IPv6/IPv4 UDP via `VSI_P2P` signaling) or `"ipv4_tcp"` (direct LAN TCP).
-- Set `coordinator.ws_url` (`ws://<COORDINATOR_IP>:8765`), and for `"vsi_p2p"` set `communicator.vsi_p2p.signaling_ws_url` (`ws://<SIGNALING_IP>:8766`).
-- Place the same `.gguf` file inside `models/` on every participating node.
+Configure JSON templates from `config/master_config.example.json` and `config/worker_config.example.json` (or copy them to gitignored local files `config/cluster_auto_master_config.json` and `config/cluster_auto_worker_config.json`):
+- Set `"transport"` to `"libp2p"` (QUIC v1 + TCP, optional Circuit Relay v2 / DCUtR hole punching) or `"ipv4_tcp"` (direct LAN TCP).
+- Set `coordinator.ws_url` (`ws://<COORDINATOR_IP>:8765`). Master pushes session `communicator` settings to workers via Coordinator `PREPARE_TRANSPORT`, so workers only need `coordinator.ws_url` and `node`.
+- For local/LAN `libp2p` testing without a public relay server, set `relay_addrs: []`, `enable_hole_punching: false`, `enable_ipv4: true`, `enable_ipv6: false`, `strict_direct_udp: false`, and `allow_loopback: true`.
+- Place the exact same `.gguf` file inside `models/` (or the configured `node.models_dir`) on every participating node.
 
 Start volunteer worker(s) and Head:
 
 ```bash
 # On volunteer worker node(s):
-./build/opengp_executor --config config/executor_config.json --role worker
+./build/opengp_executor --config config/cluster_auto_worker_config.json --role worker
 
-# On Head node (runs Perception, Stage 0, LmHead & Sampler):
-./build/opengp_executor --config config/executor_config.json \
+# On Head node (runs Perception, Stage 0, LmHead & Sampler; pass --temp 0 --seed 42 for deterministic runs):
+./build/opengp_executor --config config/cluster_auto_master_config.json \
   --role head \
   --model your_model.gguf \
   --ctx-size 4096 \
   --max-tokens 256 \
   --min-nodes 2 \
+  --temp 0 \
+  --seed 42 \
   --prompt "Explain how pipeline-parallel LLM inference works."
 ```
 
-See [`docs/DISTRIBUTED_PHASE1_SETUP_GUIDE.md`](docs/DISTRIBUTED_PHASE1_SETUP_GUIDE.md) for the full LAN + WAN setup walkthrough.
+See [`docs/FRIEND_NODE_SETUP.md`](docs/FRIEND_NODE_SETUP.md) for WAN/libp2p setup and [`docs/DISTRIBUTED_PHASE1_SETUP_GUIDE.md`](docs/DISTRIBUTED_PHASE1_SETUP_GUIDE.md) for LAN TCP setup details.
+
+#### Experimental Attack Evaluation (Controlled Lab Use Only)
+
+Use the same `build/opengp_executor` binary for both honest and adversarial workers so baselines and attack runs share identical instrumentation:
+
+```bash
+# 1. Coordinator (local/LAN)
+python3 coordinator/coordinator.py --host 0.0.0.0 --port 8765
+
+# 2. Honest volunteer worker(s) (attack disabled by default)
+./build/opengp_executor --config config/cluster_auto_worker_config.json --role worker
+
+# 3. Adversarial worker (prefill token inflation — no recompilation needed to sweep parameters)
+./build/opengp_executor --config config/cluster_auto_worker_config.json --role worker \
+  --attack-mode prefill_inflate \
+  --attack-extra-tokens 100 \
+  --attack-payload normal_matched \
+  --attack-seed 42
+
+# 4. Deterministic Head (pass --temp 0 --seed 42 explicitly; --min-nodes = 1 Head + N workers)
+./build/opengp_executor --config config/cluster_auto_master_config.json \
+  --role head \
+  --model your_model.gguf \
+  --ctx-size 512 \
+  --max-tokens 128 \
+  --min-nodes 4 \
+  --temp 0 \
+  --seed 42 \
+  --prompt "can you tell me about planets?"
+```
+
+**Attack Controls (CLI overrides optional top-level `"attack"` JSON object; disabled by default):**
+
+| CLI Flag | JSON Key (`"attack"`) | Values / Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--attack-mode <mode>` | `mode` | `none` \| `prefill_inflate` (default: `none`) | Sets `enabled = true` when not `none` |
+| `--attack-extra-tokens <N>` | `extra_tokens` | integer ≥ 0 (default: `0`) | Synthetic tokens appended during prefill (`step_id == 0`) |
+| `--attack-payload <type>` | `payload` | `uniform` \| `normal_matched` \| `zero` \| `duplicate_last` (default: `uniform`) | Synthetic vector generator for appended tokens |
+| `--attack-seed <N>` | `seed` | uint32 (`0` = `std::random_device`, default: `42`) | Seeded once per packet so every appended token is distinct and reproducible |
+
+**Optional JSON config example (omit from normal worker configs):**
+
+```json
+"attack": {
+  "enabled": true,
+  "mode": "prefill_inflate",
+  "payload": "normal_matched",
+  "extra_tokens": 100,
+  "seed": 42
+}
+```
+
+**Experimental notes:**
+- **Stage placement:** On homogeneous hardware, `LayerPlanner` assigns stages in worker registration order. Start workers sequentially to control whether the adversarial worker is Stage 1, Stage 2, or Tail (`prefill_inflate` only affects intermediate stages because the Tail returns a single final hidden vector to Head).
+- **Telemetry:** Each worker prints a `[Worker Step]` line on prefill / injected steps with `node`, `session`, `layers`, `tail`, `step`, `n_in`, `n_out`, `forward_ms`, `rx_bytes`, `tx_bytes`, and `attack`. Head prints `Temp=` and `Seed=` in the `[Pipeline]` banner.
 
 ### 4. Diagnostic Phase Tools
 ```bash
@@ -144,19 +208,19 @@ See [`docs/DISTRIBUTED_PHASE1_SETUP_GUIDE.md`](docs/DISTRIBUTED_PHASE1_SETUP_GUI
 opengp/
 ├── CMakeLists.txt
 ├── Makefile
-├── config/                   # Executor JSON configs & VSI_P2P congestion profiles
+├── config/                   # Executor JSON configs (master/worker templates & local gitignored configs)
 ├── coordinator/              # Python WebSocket Coordinator & hardware-aware LayerPlanner
 ├── docs/
 │   ├── architecture/OPENGP_DEVELOPER_GUIDE.md
 │   └── DISTRIBUTED_PHASE1_SETUP_GUIDE.md
 ├── vendor/
 │   ├── ggml/                 # Self-contained GGML, GGUF, CPU SIMD, CUDA, Metal & Vulkan backends
-│   └── vsi_p2p/              # Vendored VSI_P2P NAT traversal & reliable UDP transfer core
+│   └── libp2p_bridge/        # Vendored go-libp2p QUIC v1, Circuit Relay v2 & DCUtR C-shared bridge
 ├── include/
 │   ├── perception/           # Phase 1 headers (TokenizerConfig, BpeEngine, EmbedTable, PerceptionPipeline)
 │   ├── reasoner/             # Phase 2 headers (BackendSelector, ModelConfig, WeightStore, KVCache, LayerGraph, ReasoningEngine)
 │   ├── responder/            # Phase 3 headers (LmHead, Sampler, Detokenizer, RespondingEngine)
-│   └── distributed/          # Distributed ICommunicator, TCP/VSI_P2P transports, SystemProbe & Executor
+│   └── distributed/          # Distributed ICommunicator, TCP/libp2p transports, SystemProbe & Executor
 └── src/
     ├── perception/           # Phase 1 implementation + opengp_perception CLI
     ├── reasoner/             # Phase 2 implementation + opengp_reasoner CLI
