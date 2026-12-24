@@ -21,6 +21,7 @@ struct NodeConfig {
     float       vram_contribution_pct = 0.85f;
     std::string kv_precision          = "f16";   // f16 | f32 | q8_0 | q4_0
     std::string lm_head_device        = "auto";  // auto | gpu | cpu
+    bool        is_malicious          = false;
 };
 
 struct Libp2pConfig {

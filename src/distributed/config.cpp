@@ -82,6 +82,7 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
             read_double(n, "vram_contribution_pct", out.node.vram_contribution_pct));
         out.node.kv_precision          = read_str(n, "kv_precision", out.node.kv_precision);
         out.node.lm_head_device        = read_str(n, "lm_head_device", out.node.lm_head_device);
+        out.node.is_malicious          = read_bool(n, "is_malicious", out.node.is_malicious);
     }
 
     if (const JsonValue * cm = root.find("communicator")) {

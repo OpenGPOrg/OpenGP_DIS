@@ -196,6 +196,7 @@ bool DistributedExecutor::init_and_register(const ExecutorConfig & cfg) {
     hw_ = probe_hardware(parse_device_pref(cfg_.node.device), cfg_.node.gpu_id, cfg_.node.threads);
 
     std::cout << "OpenGP Experimental Worker Build!!!" << std::endl;
+    std::cout << "attack enabled? " << std::boolalpha << cfg_.node.is_malicious << std::endl;
     std::cout << "[Executor] Hardware : " << hw_.backend_kind << " | " << hw_.device_name << "\n"
               << "[Executor] Memory   : free_vram=" << (hw_.free_vram_bytes / (1024 * 1024))
               << " MB, free_ram=" << (hw_.free_ram_bytes / (1024 * 1024))
@@ -741,7 +742,7 @@ void DistributedExecutor::worker_data_loop() {
             }
         } else {
             // try appending random vector in hidden states to see how it affect the prefill
-            bool attack = false;
+            bool attack = cfg_.node.is_malicious;
             if (in_msg.step_id == 0 && attack) {
                 for(int i = 0; i< 100; i++) {
                     std::vector<float> ran = generateRandomFloats(pkt_out.d_model, 0, 1);
