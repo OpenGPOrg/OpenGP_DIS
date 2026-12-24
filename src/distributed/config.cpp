@@ -126,6 +126,16 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
         out.fault_detection.poll_interval_ms       = read_int(fd, "poll_interval_ms", out.fault_detection.poll_interval_ms);
     }
 
+    if (const JsonValue * pc = root.find("passive_checkpoint")) {
+        out.passive_checkpoint.enabled           = read_bool(pc, "enabled", out.passive_checkpoint.enabled);
+        out.passive_checkpoint.daemon_url        = read_str(pc, "daemon_url", out.passive_checkpoint.daemon_url);
+        out.passive_checkpoint.checkpoint_tokens = read_int(pc, "checkpoint_tokens", out.passive_checkpoint.checkpoint_tokens);
+        out.passive_checkpoint.rs_k              = read_int(pc, "rs_k", out.passive_checkpoint.rs_k);
+        out.passive_checkpoint.rs_m              = read_int(pc, "rs_m", out.passive_checkpoint.rs_m);
+        out.passive_checkpoint.http_timeout_ms   = read_int(pc, "http_timeout_ms", out.passive_checkpoint.http_timeout_ms);
+        out.passive_checkpoint.recovery_wait_ms  = read_int(pc, "recovery_wait_ms", out.passive_checkpoint.recovery_wait_ms);
+    }
+
     return true;
 }
 

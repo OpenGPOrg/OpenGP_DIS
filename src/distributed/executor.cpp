@@ -294,7 +294,7 @@ bool DistributedExecutor::wait_for_ack_from(const std::string & peer_id,
                                             uint32_t            expected_packet_id,
                                             WireActivationMsg * out_piggyback_final) {
     const int poll_ms = (session_fd_cfg_.poll_interval_ms > 0) ? session_fd_cfg_.poll_interval_ms : 200;
-    while (!data_stop_ && !stop_requested_) {
+    while (!stop_requested_.load() && (stage_.is_head || !data_stop_.load())) {
         FaultEvent fev;
         if (session_faulted_.load() || fault_detector_.poll_for_fault(fev)) {
             if (!session_faulted_.load()) {
@@ -404,10 +404,19 @@ JsonValue DistributedExecutor::build_session_config_json() const {
     fd.set("inference_heartbeat_ms", JsonValue::from_int(cfg_.fault_detection.inference_heartbeat_ms));
     fd.set("poll_interval_ms", JsonValue::from_int(cfg_.fault_detection.poll_interval_ms));
 
+    JsonValue pc = JsonValue::object();
+    pc.set("enabled", JsonValue::from_bool(cfg_.passive_checkpoint.enabled));
+    pc.set("checkpoint_tokens", JsonValue::from_int(cfg_.passive_checkpoint.checkpoint_tokens));
+    pc.set("rs_k", JsonValue::from_int(cfg_.passive_checkpoint.rs_k));
+    pc.set("rs_m", JsonValue::from_int(cfg_.passive_checkpoint.rs_m));
+    pc.set("http_timeout_ms", JsonValue::from_int(cfg_.passive_checkpoint.http_timeout_ms));
+    pc.set("recovery_wait_ms", JsonValue::from_int(cfg_.passive_checkpoint.recovery_wait_ms));
+
     JsonValue sc = JsonValue::object();
     sc.set("kv_precision", JsonValue::from_string(cfg_.node.kv_precision));
     sc.set("communicator", std::move(cm));
     sc.set("fault_detection", std::move(fd));
+    sc.set("passive_checkpoint", std::move(pc));
     return sc;
 }
 
@@ -425,10 +434,19 @@ void DistributedExecutor::handle_prepare_transport(const JsonValue & msg) {
         comm_.reset();
     }
 
-    // Start from local machine bind settings, then apply Master's session communicator & fault-detection config
+    // Start from local machine bind settings, then apply Master's session communicator, fault-detection & checkpoint config
     session_comm_cfg_ = cfg_.communicator;
     session_fd_cfg_   = cfg_.fault_detection;
+    session_pc_cfg_   = cfg_.passive_checkpoint;
     if (const JsonValue * sc = msg.find("session_config")) {
+        if (const JsonValue * pc = sc->find("passive_checkpoint")) {
+            session_pc_cfg_.enabled           = jbool(*pc, "enabled", session_pc_cfg_.enabled);
+            session_pc_cfg_.checkpoint_tokens = jint(*pc, "checkpoint_tokens", session_pc_cfg_.checkpoint_tokens);
+            session_pc_cfg_.rs_k              = jint(*pc, "rs_k", session_pc_cfg_.rs_k);
+            session_pc_cfg_.rs_m              = jint(*pc, "rs_m", session_pc_cfg_.rs_m);
+            session_pc_cfg_.http_timeout_ms   = jint(*pc, "http_timeout_ms", session_pc_cfg_.http_timeout_ms);
+            session_pc_cfg_.recovery_wait_ms  = jint(*pc, "recovery_wait_ms", session_pc_cfg_.recovery_wait_ms);
+        }
         if (const JsonValue * fd = sc->find("fault_detection")) {
             session_fd_cfg_.mode                   = jstr(*fd, "mode", session_fd_cfg_.mode);
             session_fd_cfg_.ack_timeout_ms         = jint(*fd, "ack_timeout_ms", session_fd_cfg_.ack_timeout_ms);
@@ -647,6 +665,15 @@ void DistributedExecutor::handle_assign_stage(const JsonValue & msg) {
 
     session_faulted_.store(false);
     fault_detector_.reset_session(st.session_id);
+    if (!st.is_tail && session_pc_cfg_.enabled) {
+        const size_t max_bytes = static_cast<size_t>(session_comm_cfg_.max_message_mb) * 1024ULL * 1024ULL;
+        checkpoint_buf_.start_session(st.session_id, st.layer_end - 1, session_pc_cfg_, max_bytes);
+        std::cout << "[Checkpoint] Async boundary export enabled: group=" << checkpoint_buf_.group_key()
+                  << " daemon=" << session_pc_cfg_.daemon_url
+                  << " every=" << session_pc_cfg_.checkpoint_tokens << " toks\n";
+    } else {
+        checkpoint_buf_.stop_session();
+    }
     if (!st.is_head) {
         start_worker_data_thread();
     }
@@ -672,6 +699,10 @@ void DistributedExecutor::handle_reset_session(const JsonValue & msg) {
             if (stage_.is_head) responding_.reset();
             session_faulted_.store(false);
             fault_detector_.reset_session(stage_.session_id);
+            if (!stage_.is_tail && session_pc_cfg_.enabled) {
+                const size_t max_bytes = static_cast<size_t>(session_comm_cfg_.max_message_mb) * 1024ULL * 1024ULL;
+                checkpoint_buf_.start_session(stage_.session_id, stage_.layer_end - 1, session_pc_cfg_, max_bytes);
+            }
         }
     }
     JsonValue resp = JsonValue::object();
@@ -700,6 +731,7 @@ void DistributedExecutor::handle_unload_stage(const JsonValue & msg) {
         stage_loaded_ = false;
         session_faulted_.store(false);
         fault_detector_.reset_session("");
+        checkpoint_buf_.stop_session();
         if (comm_) {
             comm_->reset_links();
             comm_->close_all();
@@ -741,6 +773,14 @@ bool DistributedExecutor::handle_control_message(const JsonValue & msg,
                      "[!] [FaultDetection] NODE_FAULT session=%s failed_node=%s layers=[%d..%d) step=%d reason=%s reporter=%s — pausing flow & waiting\n",
                      sid.c_str(), failed_nid.c_str(), ls, le, step_id, reason.c_str(), reporter.c_str());
         session_faulted_.store(true);
+    } else if (mtype == "RECOVER_STAGE") {
+        handle_recover_stage(msg);
+    } else if (mtype == "UPDATE_NEIGHBORS") {
+        handle_update_neighbors(msg);
+    } else if (mtype == "SEND_TAIL_ACTIVATIONS") {
+        handle_send_tail_activations(msg);
+    } else if (mtype == "RESUME_SESSION") {
+        handle_resume_session(msg);
     } else if (mtype == "PIPELINE_READY") {
         out_effective_ctx  = static_cast<size_t>(jint(msg, "effective_ctx_size", 512));
         out_pipeline_ready = true;
@@ -749,6 +789,189 @@ bool DistributedExecutor::handle_control_message(const JsonValue & msg,
         return false;
     }
     return true;
+}
+
+void DistributedExecutor::handle_recover_stage(const JsonValue & msg) {
+    stop_worker_data_thread();
+    const std::string req_id    = jstr(msg, "request_id");
+    const std::string group_key = jstr(msg, "group_key");
+
+    JsonValue resp = JsonValue::object();
+    resp.set("type", JsonValue::from_string("STAGE_RECOVERED"));
+    resp.set("request_id", JsonValue::from_string(req_id));
+
+    std::lock_guard<std::mutex> lk(engine_mu_);
+
+    StageAssignment st;
+    st.session_id       = jstr(msg, "session_id");
+    st.model_id         = jstr(msg, "model_id");
+    st.layer_start      = jint(msg, "layer_start", 0);
+    st.layer_end        = jint(msg, "layer_end", 0);
+    st.apply_final_norm = jbool(msg, "apply_final_norm", false);
+    st.is_head          = false;
+    st.is_tail          = jbool(msg, "is_tail", false);
+    st.ctx_size         = static_cast<size_t>(jint(msg, "ctx_size", 512));
+    st.kv_precision     = jstr(msg, "kv_precision", "f16");
+    st.prev_node_id     = jstr(msg, "prev_node_id");
+    st.next_node_id     = jstr(msg, "next_node_id");
+    st.head_node_id     = jstr(msg, "head_node_id");
+
+    auto mit = models_map_.find(st.model_id);
+    if (mit == models_map_.end() || !comm_) {
+        resp.set("ok", JsonValue::from_bool(false));
+        resp.set("error", JsonValue::from_string("Model or communicator missing on replacement node"));
+        send_ws_json(resp);
+        return;
+    }
+    st.model_path = mit->second;
+
+    std::unordered_map<std::string, std::string> peer_dir;
+    if (const JsonValue * pd = msg.find("peer_directory"); pd && pd->is_object()) {
+        for (const auto & kv : pd->as_object()) {
+            if (kv.second.is_string()) peer_dir[kv.first] = kv.second.as_string();
+        }
+    }
+    comm_->update_peer_directory(peer_dir);
+    if (!comm_->prepare_links(st.prev_node_id, st.next_node_id, st.is_tail ? st.head_node_id : "")) {
+        resp.set("ok", JsonValue::from_bool(false));
+        resp.set("error", JsonValue::from_string("Replacement prepare_links failed"));
+        send_ws_json(resp);
+        return;
+    }
+
+    reasoner::ReasoningOptions ropts;
+    ropts.device                  = parse_device_pref(cfg_.node.device);
+    ropts.gpu_device_id           = cfg_.node.gpu_id;
+    ropts.n_threads               = cfg_.node.threads;
+    ropts.vram_utilization        = cfg_.node.vram_contribution_pct;
+    ropts.kv_precision            = parse_kv_prec(st.kv_precision);
+    ropts.ctx_size                = st.ctx_size;
+    ropts.layers.start            = st.layer_start;
+    ropts.layers.end              = st.layer_end;
+    ropts.layers.apply_final_norm = st.apply_final_norm ? 1 : 0;
+
+    if (!reasoning_.initialize(st.model_path, ropts)) {
+        resp.set("ok", JsonValue::from_bool(false));
+        resp.set("error", JsonValue::from_string("Replacement ReasoningEngine::initialize failed"));
+        send_ws_json(resp);
+        return;
+    }
+
+    // Pull all major checkpoints for <session_id>_<failed_layer_start - 1> from passive RS+Kademlia cluster
+    const size_t max_bytes = static_cast<size_t>(session_comm_cfg_.max_message_mb) * 1024ULL * 1024ULL;
+    HttpPassiveStorageClient client(session_pc_cfg_.daemon_url);
+    std::vector<RestoredCheckpointBlob> blobs;
+    if (!group_key.empty() && client.restore_group(group_key, blobs, session_pc_cfg_.http_timeout_ms)) {
+        size_t replayed_msgs = 0;
+        for (const auto & b : blobs) {
+            std::vector<WireActivationMsg> msgs;
+            if (!unpack_activation_batch(b.payload, max_bytes, msgs)) continue;
+            for (const auto & am : msgs) {
+                reasoner::ActivationPacket pin, pout;
+                if (!decode_activation_packet(am, pin)) continue;
+                pin.next_layer = st.layer_start;
+                if (!reasoning_.forward_packet(pin, pout)) {
+                    std::fprintf(stderr, "[-] [Recovery] Failed replaying checkpoint pos=%u\n", b.start_pos);
+                    break;
+                }
+                ++replayed_msgs;
+            }
+        }
+        std::cout << "[Recovery] Hydrated " << blobs.size() << " checkpoint(s) ("
+                  << replayed_msgs << " step(s)) from group=" << group_key
+                  << " -> n_past=" << reasoning_.get_kv_cache().get_n_past() << "\n";
+    } else {
+        std::fprintf(stderr, "[!] [Recovery] No passive checkpoints restored for group=%s (n_past=0; relying on tail replay)\n",
+                     group_key.c_str());
+    }
+
+    stage_        = st;
+    stage_loaded_ = true;
+    session_faulted_.store(true); // Stay paused until RESUME_SESSION after tail replay
+    fault_detector_.reset_session(st.session_id);
+    if (!st.is_tail && session_pc_cfg_.enabled) {
+        checkpoint_buf_.start_session(st.session_id, st.layer_end - 1, session_pc_cfg_, max_bytes);
+    }
+
+    resp.set("ok", JsonValue::from_bool(true));
+    resp.set("n_past", JsonValue::from_int(static_cast<int64_t>(reasoning_.get_kv_cache().get_n_past())));
+    send_ws_json(resp);
+
+    start_worker_data_thread();
+}
+
+void DistributedExecutor::handle_update_neighbors(const JsonValue & msg) {
+    const std::string req_id = jstr(msg, "request_id");
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    stage_.prev_node_id = jstr(msg, "prev_node_id", stage_.prev_node_id);
+    stage_.next_node_id = jstr(msg, "next_node_id", stage_.next_node_id);
+    stage_.head_node_id = jstr(msg, "head_node_id", stage_.head_node_id);
+    if (comm_) {
+        std::unordered_map<std::string, std::string> peer_dir;
+        if (const JsonValue * pd = msg.find("peer_directory"); pd && pd->is_object()) {
+            for (const auto & kv : pd->as_object()) {
+                if (kv.second.is_string()) peer_dir[kv.first] = kv.second.as_string();
+            }
+        }
+        comm_->update_peer_directory(peer_dir);
+        comm_->prepare_links(stage_.prev_node_id, stage_.next_node_id, stage_.is_tail ? stage_.head_node_id : "");
+    }
+    JsonValue resp = JsonValue::object();
+    resp.set("type", JsonValue::from_string("UPDATE_NEIGHBORS_ACK"));
+    resp.set("request_id", JsonValue::from_string(req_id));
+    resp.set("ok", JsonValue::from_bool(true));
+    send_ws_json(resp);
+}
+
+void DistributedExecutor::handle_send_tail_activations(const JsonValue & msg) {
+    const std::string req_id   = jstr(msg, "request_id");
+    const std::string target   = jstr(msg, "target_node_id");
+    const size_t      from_pos = static_cast<size_t>(std::max(0, jint(msg, "from_pos", 0)));
+
+    auto tail = checkpoint_buf_.get_tail_from(from_pos);
+    size_t sent_ok = 0;
+    if (comm_ && !target.empty()) {
+        for (auto am : tail) {
+            am.msg_type = WireMsgType::ACT_TAIL_REPLAY;
+            if (comm_->send_packet(target, am)) {
+                ++sent_ok;
+            }
+        }
+    }
+    std::cout << "[Recovery] Sent " << sent_ok << "/" << tail.size()
+              << " unflushed tail activation(s) directly to '" << target
+              << "' (from_pos=" << from_pos << ")\n";
+
+    JsonValue resp = JsonValue::object();
+    resp.set("type", JsonValue::from_string("SEND_TAIL_ACTIVATIONS_ACK"));
+    resp.set("request_id", JsonValue::from_string(req_id));
+    resp.set("ok", JsonValue::from_bool(true));
+    resp.set("sent", JsonValue::from_int(static_cast<int64_t>(sent_ok)));
+    send_ws_json(resp);
+}
+
+void DistributedExecutor::handle_resume_session(const JsonValue & msg) {
+    const std::string sid = jstr(msg, "session_id");
+    if (!stage_.session_id.empty() && !sid.empty() && sid != stage_.session_id) return;
+
+    fault_detector_.reset_session(stage_.session_id);
+    session_faulted_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(resume_mu_);
+        resume_signaled_ = true;
+    }
+    resume_cv_.notify_all();
+    std::cout << "[Recovery] RESUME_SESSION received — pipeline flow resumed!\n";
+}
+
+bool DistributedExecutor::wait_for_recovery_resume() {
+    const int wait_ms = (session_pc_cfg_.recovery_wait_ms > 0) ? session_pc_cfg_.recovery_wait_ms : 60000;
+    std::unique_lock<std::mutex> lk(resume_mu_);
+    resume_signaled_ = false;
+    bool ok = resume_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+        return resume_signaled_ || stop_requested_.load();
+    });
+    return ok && resume_signaled_ && !stop_requested_.load();
 }
 
 void DistributedExecutor::start_worker_data_thread() {
@@ -794,6 +1017,15 @@ void DistributedExecutor::worker_data_loop() {
         WireActivationMsg in_msg;
         if (!comm_->recv_packet(stage_.prev_node_id, in_msg, poll_ms)) {
             continue;
+        }
+        if (in_msg.msg_type == WireMsgType::ACT_TAIL_REPLAY) {
+            reasoner::ActivationPacket pin, pout;
+            if (decode_activation_packet(in_msg, pin)) {
+                std::lock_guard<std::mutex> lk(engine_mu_);
+                pin.next_layer = stage_.layer_start;
+                reasoning_.forward_packet(pin, pout);
+            }
+            continue; // Hydrate KV only — do not forward downstream
         }
         if (in_msg.msg_type == WireMsgType::ACT_ACK) {
             uint32_t ack_pid = 0;
@@ -869,6 +1101,7 @@ void DistributedExecutor::worker_data_loop() {
                 }
                 continue;
             }
+            checkpoint_buf_.record_step(out_msg);
             if (fault_detector_.uses_ack()) {
                 fault_detector_.register_outgoing_packet_with_id(
                     stage_.next_node_id, in_msg.step_id, in_msg.step_id);
@@ -1054,72 +1287,93 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
         }
 
         WireActivationMsg out_msg = encode_activation_packet(pkt_after_head, sess_hash, step_id, inter_dtype);
-        if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
-            std::fprintf(stderr, "[-] Head: send_packet to '%s' failed\n", stage_.next_node_id.c_str());
-            if (fault_detector_.uses_ack()) {
-                FaultEvent ev;
-                ev.session_id     = stage_.session_id;
-                ev.failed_node_id = stage_.next_node_id;
-                ev.step_id        = step_id;
-                ev.reason         = "send_failed";
-                report_peer_fault(ev);
-                session_faulted_.store(true);
-            }
-            return false;
-        }
-
-        WireActivationMsg final_msg;
-        bool got_final = false;
-        if (fault_detector_.uses_ack()) {
-            fault_detector_.register_outgoing_packet_with_id(stage_.next_node_id, step_id, step_id);
-            WireActivationMsg piggyback;
-            if (!wait_for_ack_from(stage_.next_node_id, step_id,
-                                   (stage_.prev_node_id == stage_.next_node_id) ? &piggyback : nullptr)) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
+                std::fprintf(stderr, "[-] Head: send_packet to '%s' failed\n", stage_.next_node_id.c_str());
+                if (fault_detector_.uses_ack()) {
+                    FaultEvent ev;
+                    ev.session_id     = stage_.session_id;
+                    ev.failed_node_id = stage_.next_node_id;
+                    ev.step_id        = step_id;
+                    ev.reason         = "send_failed";
+                    report_peer_fault(ev);
+                    session_faulted_.store(true);
+                }
+                if (attempt == 0 && session_pc_cfg_.enabled && wait_for_recovery_resume()) {
+                    continue;
+                }
                 return false;
             }
-            if (piggyback.msg_type == WireMsgType::ACT_FINAL_HIDDEN) {
-                final_msg = std::move(piggyback);
-                got_final = true;
+            if (attempt == 0) {
+                checkpoint_buf_.record_step(out_msg);
             }
-        }
 
-        if (!got_final) {
-            const int poll_ms = (session_fd_cfg_.poll_interval_ms > 0) ? session_fd_cfg_.poll_interval_ms : 200;
-            const auto deadline = std::chrono::steady_clock::now() +
-                                  std::chrono::milliseconds(session_comm_cfg_.io_timeout_ms);
-            while (!stop_requested_.load()) {
-                FaultEvent fev;
-                if (session_faulted_.load() || fault_detector_.poll_for_fault(fev)) {
-                    if (!session_faulted_.load()) {
-                        std::fprintf(stderr,
-                                     "[-] [FaultDetection] Peer '%s' faulted (step=%u, reason=%s) — reporting to Coordinator\n",
-                                     fev.failed_node_id.c_str(), fev.step_id, fev.reason.c_str());
-                        report_peer_fault(fev);
-                        session_faulted_.store(true);
-                    }
-                    return false;
+            WireActivationMsg final_msg;
+            bool got_final = false;
+            bool ack_ok    = true;
+            if (fault_detector_.uses_ack()) {
+                fault_detector_.register_outgoing_packet_with_id(stage_.next_node_id, step_id, step_id);
+                WireActivationMsg piggyback;
+                if (!wait_for_ack_from(stage_.next_node_id, step_id,
+                                       (stage_.prev_node_id == stage_.next_node_id) ? &piggyback : nullptr)) {
+                    ack_ok = false;
+                } else if (piggyback.msg_type == WireMsgType::ACT_FINAL_HIDDEN) {
+                    final_msg = std::move(piggyback);
+                    got_final = true;
                 }
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    std::fprintf(stderr, "[-] Head: recv_packet from tail '%s' timed out\n",
-                                 stage_.prev_node_id.c_str());
-                    return false;
-                }
-                if (!comm_->recv_packet(stage_.prev_node_id, final_msg, poll_ms)) {
-                    continue;
-                }
-                if (final_msg.msg_type == WireMsgType::ACT_ACK) {
-                    uint32_t ack_pid = 0;
-                    if (decode_ack(final_msg, ack_pid)) {
-                        fault_detector_.register_incoming_ack(stage_.prev_node_id, ack_pid);
-                    }
-                    continue;
-                }
-                got_final = true;
-                break;
             }
+            if (!ack_ok) {
+                if (attempt == 0 && session_pc_cfg_.enabled && wait_for_recovery_resume()) {
+                    continue;
+                }
+                return false;
+            }
+
+            bool need_retry = false;
+            if (!got_final) {
+                const int poll_ms = (session_fd_cfg_.poll_interval_ms > 0) ? session_fd_cfg_.poll_interval_ms : 200;
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(session_comm_cfg_.io_timeout_ms);
+                while (!stop_requested_.load()) {
+                    FaultEvent fev;
+                    if (session_faulted_.load() || fault_detector_.poll_for_fault(fev)) {
+                        if (!session_faulted_.load()) {
+                            std::fprintf(stderr,
+                                         "[-] [FaultDetection] Peer '%s' faulted (step=%u, reason=%s) — reporting to Coordinator\n",
+                                         fev.failed_node_id.c_str(), fev.step_id, fev.reason.c_str());
+                            report_peer_fault(fev);
+                            session_faulted_.store(true);
+                        }
+                        if (attempt == 0 && session_pc_cfg_.enabled && wait_for_recovery_resume()) {
+                            need_retry = true;
+                            break;
+                        }
+                        return false;
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        std::fprintf(stderr, "[-] Head: recv_packet from tail '%s' timed out\n",
+                                     stage_.prev_node_id.c_str());
+                        return false;
+                    }
+                    if (!comm_->recv_packet(stage_.prev_node_id, final_msg, poll_ms)) {
+                        continue;
+                    }
+                    if (final_msg.msg_type == WireMsgType::ACT_ACK) {
+                        uint32_t ack_pid = 0;
+                        if (decode_ack(final_msg, ack_pid)) {
+                            fault_detector_.register_incoming_ack(stage_.prev_node_id, ack_pid);
+                        }
+                        continue;
+                    }
+                    got_final = true;
+                    break;
+                }
+            }
+            if (need_retry) continue;
+            if (!got_final) return false;
+            return decode_final_hidden(final_msg, out_last_hidden);
         }
-        if (!got_final) return false;
-        return decode_final_hidden(final_msg, out_last_hidden);
+        return false;
     };
 
     auto format_prompt_preview = [](const std::string & text) -> std::string {
@@ -1427,72 +1681,93 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
         }
 
         WireActivationMsg out_msg = encode_activation_packet(pkt_after_head, sess_hash, step_id, inter_dtype);
-        if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
-            std::fprintf(stderr, "[-] Head: send_packet to '%s' failed\n", stage_.next_node_id.c_str());
-            if (fault_detector_.uses_ack()) {
-                FaultEvent ev;
-                ev.session_id     = stage_.session_id;
-                ev.failed_node_id = stage_.next_node_id;
-                ev.step_id        = step_id;
-                ev.reason         = "send_failed";
-                report_peer_fault(ev);
-                session_faulted_.store(true);
-            }
-            return false;
-        }
-
-        WireActivationMsg final_msg;
-        bool got_final = false;
-        if (fault_detector_.uses_ack()) {
-            fault_detector_.register_outgoing_packet_with_id(stage_.next_node_id, step_id, step_id);
-            WireActivationMsg piggyback;
-            if (!wait_for_ack_from(stage_.next_node_id, step_id,
-                                   (stage_.prev_node_id == stage_.next_node_id) ? &piggyback : nullptr)) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
+                std::fprintf(stderr, "[-] Head: send_packet to '%s' failed\n", stage_.next_node_id.c_str());
+                if (fault_detector_.uses_ack()) {
+                    FaultEvent ev;
+                    ev.session_id     = stage_.session_id;
+                    ev.failed_node_id = stage_.next_node_id;
+                    ev.step_id        = step_id;
+                    ev.reason         = "send_failed";
+                    report_peer_fault(ev);
+                    session_faulted_.store(true);
+                }
+                if (attempt == 0 && session_pc_cfg_.enabled && wait_for_recovery_resume()) {
+                    continue;
+                }
                 return false;
             }
-            if (piggyback.msg_type == WireMsgType::ACT_FINAL_HIDDEN) {
-                final_msg = std::move(piggyback);
-                got_final = true;
+            if (attempt == 0) {
+                checkpoint_buf_.record_step(out_msg);
             }
-        }
 
-        if (!got_final) {
-            const int poll_ms = (session_fd_cfg_.poll_interval_ms > 0) ? session_fd_cfg_.poll_interval_ms : 200;
-            const auto deadline = std::chrono::steady_clock::now() +
-                                  std::chrono::milliseconds(session_comm_cfg_.io_timeout_ms);
-            while (!stop_requested_.load()) {
-                FaultEvent fev;
-                if (session_faulted_.load() || fault_detector_.poll_for_fault(fev)) {
-                    if (!session_faulted_.load()) {
-                        std::fprintf(stderr,
-                                     "[-] [FaultDetection] Peer '%s' faulted (step=%u, reason=%s) — reporting to Coordinator\n",
-                                     fev.failed_node_id.c_str(), fev.step_id, fev.reason.c_str());
-                        report_peer_fault(fev);
-                        session_faulted_.store(true);
-                    }
-                    return false;
+            WireActivationMsg final_msg;
+            bool got_final = false;
+            bool ack_ok    = true;
+            if (fault_detector_.uses_ack()) {
+                fault_detector_.register_outgoing_packet_with_id(stage_.next_node_id, step_id, step_id);
+                WireActivationMsg piggyback;
+                if (!wait_for_ack_from(stage_.next_node_id, step_id,
+                                       (stage_.prev_node_id == stage_.next_node_id) ? &piggyback : nullptr)) {
+                    ack_ok = false;
+                } else if (piggyback.msg_type == WireMsgType::ACT_FINAL_HIDDEN) {
+                    final_msg = std::move(piggyback);
+                    got_final = true;
                 }
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    std::fprintf(stderr, "[-] Head: recv_packet from tail '%s' timed out\n",
-                                 stage_.prev_node_id.c_str());
-                    return false;
-                }
-                if (!comm_->recv_packet(stage_.prev_node_id, final_msg, poll_ms)) {
-                    continue;
-                }
-                if (final_msg.msg_type == WireMsgType::ACT_ACK) {
-                    uint32_t ack_pid = 0;
-                    if (decode_ack(final_msg, ack_pid)) {
-                        fault_detector_.register_incoming_ack(stage_.prev_node_id, ack_pid);
-                    }
-                    continue;
-                }
-                got_final = true;
-                break;
             }
+            if (!ack_ok) {
+                if (attempt == 0 && session_pc_cfg_.enabled && wait_for_recovery_resume()) {
+                    continue;
+                }
+                return false;
+            }
+
+            bool need_retry = false;
+            if (!got_final) {
+                const int poll_ms = (session_fd_cfg_.poll_interval_ms > 0) ? session_fd_cfg_.poll_interval_ms : 200;
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(session_comm_cfg_.io_timeout_ms);
+                while (!stop_requested_.load()) {
+                    FaultEvent fev;
+                    if (session_faulted_.load() || fault_detector_.poll_for_fault(fev)) {
+                        if (!session_faulted_.load()) {
+                            std::fprintf(stderr,
+                                         "[-] [FaultDetection] Peer '%s' faulted (step=%u, reason=%s) — reporting to Coordinator\n",
+                                         fev.failed_node_id.c_str(), fev.step_id, fev.reason.c_str());
+                            report_peer_fault(fev);
+                            session_faulted_.store(true);
+                        }
+                        if (attempt == 0 && session_pc_cfg_.enabled && wait_for_recovery_resume()) {
+                            need_retry = true;
+                            break;
+                        }
+                        return false;
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        std::fprintf(stderr, "[-] Head: recv_packet from tail '%s' timed out\n",
+                                     stage_.prev_node_id.c_str());
+                        return false;
+                    }
+                    if (!comm_->recv_packet(stage_.prev_node_id, final_msg, poll_ms)) {
+                        continue;
+                    }
+                    if (final_msg.msg_type == WireMsgType::ACT_ACK) {
+                        uint32_t ack_pid = 0;
+                        if (decode_ack(final_msg, ack_pid)) {
+                            fault_detector_.register_incoming_ack(stage_.prev_node_id, ack_pid);
+                        }
+                        continue;
+                    }
+                    got_final = true;
+                    break;
+                }
+            }
+            if (need_retry) continue;
+            if (!got_final) return false;
+            return decode_final_hidden(final_msg, out_last_hidden);
         }
-        if (!got_final) return false;
-        return decode_final_hidden(final_msg, out_last_hidden);
+        return false;
     };
 
     opengp::server::HttpServer http_srv(popts.http_host, popts.http_port);

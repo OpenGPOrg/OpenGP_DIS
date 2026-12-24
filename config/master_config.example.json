@@ -45,5 +45,14 @@
     "coordinator_timeout_ms": 5000,
     "inference_heartbeat_ms": 1000,
     "poll_interval_ms": 200
+  },
+  "passive_checkpoint": {
+    "enabled": false,
+    "daemon_url": "http://127.0.0.1:7070",
+    "checkpoint_tokens": 32,
+    "rs_k": 2,
+    "rs_m": 1,
+    "http_timeout_ms": 30000,
+    "recovery_wait_ms": 60000
   }
 }

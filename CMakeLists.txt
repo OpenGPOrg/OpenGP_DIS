@@ -103,6 +103,7 @@ set(OPENGP_DISTRIBUTED_SOURCES
     src/distributed/communicator.cpp
     src/distributed/tcp_communicator.cpp
     src/distributed/fault_detector.cpp
+    src/distributed/passive_checkpoint.cpp
     src/distributed/control_client.cpp
     src/distributed/executor.cpp
 )

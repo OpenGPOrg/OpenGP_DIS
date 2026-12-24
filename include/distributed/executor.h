@@ -4,6 +4,7 @@
 #include "distributed/config.h"
 #include "distributed/control_client.h"
 #include "distributed/fault_detector.h"
+#include "distributed/passive_checkpoint.h"
 #include "distributed/system_probe.h"
 #include "perception/perception_pipeline.h"
 #include "reasoner/reasoner_engine.h"
@@ -11,6 +12,7 @@
 #include "server/mini_json.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -91,6 +93,11 @@ private:
     void handle_assign_stage(const server::JsonValue & msg);
     void handle_reset_session(const server::JsonValue & msg);
     void handle_unload_stage(const server::JsonValue & msg);
+    void handle_recover_stage(const server::JsonValue & msg);
+    void handle_update_neighbors(const server::JsonValue & msg);
+    void handle_send_tail_activations(const server::JsonValue & msg);
+    void handle_resume_session(const server::JsonValue & msg);
+    bool wait_for_recovery_resume();
     server::JsonValue build_session_config_json() const;
 
     void start_worker_data_thread();
@@ -100,7 +107,9 @@ private:
     ExecutorConfig                     cfg_;
     CommunicatorConfig                 session_comm_cfg_;
     FaultDetectionConfig               session_fd_cfg_;
+    PassiveCheckpointConfig            session_pc_cfg_;
     FaultDetectionFacade               fault_detector_;
+    ActivationCheckpointBuffer         checkpoint_buf_;
     HardwareProfile                    hw_;
     std::map<std::string, std::string> models_map_;
     std::string                        self_node_id_;
@@ -116,10 +125,13 @@ private:
     perception::PerceptionPipeline perception_;
     responder::RespondingEngine    responding_;
 
-    std::atomic<bool> stop_requested_{false};
-    std::atomic<bool> data_stop_{false};
-    std::atomic<bool> session_faulted_{false};
-    std::thread       data_thread_;
+    std::atomic<bool>       stop_requested_{false};
+    std::atomic<bool>       data_stop_{false};
+    std::atomic<bool>       session_faulted_{false};
+    std::mutex              resume_mu_;
+    std::condition_variable resume_cv_;
+    bool                    resume_signaled_ = false;
+    std::thread             data_thread_;
 };
 
 } // namespace distributed

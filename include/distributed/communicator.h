@@ -16,7 +16,8 @@ namespace distributed {
 enum class WireMsgType : uint8_t {
     ACT_INTERMEDIATE = 1, // Layer boundary ActivationPacket -> next peer during prefil it may send multi token packet along with pos
     ACT_FINAL_HIDDEN = 2, // Tail -> Head [1 x d_model] last-token hidden state it is became a special type since it only sends 1 token size packet without pos
-    ACT_ACK          = 3  // Pre-compute receiver -> sender liveness ACK (4-byte packet_id in payload, 44B total on wire)
+    ACT_ACK          = 3, // Pre-compute receiver -> sender liveness ACK (4-byte packet_id in payload, 44B total on wire)
+    ACT_TAIL_REPLAY  = 4  // Recovery: upstream prev_node -> replacement node unflushed tail (hydrate KV only, do not forward)
 };
 
 enum class WireDtype : uint8_t { // it need to be selected via configuraion

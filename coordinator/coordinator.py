@@ -62,7 +62,11 @@ class CoordinatorServer:
         self._nodes: Dict[str, ConnectedNode] = {}
         self._pending: Dict[str, asyncio.Future] = {}
         self._sessions: Dict[str, List[PlannedStage]] = {}
+        self._active_sessions: set = set()
         self._session_timeout_sec: Dict[str, float] = {}
+        self._session_meta: Dict[str, Dict[str, Any]] = {}
+        self._pending_recovery: Dict[str, PlannedStage] = {}
+        self._recovering_sessions: set = set()
         self._faulted_session_nodes: set = set()
 
     def _next_node_id(self) -> str:
@@ -146,11 +150,206 @@ class CoordinatorServer:
             except Exception:
                 pass
 
+        meta = self._session_meta.get(session_id) or {}
+        pc_cfg = (meta.get("session_cfg") or {}).get("passive_checkpoint") or {}
+        if pc_cfg.get("enabled", False):
+            asyncio.create_task(self._recover_session(session_id, failed_node_id))
+
+    def _select_replacement_node(self, session_id: str, failed_stage: PlannedStage) -> Optional[ConnectedNode]:
+        meta = self._session_meta.get(session_id)
+        if not meta:
+            return None
+        model_id = str(meta.get("model_id", ""))
+        stages = self._sessions.get(session_id, [])
+        active_ids = {st.node_id for st in stages}
+        layer_weights = meta.get("layer_weight_bytes") or []
+        kv_per_tok = int(meta.get("kv_per_tok", 0))
+        eff_ctx = int(meta.get("effective_ctx", 512))
+        n_layers = max(1, int(meta.get("n_layers", 1)))
+        slice_layers = max(0, failed_stage.layer_end - failed_stage.layer_start)
+        weight_need = sum(layer_weights[failed_stage.layer_start:failed_stage.layer_end]) if layer_weights else 0
+        kv_need = int((kv_per_tok * eff_ctx * slice_layers) / n_layers)
+        total_need = weight_need + kv_need
+
+        candidates: List[ConnectedNode] = []
+        for n in self._nodes.values():
+            if n.node_id == failed_stage.node_id or n.node_id in active_ids:
+                continue
+            if n.state != "IDLE" or model_id not in n.available_models:
+                continue
+            candidates.append(n)
+        if not candidates:
+            return None
+
+        def _score(n: ConnectedNode):
+            hw = n.hardware
+            free_vram = int(hw.get("free_vram_bytes", 0) * n.contribution_pct)
+            free_ram = int(hw.get("free_ram_bytes", 0) * n.contribution_pct)
+            is_gpu = hw.get("backend_kind", "CPU") != "CPU"
+            fits = (free_vram + free_ram) >= total_need if total_need > 0 else True
+            return (1 if fits else 0, 1 if is_gpu else 0, free_vram, free_ram)
+
+        candidates.sort(key=_score, reverse=True)
+        return candidates[0]
+
+    async def _recover_session(self, session_id: str, failed_node_id: str) -> None:
+        if session_id in self._recovering_sessions:
+            return
+        stages = self._sessions.get(session_id)
+        meta = self._session_meta.get(session_id)
+        if not stages or not meta:
+            return
+
+        failed_idx = -1
+        for i, st in enumerate(stages):
+            if st.node_id == failed_node_id:
+                failed_idx = i
+                break
+        if failed_idx < 0:
+            return
+        failed_stage = stages[failed_idx]
+        if failed_stage.is_head:
+            log.warning("[Recovery] Session %s failed node %s is Head — cannot auto-recover Head", session_id, failed_node_id)
+            return
+
+        repl = self._select_replacement_node(session_id, failed_stage)
+        if repl is None:
+            self._pending_recovery[session_id] = failed_stage
+            log.warning(
+                "[Recovery] Session %s waiting in PAUSED_FOR_RECOVERY for an IDLE standby node (model=%s, layers=[%d..%d))",
+                session_id, meta.get("model_id", ""), failed_stage.layer_start, failed_stage.layer_end,
+            )
+            return
+
+        self._recovering_sessions.add(session_id)
+        self._pending_recovery.pop(session_id, None)
+        self._active_sessions.discard(session_id)
+        try:
+            session_cfg = meta["session_cfg"]
+            repl.state = "ASSIGNED"
+            repl.session_id = session_id
+
+            log.info(
+                "[Recovery] Session %s replacing failed %s (layers=[%d..%d)) with standby %s",
+                session_id, failed_node_id, failed_stage.layer_start, failed_stage.layer_end, repl.node_id,
+            )
+
+            prep = await self._rpc(
+                repl,
+                {"type": "PREPARE_TRANSPORT", "session_id": session_id, "session_config": session_cfg},
+                timeout=45.0,
+            )
+            if not prep.get("ok", False):
+                raise RuntimeError(f"replacement PREPARE_TRANSPORT failed: {prep.get('error', '')}")
+            repl_ep = str(prep.get("endpoint", "")).strip() or repl.endpoint
+            repl.endpoint = repl_ep
+
+            # Rewire ring topology around replacement node
+            new_stage = PlannedStage(
+                node_id=repl.node_id,
+                layer_start=failed_stage.layer_start,
+                layer_end=failed_stage.layer_end,
+                is_head=False,
+                is_tail=failed_stage.is_tail,
+                apply_final_norm=failed_stage.apply_final_norm,
+                prev_node_id=failed_stage.prev_node_id,
+                next_node_id=failed_stage.next_node_id,
+                head_node_id=failed_stage.head_node_id,
+                endpoint=repl_ep,
+            )
+            stages[failed_idx] = new_stage
+            n_stages = len(stages)
+            for i, st in enumerate(stages):
+                st.prev_node_id = stages[(i - 1) % n_stages].node_id
+                st.next_node_id = stages[(i + 1) % n_stages].node_id
+                st.head_node_id = stages[0].node_id
+            peer_dir = {st.node_id: st.endpoint for st in stages}
+
+            # Pull major checkpoints from passive RS+Kademlia cluster into replacement KV cache
+            group_key = f"{session_id}_{failed_stage.layer_start - 1}"
+            rec_resp = await self._rpc(
+                repl,
+                {
+                    "type": "RECOVER_STAGE",
+                    "session_id": session_id,
+                    "model_id": meta["model_id"],
+                    "layer_start": new_stage.layer_start,
+                    "layer_end": new_stage.layer_end,
+                    "apply_final_norm": new_stage.apply_final_norm,
+                    "is_tail": new_stage.is_tail,
+                    "ctx_size": meta["effective_ctx"],
+                    "kv_precision": meta["kv_prec"],
+                    "group_key": group_key,
+                    "prev_node_id": new_stage.prev_node_id,
+                    "next_node_id": new_stage.next_node_id,
+                    "head_node_id": new_stage.head_node_id,
+                    "peer_directory": peer_dir,
+                },
+                timeout=180.0,
+            )
+            if not rec_resp.get("ok", False):
+                raise RuntimeError(f"RECOVER_STAGE failed: {rec_resp.get('error', '')}")
+            major_n_past = int(rec_resp.get("n_past", 0))
+
+            # Update surviving neighbors' ring pointers & links
+            for st in stages:
+                if st.node_id == new_stage.node_id:
+                    continue
+                node = self._nodes.get(st.node_id)
+                if not node:
+                    continue
+                await self._rpc(
+                    node,
+                    {
+                        "type": "UPDATE_NEIGHBORS",
+                        "session_id": session_id,
+                        "prev_node_id": st.prev_node_id,
+                        "next_node_id": st.next_node_id,
+                        "head_node_id": st.head_node_id,
+                        "peer_directory": peer_dir,
+                    },
+                    timeout=30.0,
+                )
+
+            # Have upstream prev_node send any unflushed in-memory tail directly to replacement
+            prev_node = self._nodes.get(new_stage.prev_node_id)
+            if prev_node:
+                await self._rpc(
+                    prev_node,
+                    {
+                        "type": "SEND_TAIL_ACTIVATIONS",
+                        "session_id": session_id,
+                        "target_node_id": new_stage.node_id,
+                        "from_pos": major_n_past,
+                    },
+                    timeout=30.0,
+                )
+
+            # Clear fault state, refresh heartbeats, and resume all stages
+            self._faulted_session_nodes = {k for k in self._faulted_session_nodes if k[0] != session_id}
+            now = time.monotonic()
+            for st in stages:
+                n = self._nodes.get(st.node_id)
+                if n:
+                    n.last_seen = now
+                    await self._send_json(n.ws, {"type": "RESUME_SESSION", "session_id": session_id})
+            self._active_sessions.add(session_id)
+            log.info("[Recovery] Session %s RESUMED with replacement %s (major_n_past=%d)", session_id, repl.node_id, major_n_past)
+        except Exception as exc:
+            log.error("[Recovery] Session %s recovery failed: %s", session_id, exc)
+            if repl.session_id == session_id:
+                repl.state = "IDLE"
+                repl.session_id = ""
+        finally:
+            self._recovering_sessions.discard(session_id)
+
     async def watchdog_loop(self) -> None:
         while True:
             await asyncio.sleep(1.0)
             now = time.monotonic()
             for sid, stages in list(self._sessions.items()):
+                if sid not in self._active_sessions:
+                    continue
                 timeout_sec = self._session_timeout_sec.get(sid, 5.0)
                 for st in stages:
                     node = self._nodes.get(st.node_id)
@@ -173,6 +372,9 @@ class CoordinatorServer:
                 except json.JSONDecodeError:
                     log.warning("Invalid JSON from %s", node_id or "unknown")
                     continue
+
+                if node_id and node_id in self._nodes:
+                    self._nodes[node_id].last_seen = time.monotonic()
 
                 req_id = msg.get("request_id")
                 if req_id and req_id in self._pending:
@@ -282,6 +484,11 @@ class CoordinatorServer:
                 "heartbeat_interval_sec": self.heartbeat_interval_sec,
             },
         )
+        # Auto-trigger any session waiting in PAUSED_FOR_RECOVERY for a standby with this model
+        for sid, fstage in list(self._pending_recovery.items()):
+            meta = self._session_meta.get(sid)
+            if meta and meta.get("model_id") in models:
+                asyncio.create_task(self._recover_session(sid, fstage.node_id))
         return node_id
 
     async def _on_heartbeat(self, msg: Dict[str, Any]) -> None:
@@ -358,7 +565,27 @@ class CoordinatorServer:
         kv_key = f"kv_bytes_per_tok_{kv_prec}"
         kv_per_tok = int(inspect_resp.get(kv_key, inspect_resp.get("kv_bytes_per_tok_f16", 0)))
 
-        candidates = [n.to_candidate(head_id) for n in eligible]
+        # Reserve extra eligible nodes as IDLE hot standbys when passive_checkpoint is enabled
+        pc_cfg = session_cfg.get("passive_checkpoint") or {}
+        max_nodes = int(msg.get("max_nodes", 0))
+        if max_nodes <= 0 and pc_cfg.get("enabled", False):
+            max_nodes = min_nodes
+        active_pool = list(eligible)
+        if max_nodes > 0 and len(active_pool) > max_nodes:
+            others = [n for n in active_pool if n.node_id != head_id]
+            others.sort(
+                key=lambda n: (
+                    1 if n.hardware.get("backend_kind", "CPU") != "CPU" else 0,
+                    int(n.hardware.get("free_vram_bytes", 0)),
+                    int(n.hardware.get("free_ram_bytes", 0)),
+                ),
+                reverse=True,
+            )
+            active_pool = [head] + others[: max(0, max_nodes - 1)]
+            standby_ids = [n.node_id for n in eligible if n not in active_pool]
+            log.info("Keeping %d eligible node(s) as IDLE hot standbys: %s", len(standby_ids), standby_ids)
+
+        candidates = [n.to_candidate(head_id) for n in active_pool]
         stages = plan_pipeline_stages(
             candidates=candidates,
             head_node_id=head_id,
@@ -370,6 +597,15 @@ class CoordinatorServer:
 
         session_id = f"sess-{uuid.uuid4().hex[:12]}"
         self._sessions[session_id] = stages
+        self._session_meta[session_id] = {
+            "model_id": model_id,
+            "effective_ctx": req_ctx,
+            "kv_prec": kv_prec,
+            "session_cfg": session_cfg,
+            "n_layers": n_layers,
+            "layer_weight_bytes": layer_weights,
+            "kv_per_tok": kv_per_tok,
+        }
         fd_cfg = session_cfg.get("fault_detection") or {}
         coord_timeout_ms = float(fd_cfg.get("coordinator_timeout_ms", 5000))
         self._session_timeout_sec[session_id] = max(1.0, coord_timeout_ms / 1000.0)
@@ -393,7 +629,11 @@ class CoordinatorServer:
                     n.state = "IDLE"
                     n.session_id = ""
             self._sessions.pop(session_id, None)
+            self._active_sessions.discard(session_id)
             self._session_timeout_sec.pop(session_id, None)
+            self._session_meta.pop(session_id, None)
+            self._pending_recovery.pop(session_id, None)
+            self._recovering_sessions.discard(session_id)
             self._faulted_session_nodes = {k for k in self._faulted_session_nodes if k[0] != session_id}
 
         try:
@@ -479,6 +719,14 @@ class CoordinatorServer:
                 return
 
         effective_ctx = min(int(r.get("actual_ctx_size", req_ctx)) for r in ready_resps)
+        if session_id in self._session_meta:
+            self._session_meta[session_id]["effective_ctx"] = effective_ctx
+        ready_now = time.monotonic()
+        for st in stages:
+            n = self._nodes.get(st.node_id)
+            if n:
+                n.last_seen = ready_now
+        self._active_sessions.add(session_id)
         await self._send_json(
             head.ws,
             {
@@ -508,6 +756,17 @@ class CoordinatorServer:
         if not stages:
             return
 
+        if action == "UNLOAD_STAGE":
+            # Deregister session before awaiting RPCs so Head's immediate WS close
+            # or workers returning to IDLE cannot trigger spurious NODE_FAULT broadcasts.
+            self._sessions.pop(session_id, None)
+            self._active_sessions.discard(session_id)
+            self._session_timeout_sec.pop(session_id, None)
+            self._session_meta.pop(session_id, None)
+            self._pending_recovery.pop(session_id, None)
+            self._recovering_sessions.discard(session_id)
+            self._faulted_session_nodes = {k for k in self._faulted_session_nodes if k[0] != session_id}
+
         async def send_one(st: PlannedStage) -> Dict[str, Any]:
             node = self._nodes.get(st.node_id)
             if not node:
@@ -526,10 +785,6 @@ class CoordinatorServer:
                 {"type": f"{action}_ACK", "request_id": req_id, "session_id": session_id, "ok": ok},
             )
         if action == "RESET_SESSION":
-            self._faulted_session_nodes = {k for k in self._faulted_session_nodes if k[0] != session_id}
-        if action == "UNLOAD_STAGE":
-            self._sessions.pop(session_id, None)
-            self._session_timeout_sec.pop(session_id, None)
             self._faulted_session_nodes = {k for k in self._faulted_session_nodes if k[0] != session_id}
 
 

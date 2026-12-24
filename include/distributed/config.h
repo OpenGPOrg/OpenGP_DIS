@@ -57,11 +57,22 @@ struct FaultDetectionConfig {
     int         poll_interval_ms       = 200;
 };
 
+struct PassiveCheckpointConfig {
+    bool        enabled           = false;
+    std::string daemon_url        = "http://127.0.0.1:7070";
+    int         checkpoint_tokens = 32;
+    int         rs_k              = 2;
+    int         rs_m              = 1;
+    int         http_timeout_ms   = 30000;
+    int         recovery_wait_ms  = 60000;
+};
+
 struct ExecutorConfig {
-    CoordinatorConfig    coordinator;
-    NodeConfig           node;
-    CommunicatorConfig   communicator;
-    FaultDetectionConfig fault_detection;
+    CoordinatorConfig       coordinator;
+    NodeConfig              node;
+    CommunicatorConfig      communicator;
+    FaultDetectionConfig    fault_detection;
+    PassiveCheckpointConfig passive_checkpoint;
 
     static bool load_from_file(const std::string & path, ExecutorConfig & out, std::string & err);
 };
