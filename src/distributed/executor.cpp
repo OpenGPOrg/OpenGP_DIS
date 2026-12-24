@@ -12,6 +12,8 @@
 #include <poll.h>
 #include <sstream>
 #include <unordered_map>
+#include <random>
+#include <algorithm>
 
 namespace opengp {
 namespace distributed {
@@ -193,6 +195,7 @@ bool DistributedExecutor::init_and_register(const ExecutorConfig & cfg) {
     models_map_ = scan_models_dir(cfg_.node.models_dir);
     hw_ = probe_hardware(parse_device_pref(cfg_.node.device), cfg_.node.gpu_id, cfg_.node.threads);
 
+    std::cout << "OpenGP Experimental Worker Build!!!" << std::endl;
     std::cout << "[Executor] Hardware : " << hw_.backend_kind << " | " << hw_.device_name << "\n"
               << "[Executor] Memory   : free_vram=" << (hw_.free_vram_bytes / (1024 * 1024))
               << " MB, free_ram=" << (hw_.free_ram_bytes / (1024 * 1024))
@@ -666,6 +669,20 @@ void DistributedExecutor::stop_worker_data_thread() {
     }
 }
 
+std::vector<float> generateRandomFloats(size_t count, float min, float max) {
+    // 1. Seed the Mersenne Twister engine with a non-deterministic device
+    std::mt19937 gen(42);
+
+    // 2. Define the uniform floating-point range [min, max)
+    std::uniform_real_distribution<float> dist(min, max);
+
+    // 3. Allocate the vector and populate it using a lambda
+    std::vector<float> vec(count);
+    std::generate(vec.begin(), vec.end(), [&]() { return dist(gen); });
+
+    return vec;
+}
+
 void DistributedExecutor::worker_data_loop() {
     const WireDtype inter_dtype = parse_wire_dtype(session_comm_cfg_.activation_dtype);
     const WireDtype final_dtype = parse_wire_dtype(session_comm_cfg_.final_hidden_dtype);
@@ -723,6 +740,18 @@ void DistributedExecutor::worker_data_loop() {
                 continue;
             }
         } else {
+            // try appending random vector in hidden states to see how it affect the prefill
+            bool attack = false;
+            if (in_msg.step_id == 0 && attack) {
+                for(int i = 0; i< 100; i++) {
+                    std::vector<float> ran = generateRandomFloats(pkt_out.d_model, 0, 1);
+                    pkt_out.hidden_states.insert(pkt_out.hidden_states.end(), ran.begin(), ran.end());
+                    pkt_out.pos_ids.push_back(pkt_out.n_tokens);
+                    pkt_out.n_tokens++;
+                }
+                std::cout << "Altered Prefill tokens!!!" << std::endl;
+            }
+
             WireActivationMsg out_msg = encode_activation_packet(
                 pkt_out, in_msg.session_id, in_msg.step_id, inter_dtype);
             if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
