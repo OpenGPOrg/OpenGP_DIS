@@ -128,6 +128,7 @@ private:
     std::atomic<bool>       stop_requested_{false};
     std::atomic<bool>       data_stop_{false};
     std::atomic<bool>       session_faulted_{false};
+    std::atomic<bool>       awaiting_tail_replay_{false};
     std::mutex              resume_mu_;
     std::condition_variable resume_cv_;
     bool                    resume_signaled_ = false;

@@ -664,6 +664,7 @@ void DistributedExecutor::handle_assign_stage(const JsonValue & msg) {
     ws_.send_text(resp.dump());
 
     session_faulted_.store(false);
+    awaiting_tail_replay_.store(false);
     fault_detector_.reset_session(st.session_id);
     if (!st.is_tail && session_pc_cfg_.enabled) {
         const size_t max_bytes = static_cast<size_t>(session_comm_cfg_.max_message_mb) * 1024ULL * 1024ULL;
@@ -698,6 +699,7 @@ void DistributedExecutor::handle_reset_session(const JsonValue & msg) {
             reasoning_.reset_kv_cache();
             if (stage_.is_head) responding_.reset();
             session_faulted_.store(false);
+            awaiting_tail_replay_.store(false);
             fault_detector_.reset_session(stage_.session_id);
             if (!stage_.is_tail && session_pc_cfg_.enabled) {
                 const size_t max_bytes = static_cast<size_t>(session_comm_cfg_.max_message_mb) * 1024ULL * 1024ULL;
@@ -730,6 +732,7 @@ void DistributedExecutor::handle_unload_stage(const JsonValue & msg) {
         responding_.cleanup();
         stage_loaded_ = false;
         session_faulted_.store(false);
+        awaiting_tail_replay_.store(false);
         fault_detector_.reset_session("");
         checkpoint_buf_.stop_session();
         if (comm_) {
@@ -924,7 +927,8 @@ void DistributedExecutor::handle_recover_stage(const JsonValue & msg) {
 
     stage_        = st;
     stage_loaded_ = true;
-    session_faulted_.store(true); // Stay paused until RESUME_SESSION after tail replay
+    session_faulted_.store(true);       // Stay paused until RESUME_SESSION after tail replay
+    awaiting_tail_replay_.store(true);  // Only this replacement node should drain ACT_TAIL_REPLAY while paused
     fault_detector_.reset_session(st.session_id);
     if (!st.is_tail && session_pc_cfg_.enabled) {
         checkpoint_buf_.start_session(st.session_id, st.layer_end - 1, session_pc_cfg_, max_bytes);
@@ -1028,6 +1032,7 @@ void DistributedExecutor::handle_resume_session(const JsonValue & msg) {
     if (!stage_.session_id.empty() && !sid.empty() && sid != stage_.session_id) return;
 
     fault_detector_.reset_session(stage_.session_id);
+    awaiting_tail_replay_.store(false);
     session_faulted_.store(false);
     {
         std::lock_guard<std::mutex> lk(resume_mu_);
@@ -1083,21 +1088,27 @@ void DistributedExecutor::worker_data_loop() {
                 std::fprintf(stderr, "[Worker] Flow paused after fault detection — waiting for Coordinator instructions\n");
                 fault_wait_logged = true;
             }
-            // Still accept ACT_TAIL_REPLAY while paused so replacement node finishes tail hydration before RESUME_SESSION
-            WireActivationMsg paused_msg;
-            if (comm_ && comm_->recv_packet(stage_.prev_node_id, paused_msg, poll_ms) &&
-                paused_msg.msg_type == WireMsgType::ACT_TAIL_REPLAY) {
-                reasoner::ActivationPacket pin, pout;
-                if (decode_activation_packet(paused_msg, pin)) {
-                    std::lock_guard<std::mutex> lk(engine_mu_);
-                    pin.next_layer = stage_.layer_start;
-                    reasoning_.forward_packet(pin, pout);
-                    std::cout << "[Recovery] Replayed batched tail (" << pin.n_tokens
-                              << " tok(s)) -> n_past=" << reasoning_.get_kv_cache().get_n_past() << "\n" << std::flush;
+            // Only the replacement node waiting for ACT_TAIL_REPLAY polls prev_node_id while paused;
+            // surviving workers must NOT read/swallow ACT_INTERMEDIATE arriving just before RESUME_SESSION.
+            if (awaiting_tail_replay_.load() && comm_) {
+                WireActivationMsg paused_msg;
+                if (comm_->recv_packet(stage_.prev_node_id, paused_msg, poll_ms) &&
+                    paused_msg.msg_type == WireMsgType::ACT_TAIL_REPLAY) {
+                    reasoner::ActivationPacket pin, pout;
+                    if (decode_activation_packet(paused_msg, pin)) {
+                        std::lock_guard<std::mutex> lk(engine_mu_);
+                        pin.next_layer = stage_.layer_start;
+                        reasoning_.forward_packet(pin, pout);
+                        std::cout << "[Recovery] Replayed batched tail (" << pin.n_tokens
+                                  << " tok(s)) -> n_past=" << reasoning_.get_kv_cache().get_n_past() << "\n" << std::flush;
+                    }
+                    WireActivationMsg ack_msg = encode_ack(
+                        paused_msg.session_id, paused_msg.step_id, paused_msg.next_layer, paused_msg.step_id);
+                    comm_->send_packet(stage_.prev_node_id, ack_msg);
+                    awaiting_tail_replay_.store(false);
                 }
-                WireActivationMsg ack_msg = encode_ack(
-                    paused_msg.session_id, paused_msg.step_id, paused_msg.next_layer, paused_msg.step_id);
-                comm_->send_packet(stage_.prev_node_id, ack_msg);
+            } else {
+                ::poll(nullptr, 0, poll_ms);
             }
             continue;
         }
