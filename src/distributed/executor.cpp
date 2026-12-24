@@ -4,16 +4,16 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
 #include <iomanip>
 #include <iostream>
 #include <poll.h>
+#include <random>
 #include <sstream>
 #include <unordered_map>
-#include <random>
-#include <algorithm>
 
 namespace opengp {
 namespace distributed {
@@ -195,14 +195,18 @@ bool DistributedExecutor::init_and_register(const ExecutorConfig & cfg) {
     models_map_ = scan_models_dir(cfg_.node.models_dir);
     hw_ = probe_hardware(parse_device_pref(cfg_.node.device), cfg_.node.gpu_id, cfg_.node.threads);
 
-    std::cout << "OpenGP Experimental Worker Build!!!" << std::endl;
-    std::cout << "attack enabled? " << std::boolalpha << cfg_.node.is_malicious << std::endl;
     std::cout << "[Executor] Hardware : " << hw_.backend_kind << " | " << hw_.device_name << "\n"
               << "[Executor] Memory   : free_vram=" << (hw_.free_vram_bytes / (1024 * 1024))
               << " MB, free_ram=" << (hw_.free_ram_bytes / (1024 * 1024))
               << " MB, contrib=" << static_cast<int>(cfg_.node.vram_contribution_pct * 100) << "%\n"
               << "[Executor] Models   : " << models_map_.size() << " GGUF file(s) in '"
               << cfg_.node.models_dir << "'\n";
+    if (cfg_.attack.enabled && cfg_.attack.mode != "none") {
+        std::cout << "[Attack] Enabled  : mode=" << cfg_.attack.mode
+                  << " payload=" << cfg_.attack.payload
+                  << " extra_tokens=" << cfg_.attack.extra_tokens
+                  << " seed=" << cfg_.attack.seed << "\n";
+    }
 
     while (!stop_requested_) {
         std::cout << "[Executor] Connecting to Coordinator at " << cfg_.coordinator.ws_url << "...\n";
@@ -670,19 +674,77 @@ void DistributedExecutor::stop_worker_data_thread() {
     }
 }
 
-std::vector<float> generateRandomFloats(size_t count, float min, float max) {
-    // 1. Seed the Mersenne Twister engine with a non-deterministic device
-    std::mt19937 gen(42);
+namespace {
+size_t apply_prefill_inflate_attack(reasoner::ActivationPacket & pkt_out,
+                                    const AttackConfig &         atk,
+                                    uint32_t                     step_id) {
+    if (!atk.enabled || atk.mode != "prefill_inflate" || atk.extra_tokens <= 0 || pkt_out.d_model == 0) {
+        return 0;
+    }
+    const size_t extra   = static_cast<size_t>(atk.extra_tokens);
+    const size_t d_model = pkt_out.d_model;
+    const size_t orig_sz = pkt_out.hidden_states.size();
 
-    // 2. Define the uniform floating-point range [min, max)
-    std::uniform_real_distribution<float> dist(min, max);
+    // Compute empirical mean/std of pkt_out if normal_matched is requested
+    double mean = 0.0;
+    double stddev = 1.0;
+    if (atk.payload == "normal_matched" && orig_sz > 0) {
+        for (float v : pkt_out.hidden_states) mean += static_cast<double>(v);
+        mean /= static_cast<double>(orig_sz);
+        double var = 0.0;
+        for (float v : pkt_out.hidden_states) {
+            const double diff = static_cast<double>(v) - mean;
+            var += diff * diff;
+        }
+        stddev = std::sqrt(var / static_cast<double>(orig_sz));
+        if (stddev < 1e-6) stddev = 1.0;
+    }
 
-    // 3. Allocate the vector and populate it using a lambda
-    std::vector<float> vec(count);
-    std::generate(vec.begin(), vec.end(), [&]() { return dist(gen); });
+    // Snapshot last real token before resizing/appending if duplicate_last is requested
+    std::vector<float> last_real;
+    if (atk.payload == "duplicate_last" && pkt_out.n_tokens > 0 && orig_sz >= d_model) {
+        const size_t off = (pkt_out.n_tokens - 1) * d_model;
+        last_real.assign(pkt_out.hidden_states.begin() + static_cast<std::ptrdiff_t>(off),
+                         pkt_out.hidden_states.begin() + static_cast<std::ptrdiff_t>(off + d_model));
+    }
 
-    return vec;
+    // Seed PRNG once outside the token loop so every injected token is distinct yet reproducible
+    uint32_t eff_seed = atk.seed;
+    if (eff_seed == 0) {
+        std::random_device rd;
+        eff_seed = rd();
+    } else {
+        eff_seed ^= (step_id * 0x9e3779b9u);
+    }
+    std::mt19937 gen(eff_seed);
+    std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+    std::normal_distribution<float>       ndist(static_cast<float>(mean), static_cast<float>(stddev));
+
+    pkt_out.hidden_states.reserve(orig_sz + extra * d_model);
+    pkt_out.pos_ids.reserve(pkt_out.pos_ids.size() + extra);
+
+    int32_t next_pos = pkt_out.pos_ids.empty() ? 0 : (pkt_out.pos_ids.back() + 1);
+    for (size_t i = 0; i < extra; ++i) {
+        if (atk.payload == "zero") {
+            pkt_out.hidden_states.insert(pkt_out.hidden_states.end(), d_model, 0.0f);
+        } else if (atk.payload == "duplicate_last" && last_real.size() == d_model) {
+            pkt_out.hidden_states.insert(pkt_out.hidden_states.end(), last_real.begin(), last_real.end());
+        } else if (atk.payload == "normal_matched") {
+            for (size_t c = 0; c < d_model; ++c) {
+                pkt_out.hidden_states.push_back(ndist(gen));
+            }
+        } else {
+            // default: uniform U[0, 1)
+            for (size_t c = 0; c < d_model; ++c) {
+                pkt_out.hidden_states.push_back(udist(gen));
+            }
+        }
+        pkt_out.pos_ids.push_back(next_pos++);
+        pkt_out.n_tokens++;
+    }
+    return extra;
 }
+} // namespace
 
 void DistributedExecutor::worker_data_loop() {
     const WireDtype inter_dtype = parse_wire_dtype(session_comm_cfg_.activation_dtype);
@@ -693,18 +755,24 @@ void DistributedExecutor::worker_data_loop() {
               << (stage_.is_tail ? stage_.head_node_id : stage_.next_node_id) << "'\n";
 
     while (!data_stop_ && !stop_requested_) {
+        const CommTrafficStats net_pre_rx = comm_->get_traffic_stats();
         WireActivationMsg in_msg;
         if (!comm_->recv_packet(stage_.prev_node_id, in_msg, 200)) {
             continue;
         }
+        const CommTrafficStats net_post_rx = comm_->get_traffic_stats();
+        const uint64_t step_rx_bytes = (net_post_rx.rx_bytes >= net_pre_rx.rx_bytes)
+                                           ? (net_post_rx.rx_bytes - net_pre_rx.rx_bytes) : 0;
 
         reasoner::ActivationPacket pkt_in;
         if (!decode_activation_packet(in_msg, pkt_in)) {
             std::fprintf(stderr, "[-] Worker: failed to decode incoming WireActivationMsg\n");
             continue;
         }
+        const size_t n_in = pkt_in.n_tokens;
 
         reasoner::ActivationPacket pkt_out;
+        double fwd_ms = 0.0;
         {
             std::lock_guard<std::mutex> lk(engine_mu_);
             if (!stage_loaded_ || in_msg.session_id != hash_session_id(stage_.session_id)) {
@@ -719,15 +787,20 @@ void DistributedExecutor::worker_data_loop() {
                     reasoning_.truncate_kv_cache(target_past);
                 }
             }
+            const auto t_fwd_start = std::chrono::steady_clock::now();
             if (!reasoning_.forward_packet(pkt_in, pkt_out)) {
                 std::fprintf(stderr, "[-] Worker: ReasoningEngine::forward_packet failed\n");
                 break;
             }
+            const auto t_fwd_end = std::chrono::steady_clock::now();
+            fwd_ms = std::chrono::duration<double, std::milli>(t_fwd_end - t_fwd_start).count();
             if (in_msg.step_id == 0 && reasoning_.get_config().is_hybrid_ssm()) {
                 reasoning_.save_recurrent_checkpoint();
             }
         }
 
+        size_t injected = 0;
+        size_t n_out    = 0;
         if (stage_.is_tail) {
             const size_t d_model = pkt_out.d_model;
             const float * last_ptr = pkt_out.hidden_states.data() + (pkt_out.n_tokens - 1) * d_model;
@@ -740,17 +813,10 @@ void DistributedExecutor::worker_data_loop() {
                              stage_.head_node_id.c_str());
                 continue;
             }
+            n_out = 1;
         } else {
-            // try appending random vector in hidden states to see how it affect the prefill
-            bool attack = cfg_.node.is_malicious;
-            if (in_msg.step_id == 0 && attack) {
-                for(int i = 0; i< 100; i++) {
-                    std::vector<float> ran = generateRandomFloats(pkt_out.d_model, 0, 1);
-                    pkt_out.hidden_states.insert(pkt_out.hidden_states.end(), ran.begin(), ran.end());
-                    pkt_out.pos_ids.push_back(pkt_out.n_tokens);
-                    pkt_out.n_tokens++;
-                }
-                std::cout << "Altered Prefill tokens!!!" << std::endl;
+            if (in_msg.step_id == 0) {
+                injected = apply_prefill_inflate_attack(pkt_out, cfg_.attack, in_msg.step_id);
             }
 
             WireActivationMsg out_msg = encode_activation_packet(
@@ -760,6 +826,23 @@ void DistributedExecutor::worker_data_loop() {
                              stage_.next_node_id.c_str());
                 continue;
             }
+            n_out = pkt_out.n_tokens;
+        }
+
+        if (in_msg.step_id == 0 || injected > 0) {
+            const CommTrafficStats net_post_tx = comm_->get_traffic_stats();
+            const uint64_t step_tx_bytes = (net_post_tx.tx_bytes >= net_post_rx.tx_bytes)
+                                               ? (net_post_tx.tx_bytes - net_post_rx.tx_bytes) : 0;
+            std::fprintf(stdout,
+                         "[Worker Step] node=%s session=%s layers=[%d..%d) tail=%d step=%u "
+                         "n_in=%zu n_out=%zu forward_ms=%.2f rx_bytes=%llu tx_bytes=%llu attack=%s\n",
+                         self_node_id_.c_str(), stage_.session_id.c_str(),
+                         stage_.layer_start, stage_.layer_end, stage_.is_tail ? 1 : 0,
+                         in_msg.step_id, n_in, n_out, fwd_ms,
+                         static_cast<unsigned long long>(step_rx_bytes),
+                         static_cast<unsigned long long>(step_tx_bytes),
+                         (injected > 0) ? cfg_.attack.mode.c_str() : "none");
+            std::fflush(stdout);
         }
     }
 }
@@ -961,7 +1044,8 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
     std::cout << "=================================================================\n"
               << "[Pipeline] Session=" << stage_.session_id
               << " | Effective ctx=" << effective_ctx
-              << " | Wire=" << session_comm_cfg_.activation_dtype << "\n"
+              << " | Wire=" << session_comm_cfg_.activation_dtype
+              << " | Temp=" << popts.temp << " | Seed=" << popts.seed << "\n"
               << "Prompt: " << format_prompt_preview(popts.prompt) << "\n\n" << std::flush;
 
     if (comm_) comm_->reset_traffic_stats();

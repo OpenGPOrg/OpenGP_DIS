@@ -5,7 +5,6 @@
   "node": {
     "models_dir": "./models",
     "device": "auto",
-    "vram_contribution_pct": 0.85,
-    "is_malicious": false
+    "vram_contribution_pct": 0.85
   }
 }

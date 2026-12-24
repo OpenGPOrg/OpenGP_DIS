@@ -10,13 +10,13 @@ namespace opengp {
 namespace responder {
 
 struct SamplerConfig {
-    float    temperature    = 0.0f;  // <= 0.0f selects greedy argmax
+    float    temperature    = 0.7f;  // <= 0.0f selects greedy argmax
     int      top_k          = 40;    // 0 = disabled
     float    top_p          = 0.90f; // >= 1.0f = disabled (Nucleus sampling)
     float    min_p          = 0.05f; // <= 0.0f = disabled
     float    repeat_penalty = 1.15f; // 1.0f = disabled
     size_t   repeat_last_n  = 256;   // Sliding window of recent tokens to penalize
-    uint32_t seed           = 42;     // 0 = random seed via std::random_device
+    uint32_t seed           = 0;     // 0 = random seed via std::random_device
 };
 
 class Sampler {

@@ -1,6 +1,7 @@
 #include "distributed/config.h"
 #include "server/mini_json.h"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 
@@ -20,6 +21,14 @@ int read_int(const JsonValue * obj, const char * key, int def) {
     if (!obj || !obj->is_object()) return def;
     const JsonValue * v = obj->find(key);
     return (v && v->is_number()) ? static_cast<int>(v->as_int(def)) : def;
+}
+
+uint32_t read_u32(const JsonValue * obj, const char * key, uint32_t def) {
+    if (!obj || !obj->is_object()) return def;
+    const JsonValue * v = obj->find(key);
+    if (!v || !v->is_number()) return def;
+    int64_t raw = v->as_int(static_cast<int64_t>(def));
+    return (raw >= 0) ? static_cast<uint32_t>(raw) : def;
 }
 
 double read_double(const JsonValue * obj, const char * key, double def) {
@@ -82,7 +91,6 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
             read_double(n, "vram_contribution_pct", out.node.vram_contribution_pct));
         out.node.kv_precision          = read_str(n, "kv_precision", out.node.kv_precision);
         out.node.lm_head_device        = read_str(n, "lm_head_device", out.node.lm_head_device);
-        out.node.is_malicious          = read_bool(n, "is_malicious", out.node.is_malicious);
     }
 
     if (const JsonValue * cm = root.find("communicator")) {
@@ -117,6 +125,14 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
             out.communicator.libp2p.force_dcutr =
                 read_bool(lp, "force_dcutr", out.communicator.libp2p.force_dcutr);
         }
+    }
+
+    if (const JsonValue * atk = root.find("attack")) {
+        out.attack.enabled      = read_bool(atk, "enabled", out.attack.enabled);
+        out.attack.mode         = read_str(atk, "mode", out.attack.mode);
+        out.attack.payload      = read_str(atk, "payload", out.attack.payload);
+        out.attack.extra_tokens = std::max(0, read_int(atk, "extra_tokens", out.attack.extra_tokens));
+        out.attack.seed         = read_u32(atk, "seed", out.attack.seed);
     }
 
     return true;

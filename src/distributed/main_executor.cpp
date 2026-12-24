@@ -1,6 +1,7 @@
 #include "distributed/config.h"
 #include "distributed/executor.h"
 
+#include <algorithm>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
@@ -44,7 +45,12 @@ void print_usage(const char * prog) {
               << "Server Options (--role server):\n"
               << "  --host <ip>              HTTP bind IP (default: 0.0.0.0)\n"
               << "  --port <N>               HTTP listen port (default: 8080)\n"
-              << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n";
+              << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n\n"
+              << "Experimental Attack Options (--role worker):\n"
+              << "  --attack-mode <mode>     none | prefill_inflate (default: none)\n"
+              << "  --attack-extra-tokens <N> Extra synthetic tokens appended on prefill (default: 0)\n"
+              << "  --attack-payload <type>  uniform | normal_matched | zero | duplicate_last (default: uniform)\n"
+              << "  --attack-seed <N>        PRNG seed for synthetic payloads (0 = random_device, default: 42)\n";
 }
 } // namespace
 
@@ -100,6 +106,17 @@ int main(int argc, char ** argv) {
         else if (arg == "--host")           { popts.http_host = need("--host"); }
         else if (arg == "--port")           { popts.http_port = std::atoi(need("--port").c_str()); }
         else if (arg == "--no-think")       { popts.enable_thinking = false; }
+        else if (arg == "--attack-mode") {
+            cfg.attack.mode    = need("--attack-mode");
+            cfg.attack.enabled = (!cfg.attack.mode.empty() && cfg.attack.mode != "none");
+        }
+        else if (arg == "--attack-extra-tokens") {
+            cfg.attack.extra_tokens = std::max(0, std::atoi(need("--attack-extra-tokens").c_str()));
+        }
+        else if (arg == "--attack-payload") { cfg.attack.payload = need("--attack-payload"); }
+        else if (arg == "--attack-seed") {
+            cfg.attack.seed = static_cast<uint32_t>(std::strtoul(need("--attack-seed").c_str(), nullptr, 10));
+        }
         else {
             std::cerr << "[-] Unknown argument: " << arg << "\n";
             return 1;

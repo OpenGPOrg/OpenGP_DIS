@@ -21,7 +21,6 @@ struct NodeConfig {
     float       vram_contribution_pct = 0.85f;
     std::string kv_precision          = "f16";   // f16 | f32 | q8_0 | q4_0
     std::string lm_head_device        = "auto";  // auto | gpu | cpu
-    bool        is_malicious          = false;
 };
 
 struct Libp2pConfig {
@@ -50,10 +49,19 @@ struct CommunicatorConfig {
     Libp2pConfig libp2p;
 };
 
+struct AttackConfig {
+    bool        enabled      = false;
+    std::string mode         = "none";    // none | prefill_inflate
+    std::string payload      = "uniform"; // uniform | normal_matched | zero | duplicate_last
+    int         extra_tokens = 0;         // Extra synthetic tokens appended during prefill_inflate
+    uint32_t    seed         = 42;        // PRNG seed for synthetic payloads (0 = random_device)
+};
+
 struct ExecutorConfig {
     CoordinatorConfig  coordinator;
     NodeConfig         node;
     CommunicatorConfig communicator;
+    AttackConfig       attack;
 
     static bool load_from_file(const std::string & path, ExecutorConfig & out, std::string & err);
 };
