@@ -1,14 +1,12 @@
 #include "distributed/tcp_communicator.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
-#include <netdb.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <poll.h>
 #include <set>
 #include <sys/socket.h>
@@ -20,7 +18,6 @@ namespace distributed {
 
 namespace {
 
-constexpr uint32_t kHelloMagic   = 0x4850474FU; // "OGPH" little-endian
 constexpr uint32_t kFrameMagic   = 0x4150474FU; // "OGPA" little-endian
 constexpr uint8_t  kFrameVersion = 1;
 
@@ -32,145 +29,10 @@ bool parse_host_port(const std::string & endpoint, std::string & host, int & por
     return port > 0 && port <= 65535;
 }
 
-bool send_iov_all(int fd, struct iovec * iov, int iovcnt) {
-    int idx = 0;
-    while (idx < iovcnt) {
-        if (iov[idx].iov_len == 0) {
-            ++idx;
-            continue;
-        }
-        ssize_t n = ::writev(fd, iov + idx, iovcnt - idx);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return false;
-        size_t rem = static_cast<size_t>(n);
-        while (idx < iovcnt && rem > 0) {
-            if (rem >= iov[idx].iov_len) {
-                rem -= iov[idx].iov_len;
-                iov[idx].iov_len = 0;
-                ++idx;
-            } else {
-                iov[idx].iov_base = static_cast<uint8_t *>(iov[idx].iov_base) + rem;
-                iov[idx].iov_len -= rem;
-                rem = 0;
-            }
-        }
-    }
-    return true;
-}
-
-void arm_quickack(int fd) {
-#ifdef TCP_QUICKACK
-    int one = 1;
-    ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
-#else
-    (void)fd;
-#endif
-}
-
-// Returns: 1 = all len bytes read, 0 = clean timeout with got==0, -1 = EOF/error/mid-frame timeout
-int recv_all(int fd, void * data, size_t len, int timeout_ms) {
-    uint8_t * p = static_cast<uint8_t *>(data);
-    size_t got = 0;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (got < len) {
-        if (timeout_ms >= 0) {
-            auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return (got == 0) ? 0 : -1;
-            int rem_ms = static_cast<int>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-            struct pollfd pfd { fd, POLLIN, 0 };
-            int pr = ::poll(&pfd, 1, rem_ms);
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                return -1;
-            }
-            if (pr == 0) return (got == 0) ? 0 : -1;
-        }
-        ssize_t n = ::recv(fd, p + got, len - got, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        got += static_cast<size_t>(n);
-    }
-    return 1;
-}
-
-void write_u16(uint8_t * dst, uint16_t v) { std::memcpy(dst, &v, 2); }
 void write_u32(uint8_t * dst, uint32_t v) { std::memcpy(dst, &v, 4); }
 void write_u64(uint8_t * dst, uint64_t v) { std::memcpy(dst, &v, 8); }
-
-uint16_t read_u16(const uint8_t * src) { uint16_t v; std::memcpy(&v, src, 2); return v; }
 uint32_t read_u32(const uint8_t * src) { uint32_t v; std::memcpy(&v, src, 4); return v; }
 uint64_t read_u64(const uint8_t * src) { uint64_t v; std::memcpy(&v, src, 8); return v; }
-
-void configure_socket(int fd, bool nodelay) {
-    if (nodelay) {
-        int one = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    }
-    arm_quickack(fd);
-    int buf_sz = 1024 * 1024; // Request 1 MiB buffers for smooth prefill bursts
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
-}
-
-bool connect_with_timeout(int fd, const struct sockaddr * addr, socklen_t addrlen, int timeout_ms) {
-    if (timeout_ms <= 0) {
-        return ::connect(fd, addr, addrlen) == 0;
-    }
-    int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        return ::connect(fd, addr, addrlen) == 0;
-    }
-
-    int rc = ::connect(fd, addr, addrlen);
-    bool ok = false;
-    if (rc == 0) {
-        ok = true;
-    } else if (errno == EINPROGRESS) {
-        struct pollfd pfd { fd, POLLOUT, 0 };
-        int pr = ::poll(&pfd, 1, timeout_ms);
-        if (pr > 0) {
-            int so_err = 0;
-            socklen_t len = sizeof(so_err);
-            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0) {
-                ok = true;
-            }
-        }
-    }
-    ::fcntl(fd, F_SETFL, flags);
-    return ok;
-}
-
-bool send_peer_hello(int fd, const std::string & self_node_id) {
-    if (self_node_id.size() > 1024) return false;
-    uint8_t hdr[6];
-    write_u32(hdr + 0, kHelloMagic);
-    write_u16(hdr + 4, static_cast<uint16_t>(self_node_id.size()));
-    struct iovec iov[2];
-    int iovcnt = 1;
-    iov[0] = { hdr, sizeof(hdr) };
-    if (!self_node_id.empty()) {
-        iov[1] = { const_cast<char *>(self_node_id.data()), self_node_id.size() };
-        iovcnt = 2;
-    }
-    return send_iov_all(fd, iov, iovcnt);
-}
-
-bool recv_peer_hello(int fd, std::string & peer_id, int timeout_ms) {
-    uint8_t hdr[6];
-    if (recv_all(fd, hdr, sizeof(hdr), timeout_ms) != 1) return false;
-    if (read_u32(hdr + 0) != kHelloMagic) return false;
-    uint16_t id_len = read_u16(hdr + 4);
-    if (id_len == 0 || id_len > 1024) return false;
-    peer_id.resize(id_len);
-    return recv_all(fd, &peer_id[0], id_len, timeout_ms) == 1;
-}
 
 } // namespace
 
@@ -226,63 +88,152 @@ bool Ipv4TcpCommunicator::ensure_listener() {
 }
 
 void Ipv4TcpCommunicator::update_peer_directory(const std::unordered_map<std::string, std::string> & id_to_endpoint) {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (const auto & kv : id_to_endpoint) {
-        auto prev = peer_directory_.find(kv.first);
-        if (prev != peer_directory_.end() && prev->second != kv.second) {
-            // Peer moved/restarted (e.g. during UPDATE_NEIGHBORS recovery) — drop stale cached sockets
-            auto out_it = outbound_fds_.find(kv.first);
-            if (out_it != outbound_fds_.end()) {
-                if (out_it->second >= 0) ::close(out_it->second);
-                outbound_fds_.erase(out_it);
+    std::vector<std::shared_ptr<TcpPeerConnection>> stale;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto & kv : id_to_endpoint) {
+            auto prev = peer_directory_.find(kv.first);
+            if (prev != peer_directory_.end() && prev->second != kv.second) {
+                auto it = peers_.find(kv.first);
+                if (it != peers_.end()) {
+                    stale.push_back(std::move(it->second));
+                    peers_.erase(it);
+                }
             }
-            auto in_it = inbound_fds_.find(kv.first);
-            if (in_it != inbound_fds_.end()) {
-                if (in_it->second >= 0) ::close(in_it->second);
-                inbound_fds_.erase(in_it);
-            }
+            peer_directory_[kv.first] = kv.second;
         }
-        peer_directory_[kv.first] = kv.second;
+    }
+    for (auto & c : stale) {
+        if (c) c->shutdown();
+    }
+}
+
+std::shared_ptr<TcpPeerConnection> Ipv4TcpCommunicator::find_peer_conn(const std::string & peer_node_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = peers_.find(peer_node_id);
+    if (it != peers_.end() && it->second && !it->second->is_closed()) {
+        return it->second;
+    }
+    return nullptr;
+}
+
+void Ipv4TcpCommunicator::drop_peer_conn(const std::string & peer_node_id,
+                                         const std::shared_ptr<TcpPeerConnection> & expected) {
+    std::shared_ptr<TcpPeerConnection> to_shutdown;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = peers_.find(peer_node_id);
+        if (it != peers_.end() && it->second == expected) {
+            to_shutdown = std::move(it->second);
+            peers_.erase(it);
+        }
+    }
+    if (to_shutdown) {
+        to_shutdown->shutdown();
+    }
+}
+
+void Ipv4TcpCommunicator::drain_pending_accepts() {
+    if (listen_fd_ < 0) return;
+    std::unique_lock<std::mutex> acc_lk(accept_mu_, std::try_to_lock);
+    if (!acc_lk.owns_lock()) return;
+
+    while (true) {
+        struct pollfd pfd { listen_fd_, POLLIN, 0 };
+        int pr = ::poll(&pfd, 1, 0);
+        if (pr <= 0) break;
+
+        int client_fd = ::accept(listen_fd_, nullptr, nullptr);
+        if (client_fd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        auto conn = std::make_shared<TcpPeerConnection>(client_fd, cfg_.tcp_nodelay);
+        std::string peer_id;
+        if (!conn->recv_peer_hello(peer_id, 2000)) {
+            conn->shutdown();
+            continue;
+        }
+
+        std::shared_ptr<TcpPeerConnection> old_conn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = peers_.find(peer_id);
+            if (it != peers_.end()) {
+                old_conn = std::move(it->second);
+            }
+            peers_[peer_id] = std::move(conn);
+        }
+        if (old_conn) {
+            old_conn->shutdown();
+        }
     }
 }
 
 bool Ipv4TcpCommunicator::prepare_links(const std::string & prev_node_id,
                                         const std::string & next_node_id,
                                         const std::string & head_node_id) {
-    (void) prev_node_id;
     if (!ensure_listener()) {
         return false;
     }
-    // Pre-connect outbound links during ASSIGN_STAGE / UPDATE_NEIGHBORS so Prefill
-    // never pays cold TCP handshake + hello latency. Non-fatal on transient race.
-    std::set<std::string> targets;
-    if (!next_node_id.empty() && next_node_id != self_node_id_) {
-        targets.insert(next_node_id);
+
+    // Collect unique neighbors that need a full-duplex link.
+    // Deterministic tie-breaker: the smaller node_id dials outbound while the larger node_id
+    // accepts inbound, creating exactly ONE full-duplex TCP connection per peer pair.
+    std::set<std::string> dial_targets;
+    std::set<std::string> accept_targets;
+    for (const auto & peer : { prev_node_id, next_node_id, head_node_id }) {
+        if (peer.empty() || peer == self_node_id_) continue;
+        if (self_node_id_ < peer) {
+            dial_targets.insert(peer);
+        } else {
+            accept_targets.insert(peer);
+        }
     }
-    if (!head_node_id.empty() && head_node_id != self_node_id_) {
-        targets.insert(head_node_id);
-    }
-    for (const std::string & peer : targets) {
-        if (get_or_connect_outbound(peer) < 0) {
-            std::fprintf(stderr, "[!] Ipv4TcpCommunicator: pre-connect to '%s' deferred (will retry on send)\n",
+
+    const int preconnect_tmo = std::min(std::max(1000, cfg_.connect_timeout_ms), 3000);
+    for (const std::string & peer : dial_targets) {
+        if (!get_or_connect_peer(peer, preconnect_tmo)) {
+            std::fprintf(stderr, "[!] Ipv4TcpCommunicator: pre-connect to '%s' deferred (will retry on send/accept)\n",
                          peer.c_str());
+        }
+    }
+
+    if (!accept_targets.empty()) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(preconnect_tmo);
+        for (const std::string & peer : accept_targets) {
+            if (find_peer_conn(peer)) continue;
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (rem_ms > 0) {
+                (void)accept_until_peer(peer, rem_ms);
+            }
         }
     }
     return true;
 }
 
-int Ipv4TcpCommunicator::get_or_connect_outbound(const std::string & peer_node_id) {
+std::shared_ptr<TcpPeerConnection> Ipv4TcpCommunicator::get_or_connect_peer(const std::string & peer_node_id,
+                                                                            int                 timeout_override_ms) {
+    // Check existing full-duplex connection first, and harvest any peer that already dialed us.
+    if (auto existing = find_peer_conn(peer_node_id)) {
+        return existing;
+    }
+    drain_pending_accepts();
+    if (auto accepted = find_peer_conn(peer_node_id)) {
+        return accepted;
+    }
+
     std::string endpoint;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        auto it_fd = outbound_fds_.find(peer_node_id);
-        if (it_fd != outbound_fds_.end() && it_fd->second >= 0) {
-            return it_fd->second;
-        }
         auto it_ep = peer_directory_.find(peer_node_id);
         if (it_ep == peer_directory_.end()) {
             std::fprintf(stderr, "[-] Ipv4TcpCommunicator: unknown peer node_id '%s'\n", peer_node_id.c_str());
-            return -1;
+            return nullptr;
         }
         endpoint = it_ep->second;
     }
@@ -291,55 +242,44 @@ int Ipv4TcpCommunicator::get_or_connect_outbound(const std::string & peer_node_i
     int port = 0;
     if (!parse_host_port(endpoint, host, port)) {
         std::fprintf(stderr, "[-] Ipv4TcpCommunicator: malformed endpoint '%s'\n", endpoint.c_str());
-        return -1;
+        return nullptr;
     }
 
-    struct addrinfo hints {};
-    hints.ai_family   = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo * res = nullptr;
-    std::string port_str = std::to_string(port);
-    int gai = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
-    if (gai != 0 || !res) {
-        std::fprintf(stderr, "[-] Ipv4TcpCommunicator: getaddrinfo(%s) failed: %s\n",
-                     endpoint.c_str(), gai_strerror(gai));
-        return -1;
-    }
-
-    int fd = -1;
-    // Retry briefly in case peer listener is still binding right around STAGE_READY
-    const int max_tries  = 10;
-    const int per_try_ms = std::max(500, cfg_.connect_timeout_ms / 2);
-    for (int attempt = 0; attempt < max_tries; ++attempt) {
-        fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-        if (fd >= 0 && connect_with_timeout(fd, res->ai_addr, res->ai_addrlen, per_try_ms)) {
-            break;
-        }
-        if (fd >= 0) {
-            ::close(fd);
-            fd = -1;
-        }
-        if (attempt + 1 < max_tries) {
-            ::poll(nullptr, 0, 50);
-        }
-    }
-    ::freeaddrinfo(res);
-
+    const int dial_tmo = (timeout_override_ms > 0) ? timeout_override_ms : std::max(1000, cfg_.connect_timeout_ms);
+    int fd = TcpPeerConnection::dial_endpoint(host, port, dial_tmo);
     if (fd < 0) {
         std::fprintf(stderr, "[-] Ipv4TcpCommunicator: connect(%s -> %s) failed: %s\n",
                      peer_node_id.c_str(), endpoint.c_str(), std::strerror(errno));
-        return -1;
+        return nullptr;
     }
 
-    configure_socket(fd, cfg_.tcp_nodelay);
-    if (!send_peer_hello(fd, self_node_id_)) {
-        ::close(fd);
-        return -1;
+    auto conn = std::make_shared<TcpPeerConnection>(fd, cfg_.tcp_nodelay);
+    if (!conn->send_peer_hello(self_node_id_)) {
+        conn->shutdown();
+        return nullptr;
     }
 
-    std::lock_guard<std::mutex> lk(mu_);
-    outbound_fds_[peer_node_id] = fd;
-    return fd;
+    std::shared_ptr<TcpPeerConnection> old_conn;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = peers_.find(peer_node_id);
+        if (it != peers_.end() && it->second && !it->second->is_closed()) {
+            // Peer connected concurrently while we were dialing; keep the accepted link if peer < self
+            if (peer_node_id < self_node_id_) {
+                old_conn = conn;
+                conn     = it->second;
+            } else {
+                old_conn        = std::move(it->second);
+                peers_[peer_node_id] = conn;
+            }
+        } else {
+            peers_[peer_node_id] = conn;
+        }
+    }
+    if (old_conn) {
+        old_conn->shutdown();
+    }
+    return conn;
 }
 
 bool Ipv4TcpCommunicator::send_packet(const std::string & peer_node_id, const WireActivationMsg & msg) {
@@ -365,11 +305,9 @@ bool Ipv4TcpCommunicator::send_packet(const std::string & peer_node_id, const Wi
     write_u32(hdr + 36, static_cast<uint32_t>(msg.payload.size()));
 
     for (int retry = 0; retry < 2; ++retry) {
-        int fd = get_or_connect_outbound(peer_node_id);
-        if (fd < 0) return false;
+        auto conn = get_or_connect_peer(peer_node_id);
+        if (!conn) return false;
 
-        // Single-syscall coalesced writev() prevents tiny header segments under TCP_NODELAY
-        // and avoids Delayed ACK stalls (important for both activations and 44B ACT_ACK frames).
         struct iovec iov[3];
         int iovcnt = 0;
         iov[iovcnt++] = { hdr, sizeof(hdr) };
@@ -386,7 +324,7 @@ bool Ipv4TcpCommunicator::send_packet(const std::string & peer_node_id, const Wi
             };
         }
 
-        if (send_iov_all(fd, iov, iovcnt)) {
+        if (conn->send_iov(iov, iovcnt)) {
             const uint64_t total_frame =
                 sizeof(hdr) + msg.pos_ids.size() * sizeof(int32_t) + msg.payload.size();
             tx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);
@@ -394,64 +332,71 @@ bool Ipv4TcpCommunicator::send_packet(const std::string & peer_node_id, const Wi
             return true;
         }
 
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = outbound_fds_.find(peer_node_id);
-        if (it != outbound_fds_.end() && it->second == fd) {
-            ::close(fd);
-            outbound_fds_.erase(it);
-        }
+        drop_peer_conn(peer_node_id, conn);
     }
     return false;
 }
 
-int Ipv4TcpCommunicator::accept_until_peer(const std::string & expected_peer_id, int timeout_ms) {
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+std::shared_ptr<TcpPeerConnection> Ipv4TcpCommunicator::accept_until_peer(const std::string & expected_peer_id,
+                                                                          int                 timeout_ms) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
     while (true) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = inbound_fds_.find(expected_peer_id);
-            if (it != inbound_fds_.end() && it->second >= 0) {
-                return it->second;
-            }
+        if (auto existing = find_peer_conn(expected_peer_id)) {
+            return existing;
         }
-        if (listen_fd_ < 0) return -1;
+        if (listen_fd_ < 0) return nullptr;
 
-        int wait_ms = -1;
+        int wait_ms = 50;
         if (timeout_ms >= 0) {
             auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return -1;
-            wait_ms = static_cast<int>(
+            if (now >= deadline) return find_peer_conn(expected_peer_id);
+            int rem_ms = static_cast<int>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            wait_ms = std::min(rem_ms, 50); // Wake briefly to detect connections dialed concurrently
         }
+
+        std::unique_lock<std::mutex> acc_lk(accept_mu_);
+        if (auto existing = find_peer_conn(expected_peer_id)) {
+            return existing;
+        }
+
         struct pollfd pfd { listen_fd_, POLLIN, 0 };
         int pr = ::poll(&pfd, 1, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
-            return -1;
+            return nullptr;
         }
-        if (pr == 0) return -1;
+        if (pr == 0) {
+            continue;
+        }
 
         int client_fd = ::accept(listen_fd_, nullptr, nullptr);
         if (client_fd < 0) {
             if (errno == EINTR) continue;
-            return -1;
+            return nullptr;
         }
-        configure_socket(client_fd, cfg_.tcp_nodelay);
 
+        auto conn = std::make_shared<TcpPeerConnection>(client_fd, cfg_.tcp_nodelay);
         std::string peer_id;
-        if (!recv_peer_hello(client_fd, peer_id, 5000)) {
-            ::close(client_fd);
+        if (!conn->recv_peer_hello(peer_id, 5000)) {
+            conn->shutdown();
             continue;
         }
 
-        std::lock_guard<std::mutex> lk(mu_);
-        auto prev = inbound_fds_.find(peer_id);
-        if (prev != inbound_fds_.end() && prev->second >= 0) {
-            ::close(prev->second);
+        std::shared_ptr<TcpPeerConnection> old_conn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = peers_.find(peer_id);
+            if (it != peers_.end()) {
+                old_conn = std::move(it->second);
+            }
+            peers_[peer_id] = conn;
         }
-        inbound_fds_[peer_id] = client_fd;
+        if (old_conn) {
+            old_conn->shutdown();
+        }
         if (peer_id == expected_peer_id) {
-            return client_fd;
+            return conn;
         }
     }
 }
@@ -460,29 +405,25 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
                                       WireActivationMsg & out_msg,
                                       int                 timeout_ms) {
     const int eff_timeout = (timeout_ms >= 0) ? timeout_ms : cfg_.io_timeout_ms;
-    int fd = accept_until_peer(expected_peer_id, eff_timeout);
-    if (fd < 0) return false;
+    auto conn = accept_until_peer(expected_peer_id, eff_timeout);
+    if (!conn) return false;
+
+    auto recv_lk = conn->lock_recv();
 
     uint8_t hdr[40];
-    int hdr_rc = recv_all(fd, hdr, sizeof(hdr), eff_timeout);
+    int hdr_rc = conn->read_exact_locked(hdr, sizeof(hdr), eff_timeout);
     if (hdr_rc == 0) {
-        return false; // Clean poll timeout — keep live peer socket open!
+        return false; // Clean poll timeout — keep live full-duplex peer socket open!
     }
-    auto drop_inbound = [&]() {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = inbound_fds_.find(expected_peer_id);
-        if (it != inbound_fds_.end() && it->second == fd) {
-            ::close(fd);
-            inbound_fds_.erase(it);
-        }
-    };
     if (hdr_rc < 0) {
-        drop_inbound();
+        recv_lk.unlock();
+        drop_peer_conn(expected_peer_id, conn);
         return false;
     }
 
     if (read_u32(hdr + 0) != kFrameMagic || hdr[4] != kFrameVersion) {
-        drop_inbound();
+        recv_lk.unlock();
+        drop_peer_conn(expected_peer_id, conn);
         return false;
     }
 
@@ -499,23 +440,30 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
 
     const size_t max_bytes = static_cast<size_t>(cfg_.max_message_mb) * 1024ULL * 1024ULL;
     if (payload_bytes > max_bytes || n_pos > 1048576) {
-        drop_inbound();
+        recv_lk.unlock();
+        drop_peer_conn(expected_peer_id, conn);
         return false;
     }
 
     const int body_timeout = (cfg_.io_timeout_ms > 0) ? cfg_.io_timeout_ms : 120000;
     out_msg.pos_ids.resize(n_pos);
-    if (n_pos > 0 && recv_all(fd, out_msg.pos_ids.data(), n_pos * sizeof(int32_t), body_timeout) != 1) {
-        drop_inbound();
+    if (n_pos > 0 &&
+        conn->read_exact_locked(reinterpret_cast<uint8_t *>(out_msg.pos_ids.data()),
+                                n_pos * sizeof(int32_t), body_timeout) != 1) {
+        recv_lk.unlock();
+        drop_peer_conn(expected_peer_id, conn);
         return false;
     }
 
     out_msg.payload.resize(payload_bytes);
-    if (payload_bytes > 0 && recv_all(fd, out_msg.payload.data(), payload_bytes, body_timeout) != 1) {
-        drop_inbound();
+    if (payload_bytes > 0 &&
+        conn->read_exact_locked(out_msg.payload.data(), payload_bytes, body_timeout) != 1) {
+        recv_lk.unlock();
+        drop_peer_conn(expected_peer_id, conn);
         return false;
     }
-    arm_quickack(fd);
+
+    conn->arm_quickack();
     const uint64_t total_frame =
         40ULL + static_cast<uint64_t>(n_pos) * sizeof(int32_t) + static_cast<uint64_t>(payload_bytes);
     rx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);
@@ -540,15 +488,18 @@ void Ipv4TcpCommunicator::reset_traffic_stats() {
 }
 
 void Ipv4TcpCommunicator::reset_links() {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (auto & kv : outbound_fds_) {
-        if (kv.second >= 0) ::close(kv.second);
+    std::vector<std::shared_ptr<TcpPeerConnection>> conns;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        conns.reserve(peers_.size());
+        for (auto & kv : peers_) {
+            if (kv.second) conns.push_back(std::move(kv.second));
+        }
+        peers_.clear();
     }
-    for (auto & kv : inbound_fds_) {
-        if (kv.second >= 0) ::close(kv.second);
+    for (auto & c : conns) {
+        c->shutdown();
     }
-    outbound_fds_.clear();
-    inbound_fds_.clear();
 }
 
 void Ipv4TcpCommunicator::close_all() {

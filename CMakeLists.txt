@@ -101,6 +101,7 @@ set(OPENGP_DISTRIBUTED_SOURCES
     src/distributed/config.cpp
     src/distributed/system_probe.cpp
     src/distributed/communicator.cpp
+    src/distributed/tcp_connection.cpp
     src/distributed/tcp_communicator.cpp
     src/distributed/fault_detector.cpp
     src/distributed/passive_checkpoint.cpp
