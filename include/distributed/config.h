@@ -38,7 +38,7 @@ struct Libp2pConfig {
 struct CommunicatorConfig {
     std::string  transport          = "ipv4_tcp"; // ipv4_tcp | libp2p
     std::string  activation_dtype   = "fp16";     // fp16 | fp32
-    std::string  final_hidden_dtype = "fp32";     // fp32 | fp16
+    std::string  final_hidden_dtype = "fp16";     // fp16 | fp32
     std::string  listen_host        = "0.0.0.0";
     int          listen_port        = 9001;
     std::string  advertise_host     = "127.0.0.1";

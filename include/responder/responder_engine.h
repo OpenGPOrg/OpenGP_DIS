@@ -31,6 +31,13 @@ public:
                     const perception::PerceptionPipeline & perception,
                     const RespondingOptions &              options = RespondingOptions{});
 
+    // Partial init for distributed Tail offload: LmHead + Sampler only (no detokenizer needed)
+    bool initialize_lm_head_only(const std::string &       gguf_filepath,
+                                 const RespondingOptions & options = RespondingOptions{});
+
+    // Partial init for distributed Head when Tail owns LmHead: Detokenizer + EOT stop IDs only
+    bool initialize_detokenizer_only(const perception::PerceptionPipeline & perception);
+
     // Project hidden_vec [d_model] to logits, apply Sampler, and return chosen Token ID
     int32_t sample_next(const float * hidden_vec, const std::vector<int32_t> & recent_tokens);
 

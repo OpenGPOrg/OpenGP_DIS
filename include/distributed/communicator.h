@@ -14,11 +14,16 @@ namespace opengp {
 namespace distributed {
 
 enum class WireMsgType : uint8_t {
-    ACT_INTERMEDIATE = 1, // Layer boundary ActivationPacket -> next peer during prefil it may send multi token packet along with pos
-    ACT_FINAL_HIDDEN = 2, // Tail -> Head [1 x d_model] last-token hidden state it is became a special type since it only sends 1 token size packet without pos
-    ACT_ACK          = 3, // Pre-compute receiver -> sender liveness ACK (4-byte packet_id in payload, 44B total on wire)
-    ACT_TAIL_REPLAY  = 4  // Recovery: upstream prev_node -> replacement node unflushed tail (hydrate KV only, do not forward)
+    ACT_INTERMEDIATE  = 1, // Layer boundary ActivationPacket -> next peer during prefil it may send multi token packet along with pos
+    ACT_FINAL_HIDDEN  = 2, // Tail -> Head [1 x d_model] last-token hidden state it is became a special type since it only sends 1 token size packet without pos
+    ACT_ACK           = 3, // Pre-compute receiver -> sender liveness ACK (4-byte packet_id in payload, 44B total on wire)
+    ACT_TAIL_REPLAY   = 4, // Recovery: upstream prev_node -> replacement node unflushed tail (hydrate KV only, do not forward)
+    ACT_SAMPLED_TOKEN = 5  // Tail -> Head 4-byte sampled int32 token ID (when lm_head + sampler run on Tail)
 };
+
+inline bool is_final_response_msg(WireMsgType t) {
+    return t == WireMsgType::ACT_FINAL_HIDDEN || t == WireMsgType::ACT_SAMPLED_TOKEN;
+}
 
 enum class WireDtype : uint8_t { // it need to be selected via configuraion
     FP32 = 0,
@@ -69,6 +74,15 @@ WireActivationMsg encode_ack(uint64_t session_id,
 
 bool decode_ack(const WireActivationMsg & msg,
                 uint32_t &                out_packet_id);
+
+// Tiny 44-byte offloaded sampled token response (4-byte little-endian int32 token_id in payload)
+WireActivationMsg encode_sampled_token(int32_t  token_id,
+                                       uint64_t session_id,
+                                       uint32_t step_id,
+                                       uint32_t next_layer);
+
+bool decode_sampled_token(const WireActivationMsg & msg,
+                          int32_t &                 out_token_id);
 
 // Pure buffer framing helpers shared across datagram/stream transports (OGPA v1)
 bool serialize_wire_msg(const WireActivationMsg & msg,

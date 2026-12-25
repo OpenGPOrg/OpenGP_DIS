@@ -5,11 +5,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <set>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace opengp {
@@ -29,19 +32,42 @@ bool parse_host_port(const std::string & endpoint, std::string & host, int & por
     return port > 0 && port <= 65535;
 }
 
-bool send_all(int fd, const void * data, size_t len) {
-    const uint8_t * p = static_cast<const uint8_t *>(data);
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+bool send_iov_all(int fd, struct iovec * iov, int iovcnt) {
+    int idx = 0;
+    while (idx < iovcnt) {
+        if (iov[idx].iov_len == 0) {
+            ++idx;
+            continue;
+        }
+        ssize_t n = ::writev(fd, iov + idx, iovcnt - idx);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
         }
         if (n == 0) return false;
-        sent += static_cast<size_t>(n);
+        size_t rem = static_cast<size_t>(n);
+        while (idx < iovcnt && rem > 0) {
+            if (rem >= iov[idx].iov_len) {
+                rem -= iov[idx].iov_len;
+                iov[idx].iov_len = 0;
+                ++idx;
+            } else {
+                iov[idx].iov_base = static_cast<uint8_t *>(iov[idx].iov_base) + rem;
+                iov[idx].iov_len -= rem;
+                rem = 0;
+            }
+        }
     }
     return true;
+}
+
+void arm_quickack(int fd) {
+#ifdef TCP_QUICKACK
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
 }
 
 // Returns: 1 = all len bytes read, 0 = clean timeout with got==0, -1 = EOF/error/mid-frame timeout
@@ -87,6 +113,38 @@ void configure_socket(int fd, bool nodelay) {
         int one = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     }
+    arm_quickack(fd);
+    int buf_sz = 1024 * 1024; // Request 1 MiB buffers for smooth prefill bursts
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+}
+
+bool connect_with_timeout(int fd, const struct sockaddr * addr, socklen_t addrlen, int timeout_ms) {
+    if (timeout_ms <= 0) {
+        return ::connect(fd, addr, addrlen) == 0;
+    }
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return ::connect(fd, addr, addrlen) == 0;
+    }
+
+    int rc = ::connect(fd, addr, addrlen);
+    bool ok = false;
+    if (rc == 0) {
+        ok = true;
+    } else if (errno == EINPROGRESS) {
+        struct pollfd pfd { fd, POLLOUT, 0 };
+        int pr = ::poll(&pfd, 1, timeout_ms);
+        if (pr > 0) {
+            int so_err = 0;
+            socklen_t len = sizeof(so_err);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0) {
+                ok = true;
+            }
+        }
+    }
+    ::fcntl(fd, F_SETFL, flags);
+    return ok;
 }
 
 bool send_peer_hello(int fd, const std::string & self_node_id) {
@@ -94,8 +152,14 @@ bool send_peer_hello(int fd, const std::string & self_node_id) {
     uint8_t hdr[6];
     write_u32(hdr + 0, kHelloMagic);
     write_u16(hdr + 4, static_cast<uint16_t>(self_node_id.size()));
-    return send_all(fd, hdr, sizeof(hdr)) &&
-           (self_node_id.empty() || send_all(fd, self_node_id.data(), self_node_id.size()));
+    struct iovec iov[2];
+    int iovcnt = 1;
+    iov[0] = { hdr, sizeof(hdr) };
+    if (!self_node_id.empty()) {
+        iov[1] = { const_cast<char *>(self_node_id.data()), self_node_id.size() };
+        iovcnt = 2;
+    }
+    return send_iov_all(fd, iov, iovcnt);
 }
 
 bool recv_peer_hello(int fd, std::string & peer_id, int timeout_ms) {
@@ -164,6 +228,20 @@ bool Ipv4TcpCommunicator::ensure_listener() {
 void Ipv4TcpCommunicator::update_peer_directory(const std::unordered_map<std::string, std::string> & id_to_endpoint) {
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto & kv : id_to_endpoint) {
+        auto prev = peer_directory_.find(kv.first);
+        if (prev != peer_directory_.end() && prev->second != kv.second) {
+            // Peer moved/restarted (e.g. during UPDATE_NEIGHBORS recovery) — drop stale cached sockets
+            auto out_it = outbound_fds_.find(kv.first);
+            if (out_it != outbound_fds_.end()) {
+                if (out_it->second >= 0) ::close(out_it->second);
+                outbound_fds_.erase(out_it);
+            }
+            auto in_it = inbound_fds_.find(kv.first);
+            if (in_it != inbound_fds_.end()) {
+                if (in_it->second >= 0) ::close(in_it->second);
+                inbound_fds_.erase(in_it);
+            }
+        }
         peer_directory_[kv.first] = kv.second;
     }
 }
@@ -172,9 +250,25 @@ bool Ipv4TcpCommunicator::prepare_links(const std::string & prev_node_id,
                                         const std::string & next_node_id,
                                         const std::string & head_node_id) {
     (void) prev_node_id;
-    (void) next_node_id;
-    (void) head_node_id;
-    return ensure_listener();
+    if (!ensure_listener()) {
+        return false;
+    }
+    // Pre-connect outbound links during ASSIGN_STAGE / UPDATE_NEIGHBORS so Prefill
+    // never pays cold TCP handshake + hello latency. Non-fatal on transient race.
+    std::set<std::string> targets;
+    if (!next_node_id.empty() && next_node_id != self_node_id_) {
+        targets.insert(next_node_id);
+    }
+    if (!head_node_id.empty() && head_node_id != self_node_id_) {
+        targets.insert(head_node_id);
+    }
+    for (const std::string & peer : targets) {
+        if (get_or_connect_outbound(peer) < 0) {
+            std::fprintf(stderr, "[!] Ipv4TcpCommunicator: pre-connect to '%s' deferred (will retry on send)\n",
+                         peer.c_str());
+        }
+    }
+    return true;
 }
 
 int Ipv4TcpCommunicator::get_or_connect_outbound(const std::string & peer_node_id) {
@@ -214,10 +308,11 @@ int Ipv4TcpCommunicator::get_or_connect_outbound(const std::string & peer_node_i
 
     int fd = -1;
     // Retry briefly in case peer listener is still binding right around STAGE_READY
-    const int max_tries = 10;
+    const int max_tries  = 10;
+    const int per_try_ms = std::max(500, cfg_.connect_timeout_ms / 2);
     for (int attempt = 0; attempt < max_tries; ++attempt) {
         fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-        if (fd >= 0 && ::connect(fd, res->ai_addr, res->ai_addrlen) == 0) {
+        if (fd >= 0 && connect_with_timeout(fd, res->ai_addr, res->ai_addrlen, per_try_ms)) {
             break;
         }
         if (fd >= 0) {
@@ -273,14 +368,25 @@ bool Ipv4TcpCommunicator::send_packet(const std::string & peer_node_id, const Wi
         int fd = get_or_connect_outbound(peer_node_id);
         if (fd < 0) return false;
 
-        bool ok = send_all(fd, hdr, sizeof(hdr));
-        if (ok && !msg.pos_ids.empty()) {
-            ok = send_all(fd, msg.pos_ids.data(), msg.pos_ids.size() * sizeof(int32_t));
+        // Single-syscall coalesced writev() prevents tiny header segments under TCP_NODELAY
+        // and avoids Delayed ACK stalls (important for both activations and 44B ACT_ACK frames).
+        struct iovec iov[3];
+        int iovcnt = 0;
+        iov[iovcnt++] = { hdr, sizeof(hdr) };
+        if (!msg.pos_ids.empty()) {
+            iov[iovcnt++] = {
+                const_cast<int32_t *>(msg.pos_ids.data()),
+                msg.pos_ids.size() * sizeof(int32_t)
+            };
         }
-        if (ok && !msg.payload.empty()) {
-            ok = send_all(fd, msg.payload.data(), msg.payload.size());
+        if (!msg.payload.empty()) {
+            iov[iovcnt++] = {
+                const_cast<uint8_t *>(msg.payload.data()),
+                msg.payload.size()
+            };
         }
-        if (ok) {
+
+        if (send_iov_all(fd, iov, iovcnt)) {
             const uint64_t total_frame =
                 sizeof(hdr) + msg.pos_ids.size() * sizeof(int32_t) + msg.payload.size();
             tx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);
@@ -409,6 +515,7 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
         drop_inbound();
         return false;
     }
+    arm_quickack(fd);
     const uint64_t total_frame =
         40ULL + static_cast<uint64_t>(n_pos) * sizeof(int32_t) + static_cast<uint64_t>(payload_bytes);
     rx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);

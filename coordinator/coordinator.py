@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 import websockets
 
-from layer_planner import NodeCandidate, PlannedStage, plan_pipeline_stages
+from layer_planner import NodeCandidate, PlannedStage, list_planners, plan_pipeline_stages
 
 logging.basicConfig(
     level=logging.INFO,
@@ -55,9 +55,17 @@ class ConnectedNode:
 
 
 class CoordinatorServer:
-    def __init__(self, stale_timeout_sec: float = 20.0, heartbeat_interval_sec: float = 5.0) -> None:
+    def __init__(
+        self,
+        stale_timeout_sec: float = 20.0,
+        heartbeat_interval_sec: float = 5.0,
+        planner_strategy: str = "base",
+        tail_lm_head_mode: str = "auto",
+    ) -> None:
         self.stale_timeout_sec = stale_timeout_sec
         self.heartbeat_interval_sec = heartbeat_interval_sec
+        self.planner_strategy = planner_strategy
+        self.tail_lm_head_mode = tail_lm_head_mode
         self._seq = 0
         self._nodes: Dict[str, ConnectedNode] = {}
         self._pending: Dict[str, asyncio.Future] = {}
@@ -228,7 +236,8 @@ class CoordinatorServer:
         slice_layers = max(0, failed_stage.layer_end - failed_stage.layer_start)
         weight_need = sum(layer_weights[failed_stage.layer_start:failed_stage.layer_end]) if layer_weights else 0
         kv_need = int((kv_per_tok * eff_ctx * slice_layers) / n_layers)
-        total_need = weight_need + kv_need
+        lm_need = int(meta.get("lm_head_bytes", 0)) if (failed_stage.is_tail and failed_stage.lm_head_on_tail) else 0
+        total_need = weight_need + kv_need + lm_need
 
         candidates: List[ConnectedNode] = []
         for n in self._nodes.values():
@@ -316,6 +325,7 @@ class CoordinatorServer:
                 head_node_id=failed_stage.head_node_id,
                 endpoint=repl_ep,
                 score=failed_stage.score,
+                lm_head_on_tail=failed_stage.lm_head_on_tail,
             )
             stages[failed_idx] = new_stage
             n_stages = len(stages)
@@ -347,26 +357,26 @@ class CoordinatorServer:
                     timeout=30.0,
                 )
 
-            recover_coro = self._rpc(
-                repl,
-                {
-                    "type": "RECOVER_STAGE",
-                    "session_id": session_id,
-                    "model_id": meta["model_id"],
-                    "layer_start": new_stage.layer_start,
-                    "layer_end": new_stage.layer_end,
-                    "apply_final_norm": new_stage.apply_final_norm,
-                    "is_tail": new_stage.is_tail,
-                    "ctx_size": meta["effective_ctx"],
-                    "kv_precision": meta["kv_prec"],
-                    "group_key": group_key,
-                    "prev_node_id": new_stage.prev_node_id,
-                    "next_node_id": new_stage.next_node_id,
-                    "head_node_id": new_stage.head_node_id,
-                    "peer_directory": peer_dir,
-                },
-                timeout=180.0,
-            )
+            recover_payload: Dict[str, Any] = {
+                "type": "RECOVER_STAGE",
+                "session_id": session_id,
+                "model_id": meta["model_id"],
+                "layer_start": new_stage.layer_start,
+                "layer_end": new_stage.layer_end,
+                "apply_final_norm": new_stage.apply_final_norm,
+                "is_tail": new_stage.is_tail,
+                "lm_head_on_tail": new_stage.lm_head_on_tail,
+                "ctx_size": meta["effective_ctx"],
+                "kv_precision": meta["kv_prec"],
+                "group_key": group_key,
+                "prev_node_id": new_stage.prev_node_id,
+                "next_node_id": new_stage.next_node_id,
+                "head_node_id": new_stage.head_node_id,
+                "peer_directory": peer_dir,
+            }
+            if meta.get("sampler"):
+                recover_payload["sampler"] = meta["sampler"]
+            recover_coro = self._rpc(repl, recover_payload, timeout=180.0)
             neighbor_coros = [update_neighbor(st) for st in stages if st.node_id != new_stage.node_id]
             results = await asyncio.gather(recover_coro, *neighbor_coros)
             rec_resp = results[0]
@@ -655,6 +665,10 @@ class CoordinatorServer:
         layer_weights = [int(x) for x in inspect_resp.get("layer_weight_bytes", [])]
         kv_key = f"kv_bytes_per_tok_{kv_prec}"
         kv_per_tok = int(inspect_resp.get(kv_key, inspect_resp.get("kv_bytes_per_tok_f16", 0)))
+        lm_head_bytes = int(inspect_resp.get("lm_head_bytes", 0))
+        embed_bytes = int(inspect_resp.get("embed_bytes", 0))
+        d_model = int(inspect_resp.get("d_model", 0))
+        sampler_cfg = msg.get("sampler") or session_cfg.get("sampler")
 
         # Reserve extra eligible nodes as IDLE hot standbys when passive_checkpoint is enabled
         pc_cfg = session_cfg.get("passive_checkpoint") or {}
@@ -684,6 +698,11 @@ class CoordinatorServer:
             layer_weight_bytes=layer_weights,
             kv_bytes_per_tok_attn=kv_per_tok,
             requested_ctx_size=req_ctx,
+            strategy=self.planner_strategy,
+            lm_head_bytes=lm_head_bytes,
+            embed_bytes=embed_bytes,
+            d_model=d_model,
+            tail_lm_head_mode=self.tail_lm_head_mode,
         )
 
         session_id = f"sess-{uuid.uuid4().hex[:12]}"
@@ -696,6 +715,10 @@ class CoordinatorServer:
             "n_layers": n_layers,
             "layer_weight_bytes": layer_weights,
             "kv_per_tok": kv_per_tok,
+            "lm_head_bytes": lm_head_bytes,
+            "d_model": d_model,
+            "lm_head_on_tail": stages[0].lm_head_on_tail if stages else False,
+            "sampler": sampler_cfg,
         }
         fd_cfg = session_cfg.get("fault_detection") or {}
         cm_cfg = session_cfg.get("communicator") or {}
@@ -758,13 +781,15 @@ class CoordinatorServer:
         peer_dir = {st.node_id: st.endpoint for st in stages}
 
         log.info(
-            "Matchmaking session=%s model=%s (L=%d, ctx=%d, kv=%s, transport=%s) across %d node(s):",
+            "Matchmaking session=%s model=%s (L=%d, ctx=%d, kv=%s, transport=%s, planner=%s, lm_head_on_tail=%s) across %d node(s):",
             session_id,
             model_id,
             n_layers,
             req_ctx,
             kv_prec,
             (session_cfg.get("communicator") or {}).get("transport", "default"),
+            self.planner_strategy,
+            stages[0].lm_head_on_tail if stages else False,
             len(stages),
         )
         for st in stages:
@@ -792,6 +817,7 @@ class CoordinatorServer:
                 "apply_final_norm": st.apply_final_norm,
                 "is_head": st.is_head,
                 "is_tail": st.is_tail,
+                "lm_head_on_tail": st.lm_head_on_tail,
                 "ctx_size": req_ctx,
                 "kv_precision": kv_prec,
                 "prev_node_id": st.prev_node_id,
@@ -799,6 +825,8 @@ class CoordinatorServer:
                 "head_node_id": st.head_node_id,
                 "peer_directory": peer_dir,
             }
+            if sampler_cfg:
+                payload["sampler"] = sampler_cfg
             return await self._rpc(node, payload, timeout=180.0)
 
         try:
@@ -833,12 +861,15 @@ class CoordinatorServer:
                 "type": "PIPELINE_READY",
                 "session_id": session_id,
                 "effective_ctx_size": effective_ctx,
+                "planner": self.planner_strategy,
+                "lm_head_on_tail": stages[0].lm_head_on_tail if stages else False,
                 "stages": [
                     {
                         "node_id": st.node_id,
                         "layer_start": st.layer_start,
                         "layer_end": st.layer_end,
                         "is_tail": st.is_tail,
+                        "lm_head_on_tail": st.lm_head_on_tail,
                         "backend": r.get("backend", ""),
                         "n_resident": r.get("n_resident", 0),
                         "n_streamed": r.get("n_streamed", 0),
@@ -852,9 +883,12 @@ class CoordinatorServer:
     async def _on_session_broadcast(self, msg: Dict[str, Any], action: str) -> None:
         session_id = str(msg.get("session_id", ""))
         req_id = msg.get("request_id", "")
+        sampler_cfg = msg.get("sampler")
         stages = self._sessions.get(session_id, [])
         if not stages:
             return
+        if action == "RESET_SESSION" and sampler_cfg and session_id in self._session_meta:
+            self._session_meta[session_id]["sampler"] = sampler_cfg
 
         if action == "UNLOAD_STAGE":
             # Deregister session before awaiting RPCs so Head's immediate WS close
@@ -880,7 +914,10 @@ class CoordinatorServer:
             if action == "UNLOAD_STAGE":
                 node.state = "IDLE"
                 node.session_id = ""
-            return await self._rpc(node, {"type": action, "session_id": session_id}, timeout=30.0)
+            payload: Dict[str, Any] = {"type": action, "session_id": session_id}
+            if action == "RESET_SESSION" and sampler_cfg:
+                payload["sampler"] = sampler_cfg
+            return await self._rpc(node, payload, timeout=30.0)
 
         resps = await asyncio.gather(*(send_one(st) for st in stages), return_exceptions=True)
         head = self._nodes.get(stages[0].head_node_id)
@@ -894,9 +931,28 @@ class CoordinatorServer:
             self._faulted_session_nodes = {k for k in self._faulted_session_nodes if k[0] != session_id}
 
 
-async def run_server(host: str, port: int, stale_timeout: float, heartbeat_interval: float) -> None:
-    coord = CoordinatorServer(stale_timeout_sec=stale_timeout, heartbeat_interval_sec=heartbeat_interval)
-    log.info("Listening on ws://%s:%d (stale_timeout=%.1fs)", host, port, stale_timeout)
+async def run_server(
+    host: str,
+    port: int,
+    stale_timeout: float,
+    heartbeat_interval: float,
+    planner_strategy: str = "base",
+    tail_lm_head_mode: str = "auto",
+) -> None:
+    coord = CoordinatorServer(
+        stale_timeout_sec=stale_timeout,
+        heartbeat_interval_sec=heartbeat_interval,
+        planner_strategy=planner_strategy,
+        tail_lm_head_mode=tail_lm_head_mode,
+    )
+    log.info(
+        "Listening on ws://%s:%d (stale_timeout=%.1fs, planner=%s, tail_lm_head=%s)",
+        host,
+        port,
+        stale_timeout,
+        planner_strategy,
+        tail_lm_head_mode,
+    )
     watchdog_task = asyncio.create_task(coord.watchdog_loop())
     try:
         async with websockets.serve(
@@ -922,9 +978,30 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765, help="Listen port (default: 8765)")
     parser.add_argument("--stale-timeout", type=float, default=20.0, help="Idle worker heartbeat timeout in seconds (default: 20.0)")
     parser.add_argument("--heartbeat-interval", type=float, default=5.0, help="Requested worker heartbeat interval")
+    parser.add_argument(
+        "--planner",
+        default="base",
+        choices=list_planners(),
+        help="Layer placement strategy: base (original), greedy, or optimal (default: base)",
+    )
+    parser.add_argument(
+        "--tail-lm-head",
+        default="auto",
+        choices=["auto", "on", "off"],
+        help="Offload lm_head + sampling to Tail node: auto (planner decides), on, or off (default: auto)",
+    )
     args = parser.parse_args()
     try:
-        asyncio.run(run_server(args.host, args.port, args.stale_timeout, args.heartbeat_interval))
+        asyncio.run(
+            run_server(
+                args.host,
+                args.port,
+                args.stale_timeout,
+                args.heartbeat_interval,
+                planner_strategy=args.planner,
+                tail_lm_head_mode=args.tail_lm_head,
+            )
+        )
     except KeyboardInterrupt:
         log.info("Shutting down Coordinator.")
 

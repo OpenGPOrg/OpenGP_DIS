@@ -171,6 +171,33 @@ bool decode_ack(const WireActivationMsg & msg,
     return true;
 }
 
+WireActivationMsg encode_sampled_token(int32_t  token_id,
+                                       uint64_t session_id,
+                                       uint32_t step_id,
+                                       uint32_t next_layer) {
+    WireActivationMsg msg;
+    msg.msg_type           = WireMsgType::ACT_SAMPLED_TOKEN;
+    msg.dtype              = WireDtype::FP32;
+    msg.final_norm_applied = true;
+    msg.session_id         = session_id;
+    msg.step_id            = step_id;
+    msg.n_tokens           = 1;
+    msg.d_model            = 0;
+    msg.next_layer         = next_layer;
+    msg.payload.resize(sizeof(int32_t));
+    std::memcpy(msg.payload.data(), &token_id, sizeof(int32_t));
+    return msg;
+}
+
+bool decode_sampled_token(const WireActivationMsg & msg,
+                          int32_t &                 out_token_id) {
+    if (msg.msg_type != WireMsgType::ACT_SAMPLED_TOKEN || msg.payload.size() != sizeof(int32_t)) {
+        return false;
+    }
+    std::memcpy(&out_token_id, msg.payload.data(), sizeof(int32_t));
+    return true;
+}
+
 bool serialize_wire_msg(const WireActivationMsg & msg,
                         size_t                    max_payload_bytes,
                         std::vector<uint8_t> &    out_bytes) {

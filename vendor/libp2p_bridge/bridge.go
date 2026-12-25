@@ -629,10 +629,11 @@ func opengp_libp2p_send(handle C.int, peerIDCStr *C.char, data *C.uint8_t, lengt
 		timeoutMS = 30000
 	}
 	tmo := time.Duration(timeoutMS) * time.Millisecond
-	buf := C.GoBytes(unsafe.Pointer(data), length)
-
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(buf)))
+	// Coalesce 4-byte length prefix + payload into a single frame write
+	n := int(length)
+	frame := make([]byte, 4+n)
+	binary.BigEndian.PutUint32(frame[:4], uint32(n))
+	copy(frame[4:], unsafe.Slice((*byte)(unsafe.Pointer(data)), n))
 
 	for attempt := 0; attempt < 2; attempt++ {
 		s, err := inst.getOrOpenStream(pid, tmo)
@@ -640,10 +641,8 @@ func opengp_libp2p_send(handle C.int, peerIDCStr *C.char, data *C.uint8_t, lengt
 			return -1
 		}
 		_ = s.SetWriteDeadline(time.Now().Add(tmo))
-		if _, err := s.Write(hdr[:]); err == nil {
-			if _, err := s.Write(buf); err == nil {
-				return 0
-			}
+		if _, err := s.Write(frame); err == nil {
+			return 0
 		}
 		// Stream broke (e.g., upgraded from relay to direct) — drop and retry once
 		inst.mu.Lock()

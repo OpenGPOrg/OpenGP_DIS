@@ -105,6 +105,7 @@ set(OPENGP_DISTRIBUTED_SOURCES
     src/distributed/fault_detector.cpp
     src/distributed/passive_checkpoint.cpp
     src/distributed/control_client.cpp
+    src/distributed/timing_stats.cpp
     src/distributed/executor.cpp
 )
 

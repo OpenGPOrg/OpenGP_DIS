@@ -6,6 +6,7 @@
 #include "distributed/fault_detector.h"
 #include "distributed/passive_checkpoint.h"
 #include "distributed/system_probe.h"
+#include "distributed/timing_stats.h"
 #include "perception/perception_pipeline.h"
 #include "reasoner/reasoner_engine.h"
 #include "responder/responder_engine.h"
@@ -50,11 +51,18 @@ struct StageAssignment {
     bool        apply_final_norm = false;
     bool        is_head          = false;
     bool        is_tail          = false;
+    bool        lm_head_on_tail  = false;
     size_t      ctx_size         = 512;
     std::string kv_precision     = "f16";
     std::string prev_node_id;
     std::string next_node_id;
     std::string head_node_id;
+};
+
+struct DistributedStepResult {
+    bool               has_sampled_token = false;
+    int32_t            sampled_token     = -1;
+    std::vector<float> last_hidden;
 };
 
 class DistributedExecutor {
@@ -103,6 +111,14 @@ private:
     void start_worker_data_thread();
     void stop_worker_data_thread();
     void worker_data_loop();
+    bool execute_distributed_step(const std::vector<float> &   h_in,
+                                  const std::vector<int32_t> & pos_ids,
+                                  size_t                       n_tok,
+                                  uint32_t                     step_id,
+                                  uint64_t                     sess_hash,
+                                  WireDtype                    inter_dtype,
+                                  DistributedStepResult &      out_result,
+                                  StepTiming *                 timing = nullptr);
 
     ExecutorConfig                     cfg_;
     CommunicatorConfig                 session_comm_cfg_;
@@ -124,6 +140,7 @@ private:
     reasoner::ReasoningEngine      reasoning_;
     perception::PerceptionPipeline perception_;
     responder::RespondingEngine    responding_;
+    std::vector<int32_t>           tail_recent_tokens_;
 
     std::atomic<bool>       stop_requested_{false};
     std::atomic<bool>       data_stop_{false};
