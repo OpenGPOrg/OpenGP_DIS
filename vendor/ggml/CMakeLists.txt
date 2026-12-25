@@ -106,6 +106,56 @@ if (OPENGP_CUDA AND CUDAToolkit_FOUND)
         endif()
     endif()
 
+    # Auto-select a compatible Linux host compiler for nvcc when the default `gcc`
+    # is unsupported by the installed CUDA version (e.g. GCC 13/14 with CUDA 12.0-12.3)
+    # or mismatched with system libstdc++ headers (e.g. gcc-9 + /usr/include/c++/12).
+    if (UNIX AND NOT APPLE AND NOT DEFINED CMAKE_CUDA_HOST_COMPILER AND "$ENV{CUDAHOSTCXX}" STREQUAL "")
+        if (CUDAToolkit_VERSION VERSION_LESS "12.4")
+            set(_OPENGP_CUDA_MAX_GCC 12)
+            set(_OPENGP_CUDA_HOST_CANDIDATES g++-12 g++-11 g++-10)
+        elseif (CUDAToolkit_VERSION VERSION_LESS "12.8")
+            set(_OPENGP_CUDA_MAX_GCC 13)
+            set(_OPENGP_CUDA_HOST_CANDIDATES g++-13 g++-12 g++-11)
+        else()
+            set(_OPENGP_CUDA_MAX_GCC 14)
+            set(_OPENGP_CUDA_HOST_CANDIDATES g++-14 g++-13 g++-12)
+        endif()
+
+        find_program(_OPENGP_DEFAULT_GCC NAMES gcc)
+        set(_OPENGP_NEED_HOST_FIX OFF)
+        set(_OPENGP_GCC_MAJOR "")
+        if (_OPENGP_DEFAULT_GCC)
+            execute_process(
+                COMMAND "${_OPENGP_DEFAULT_GCC}" -dumpversion
+                OUTPUT_VARIABLE _OPENGP_GCC_VER
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET
+            )
+            string(REGEX MATCH "^[0-9]+" _OPENGP_GCC_MAJOR "${_OPENGP_GCC_VER}")
+            if (_OPENGP_GCC_MAJOR)
+                if (_OPENGP_GCC_MAJOR LESS 10 OR _OPENGP_GCC_MAJOR GREATER _OPENGP_CUDA_MAX_GCC)
+                    set(_OPENGP_NEED_HOST_FIX ON)
+                endif()
+                if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                    string(REGEX MATCH "^[0-9]+" _OPENGP_CXX_MAJOR "${CMAKE_CXX_COMPILER_VERSION}")
+                    if (_OPENGP_CXX_MAJOR AND NOT _OPENGP_GCC_MAJOR EQUAL _OPENGP_CXX_MAJOR)
+                        set(_OPENGP_NEED_HOST_FIX ON)
+                    endif()
+                endif()
+            endif()
+        endif()
+
+        if (_OPENGP_NEED_HOST_FIX)
+            find_program(_OPENGP_CUDA_HOST_CXX NAMES ${_OPENGP_CUDA_HOST_CANDIDATES})
+            if (_OPENGP_CUDA_HOST_CXX)
+                message(STATUS "OpenGP: Default gcc (${_OPENGP_GCC_VER}) is incompatible with CUDA ${CUDAToolkit_VERSION} — auto-selecting host compiler ${_OPENGP_CUDA_HOST_CXX}")
+                set(CMAKE_CUDA_HOST_COMPILER "${_OPENGP_CUDA_HOST_CXX}" CACHE FILEPATH "Compatible host compiler for nvcc" FORCE)
+            else()
+                message(WARNING "OpenGP: Default gcc (${_OPENGP_GCC_VER}) may be incompatible with CUDA ${CUDAToolkit_VERSION} (max GCC ${_OPENGP_CUDA_MAX_GCC}). Install g++-${_OPENGP_CUDA_MAX_GCC} or set CUDAHOSTCXX.")
+            endif()
+        endif()
+    endif()
+
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
