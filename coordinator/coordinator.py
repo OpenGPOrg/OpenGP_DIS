@@ -388,11 +388,22 @@ class CoordinatorServer:
                     timeout=30.0,
                 )
 
-            # Clear fault state, refresh heartbeats, and resume all stages
+            # Clear fault state, refresh heartbeats, and resume workers before Head
+            # so all stages are unpaused before Head retries the in-flight step.
             self._faulted_session_nodes = {k for k in self._faulted_session_nodes if k[0] != session_id}
             self._nodes.setdefault(repl.node_id, repl)
             now = time.monotonic()
+            for st in reversed(stages):
+                if st.is_head:
+                    continue
+                n = self._nodes.get(st.node_id)
+                if n:
+                    n.last_seen = now
+                    await self._send_json(n.ws, {"type": "RESUME_SESSION", "session_id": session_id})
+            await asyncio.sleep(0.05)
             for st in stages:
+                if not st.is_head:
+                    continue
                 n = self._nodes.get(st.node_id)
                 if n:
                     n.last_seen = now

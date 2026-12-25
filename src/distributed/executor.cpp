@@ -1229,17 +1229,7 @@ void DistributedExecutor::worker_data_loop() {
                     awaiting_tail_replay_.store(false);
                 }
             } else {
-                WireActivationMsg stale_msg;
-                if (!comm_->recv_packet(stage_.prev_node_id, stale_msg, poll_ms)) {
-                    continue;
-                }
-                // Discard stale ACT_INTERMEDIATE while paused; Head will retry cleanly after RESUME_SESSION
-                if (stale_msg.msg_type == WireMsgType::ACT_ACK) {
-                    uint32_t ack_pid = 0;
-                    if (decode_ack(stale_msg, ack_pid)) {
-                        fault_detector_.register_incoming_ack(stage_.prev_node_id, ack_pid);
-                    }
-                }
+                ::poll(nullptr, 0, poll_ms);
             }
             continue;
         }
