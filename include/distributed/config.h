@@ -50,11 +50,15 @@ struct CommunicatorConfig {
 };
 
 struct FaultDetectionConfig {
-    std::string mode                   = "composite"; // ack_timeout | coordinator | composite
-    int         ack_timeout_ms         = 5000;
-    int         coordinator_timeout_ms = 5000;
-    int         inference_heartbeat_ms = 1000;
-    int         poll_interval_ms       = 200;
+    std::string mode                             = "composite"; // ack_timeout | coordinator | composite
+    int         ack_timeout_ms                   = 5000;
+    int         coordinator_timeout_ms           = 5000;
+    int         inference_heartbeat_ms           = 1000;
+    int         poll_interval_ms                 = 200;
+    bool        peer_ping_enabled                = true;  // Activity-gated /ipfs/ping/1.0.0 ring health on libp2p
+    int         peer_ping_interval_ms            = 1000;
+    int         peer_ping_timeout_ms             = 5000;
+    int         active_coordinator_keepalive_sec = 30;    // Slow fallback keepalive when peer ping is active
 };
 
 struct PassiveCheckpointConfig {

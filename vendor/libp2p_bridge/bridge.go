@@ -15,6 +15,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
+	"github.com/libp2p/go-libp2p/p2p/protocol/ping"
 	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ma "github.com/multiformats/go-multiaddr"
@@ -53,6 +55,10 @@ func (d *dcutrTracer) Trace(evt *holepunch.Event) {
 	}
 }
 
+type peerMonitor struct {
+	cancel context.CancelFunc
+}
+
 type nodeInstance struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
@@ -65,9 +71,14 @@ type nodeInstance struct {
 	forceDCUtR      bool
 	relayAddrs      []string // reserved /p2p-circuit multiaddrs
 
-	mu      sync.Mutex
-	streams map[peer.ID]network.Stream
-	inbox   map[peer.ID]chan []byte
+	mu            sync.Mutex
+	streams       map[peer.ID]network.Stream
+	inbox         map[peer.ID]chan []byte
+	lastActivity  map[peer.ID]time.Time
+	monitors      map[peer.ID]*peerMonitor
+	monitorFaults []peer.ID
+	pingsSent     uint64
+	pingsSkipped  uint64
 }
 
 var ( // for openGP we only need one nodeInstance for a process but since its a vendor code we support generic
@@ -112,6 +123,11 @@ func (n *nodeInstance) handleStream(s network.Stream) {
 		if _, err := io.ReadFull(reader, payload); err != nil {
 			return
 		}
+		n.mu.Lock()
+		if n.lastActivity != nil {
+			n.lastActivity[remotePID] = time.Now()
+		}
+		n.mu.Unlock()
 		select {
 		case ch <- payload:
 		case <-n.ctx.Done():
@@ -231,6 +247,7 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 		libp2p.Transport(libp2pquic.NewTransport),
 		libp2p.Transport(tcp.NewTCPTransport),
 		libp2p.EnableRelay(),
+		libp2p.Ping(true),
 	}
 	if !strictRelay {
 		opts = append(opts, libp2p.NATPortMap())
@@ -261,6 +278,8 @@ func opengp_libp2p_init(listenAddrsCSV *C.char, relayAddrsCSV *C.char, enableHol
 		forceDCUtR:      fDCUtR,
 		streams:         make(map[peer.ID]network.Stream),
 		inbox:           make(map[peer.ID]chan []byte),
+		lastActivity:    make(map[peer.ID]time.Time),
+		monitors:        make(map[peer.ID]*peerMonitor),
 	}
 
 	h.SetStreamHandler(actProtocol, inst.handleStream)
@@ -692,6 +711,11 @@ func opengp_libp2p_reset_streams(handle C.int) {
 		return
 	}
 	inst.mu.Lock()
+	for pid, m := range inst.monitors {
+		m.cancel()
+		delete(inst.monitors, pid)
+	}
+	inst.monitorFaults = nil
 	for pid, s := range inst.streams {
 		_ = s.Close()
 		delete(inst.streams, pid)
@@ -723,12 +747,208 @@ func opengp_libp2p_close(handle C.int) {
 	}
 	inst.cancel()
 	inst.mu.Lock()
+	for pid, m := range inst.monitors {
+		m.cancel()
+		delete(inst.monitors, pid)
+	}
 	for pid, s := range inst.streams {
 		_ = s.Close()
 		delete(inst.streams, pid)
 	}
 	inst.mu.Unlock()
 	_ = inst.h.Close()
+}
+
+//export opengp_libp2p_start_peer_monitor
+func opengp_libp2p_start_peer_monitor(handle C.int, peerIDCStr *C.char, intervalMS C.int, timeoutMS C.int) C.int {
+	inst := getInst(int(handle))
+	if inst == nil || peerIDCStr == nil {
+		return -1
+	}
+	pid, err := peer.Decode(C.GoString(peerIDCStr))
+	if err != nil {
+		return -1
+	}
+	if intervalMS <= 0 {
+		intervalMS = 1000
+	}
+	if timeoutMS <= 0 {
+		timeoutMS = 5000
+	}
+	interval := time.Duration(intervalMS) * time.Millisecond
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+
+	monCtx, monCancel := context.WithCancel(inst.ctx)
+	inst.mu.Lock()
+	if old, ok := inst.monitors[pid]; ok {
+		old.cancel()
+	}
+	inst.monitors[pid] = &peerMonitor{cancel: monCancel}
+	inst.lastActivity[pid] = time.Now()
+	inst.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-monCtx.Done():
+				return
+			case <-ticker.C:
+				inst.mu.Lock()
+				last, ok := inst.lastActivity[pid]
+				if !ok {
+					last = time.Now()
+					inst.lastActivity[pid] = last
+				}
+				inst.mu.Unlock()
+
+				idle := time.Since(last)
+				if idle < interval {
+					// Activity-gated: real OpenGP traffic/ACK arrived recently — skip redundant ping!
+					atomic.AddUint64(&inst.pingsSkipped, 1)
+					continue
+				}
+				if idle >= timeout {
+					inst.mu.Lock()
+					inst.monitorFaults = append(inst.monitorFaults, pid)
+					delete(inst.monitors, pid)
+					inst.mu.Unlock()
+					return
+				}
+
+				rem := timeout - idle
+				pctx, pcancel := context.WithTimeout(monCtx, rem)
+				atomic.AddUint64(&inst.pingsSent, 1)
+				resCh := ping.Ping(pctx, inst.h, pid)
+				select {
+				case <-monCtx.Done():
+					pcancel()
+					return
+				case res, ok := <-resCh:
+					pcancel()
+					if ok && res.Error == nil {
+						inst.mu.Lock()
+						inst.lastActivity[pid] = time.Now()
+						inst.mu.Unlock()
+					}
+				}
+
+				inst.mu.Lock()
+				lastAfter := inst.lastActivity[pid]
+				inst.mu.Unlock()
+				if time.Since(lastAfter) >= timeout {
+					inst.mu.Lock()
+					inst.monitorFaults = append(inst.monitorFaults, pid)
+					delete(inst.monitors, pid)
+					inst.mu.Unlock()
+					return
+				}
+			}
+		}
+	}()
+	return 0
+}
+
+//export opengp_libp2p_stop_peer_monitor
+func opengp_libp2p_stop_peer_monitor(handle C.int, peerIDCStr *C.char) {
+	inst := getInst(int(handle))
+	if inst == nil || peerIDCStr == nil {
+		return
+	}
+	pid, err := peer.Decode(C.GoString(peerIDCStr))
+	if err != nil {
+		return
+	}
+	inst.mu.Lock()
+	if m, ok := inst.monitors[pid]; ok {
+		m.cancel()
+		delete(inst.monitors, pid)
+	}
+	inst.mu.Unlock()
+}
+
+//export opengp_libp2p_stop_all_peer_monitors
+func opengp_libp2p_stop_all_peer_monitors(handle C.int) {
+	inst := getInst(int(handle))
+	if inst == nil {
+		return
+	}
+	inst.mu.Lock()
+	for pid, m := range inst.monitors {
+		m.cancel()
+		delete(inst.monitors, pid)
+	}
+	inst.monitorFaults = nil
+	inst.mu.Unlock()
+}
+
+//export opengp_libp2p_poll_peer_fault
+func opengp_libp2p_poll_peer_fault(handle C.int, outPeerID *C.char, outPeerIDLen C.int) C.int {
+	inst := getInst(int(handle))
+	if inst == nil || outPeerID == nil || outPeerIDLen <= 0 {
+		return 0
+	}
+	inst.mu.Lock()
+	if len(inst.monitorFaults) == 0 {
+		inst.mu.Unlock()
+		return 0
+	}
+	pid := inst.monitorFaults[0]
+	inst.monitorFaults = inst.monitorFaults[1:]
+	inst.mu.Unlock()
+
+	s := pid.String()
+	maxCopy := int(outPeerIDLen) - 1
+	if len(s) > maxCopy {
+		s = s[:maxCopy]
+	}
+	dst := unsafe.Slice((*byte)(unsafe.Pointer(outPeerID)), int(outPeerIDLen))
+	copy(dst, s)
+	dst[len(s)] = 0
+	return 1
+}
+
+//export opengp_libp2p_get_ping_stats
+func opengp_libp2p_get_ping_stats(handle C.int, outSent *C.uint64_t, outSkipped *C.uint64_t) {
+	inst := getInst(int(handle))
+	if inst == nil {
+		return
+	}
+	if outSent != nil {
+		*outSent = C.uint64_t(atomic.LoadUint64(&inst.pingsSent))
+	}
+	if outSkipped != nil {
+		*outSkipped = C.uint64_t(atomic.LoadUint64(&inst.pingsSkipped))
+	}
+}
+
+//export opengp_libp2p_reconnect_peer
+func opengp_libp2p_reconnect_peer(handle C.int, peerIDCStr *C.char, peerAddrsCSV *C.char, timeoutMS C.int) C.int {
+	inst := getInst(int(handle))
+	if inst == nil || peerIDCStr == nil || peerAddrsCSV == nil {
+		return -1
+	}
+	pid, err := peer.Decode(C.GoString(peerIDCStr))
+	if err != nil {
+		return -1
+	}
+	inst.mu.Lock()
+	if s, ok := inst.streams[pid]; ok {
+		_ = s.Reset()
+		delete(inst.streams, pid)
+	}
+	inst.mu.Unlock()
+	_ = inst.h.Network().ClosePeer(pid)
+
+	var outBuf [256]C.char
+	rc := opengp_libp2p_connect(handle, peerAddrsCSV, timeoutMS, &outBuf[0], C.int(len(outBuf)))
+	if rc == 0 {
+		inst.mu.Lock()
+		inst.lastActivity[pid] = time.Now()
+		inst.mu.Unlock()
+	}
+	return rc
 }
 
 func main() {}

@@ -403,6 +403,10 @@ JsonValue DistributedExecutor::build_session_config_json() const {
     fd.set("coordinator_timeout_ms", JsonValue::from_int(cfg_.fault_detection.coordinator_timeout_ms));
     fd.set("inference_heartbeat_ms", JsonValue::from_int(cfg_.fault_detection.inference_heartbeat_ms));
     fd.set("poll_interval_ms", JsonValue::from_int(cfg_.fault_detection.poll_interval_ms));
+    fd.set("peer_ping_enabled", JsonValue::from_bool(cfg_.fault_detection.peer_ping_enabled));
+    fd.set("peer_ping_interval_ms", JsonValue::from_int(cfg_.fault_detection.peer_ping_interval_ms));
+    fd.set("peer_ping_timeout_ms", JsonValue::from_int(cfg_.fault_detection.peer_ping_timeout_ms));
+    fd.set("active_coordinator_keepalive_sec", JsonValue::from_int(cfg_.fault_detection.active_coordinator_keepalive_sec));
 
     JsonValue pc = JsonValue::object();
     pc.set("enabled", JsonValue::from_bool(cfg_.passive_checkpoint.enabled));
@@ -448,11 +452,15 @@ void DistributedExecutor::handle_prepare_transport(const JsonValue & msg) {
             session_pc_cfg_.recovery_wait_ms  = jint(*pc, "recovery_wait_ms", session_pc_cfg_.recovery_wait_ms);
         }
         if (const JsonValue * fd = sc->find("fault_detection")) {
-            session_fd_cfg_.mode                   = jstr(*fd, "mode", session_fd_cfg_.mode);
-            session_fd_cfg_.ack_timeout_ms         = jint(*fd, "ack_timeout_ms", session_fd_cfg_.ack_timeout_ms);
-            session_fd_cfg_.coordinator_timeout_ms = jint(*fd, "coordinator_timeout_ms", session_fd_cfg_.coordinator_timeout_ms);
-            session_fd_cfg_.inference_heartbeat_ms = jint(*fd, "inference_heartbeat_ms", session_fd_cfg_.inference_heartbeat_ms);
-            session_fd_cfg_.poll_interval_ms       = jint(*fd, "poll_interval_ms", session_fd_cfg_.poll_interval_ms);
+            session_fd_cfg_.mode                             = jstr(*fd, "mode", session_fd_cfg_.mode);
+            session_fd_cfg_.ack_timeout_ms                   = jint(*fd, "ack_timeout_ms", session_fd_cfg_.ack_timeout_ms);
+            session_fd_cfg_.coordinator_timeout_ms           = jint(*fd, "coordinator_timeout_ms", session_fd_cfg_.coordinator_timeout_ms);
+            session_fd_cfg_.inference_heartbeat_ms           = jint(*fd, "inference_heartbeat_ms", session_fd_cfg_.inference_heartbeat_ms);
+            session_fd_cfg_.poll_interval_ms                 = jint(*fd, "poll_interval_ms", session_fd_cfg_.poll_interval_ms);
+            session_fd_cfg_.peer_ping_enabled                = jbool(*fd, "peer_ping_enabled", session_fd_cfg_.peer_ping_enabled);
+            session_fd_cfg_.peer_ping_interval_ms            = jint(*fd, "peer_ping_interval_ms", session_fd_cfg_.peer_ping_interval_ms);
+            session_fd_cfg_.peer_ping_timeout_ms             = jint(*fd, "peer_ping_timeout_ms", session_fd_cfg_.peer_ping_timeout_ms);
+            session_fd_cfg_.active_coordinator_keepalive_sec = jint(*fd, "active_coordinator_keepalive_sec", session_fd_cfg_.active_coordinator_keepalive_sec);
         }
         if (const JsonValue * cm = sc->find("communicator")) {
             session_comm_cfg_.transport          = jstr(*cm, "transport", session_comm_cfg_.transport);
@@ -736,6 +744,13 @@ void DistributedExecutor::handle_unload_stage(const JsonValue & msg) {
         fault_detector_.reset_session("");
         checkpoint_buf_.stop_session();
         if (comm_) {
+            comm_->stop_all_peer_monitors();
+            uint64_t psent = 0, pskip = 0;
+            comm_->get_peer_monitor_stats(psent, pskip);
+            if (comm_->supports_peer_monitor() && (psent > 0 || pskip > 0)) {
+                std::cout << "[PeerMonitor] Activity-gated pings: sent=" << psent
+                          << ", skipped_by_traffic=" << pskip << "\n" << std::flush;
+            }
             comm_->reset_links();
             comm_->close_all();
             comm_.reset();
@@ -778,7 +793,34 @@ bool DistributedExecutor::handle_control_message(const JsonValue & msg,
         if (!stage_.is_head) {
             fault_detector_.reset_session(stage_.session_id);
         }
+        if (comm_) {
+            comm_->stop_all_peer_monitors();
+        }
         session_faulted_.store(true);
+    } else if (mtype == "PING_CHECK") {
+        JsonValue resp = JsonValue::object();
+        resp.set("type", JsonValue::from_string("PING_CHECK_OK"));
+        resp.set("request_id", JsonValue::from_string(jstr(msg, "request_id")));
+        resp.set("ok", JsonValue::from_bool(true));
+        send_ws_json(resp);
+    } else if (mtype == "RECONNECT_PEER") {
+        const std::string target = jstr(msg, "peer_node_id");
+        bool ok = false;
+        if (comm_ && !target.empty()) {
+            ok = comm_->reconnect_peer(target);
+            if (ok && session_fd_cfg_.peer_ping_enabled && comm_->supports_peer_monitor() &&
+                !session_faulted_.load()) {
+                comm_->start_peer_monitor(target, session_fd_cfg_.peer_ping_interval_ms,
+                                          session_fd_cfg_.peer_ping_timeout_ms);
+            }
+        }
+        std::cout << "[PeerMonitor] RECONNECT_PEER target='" << target << "' ok="
+                  << (ok ? "true" : "false") << "\n" << std::flush;
+        JsonValue resp = JsonValue::object();
+        resp.set("type", JsonValue::from_string("RECONNECT_PEER_ACK"));
+        resp.set("request_id", JsonValue::from_string(jstr(msg, "request_id")));
+        resp.set("ok", JsonValue::from_bool(ok));
+        send_ws_json(resp);
     } else if (mtype == "RECOVER_STAGE") {
         handle_recover_stage(msg);
     } else if (mtype == "UPDATE_NEIGHBORS") {
@@ -1062,6 +1104,13 @@ void DistributedExecutor::handle_resume_session(const JsonValue & msg) {
     fault_detector_.reset_session(stage_.session_id);
     awaiting_tail_replay_.store(false);
     session_faulted_.store(false);
+    if (comm_ && session_fd_cfg_.peer_ping_enabled && comm_->supports_peer_monitor()) {
+        const std::string mon_target = stage_.is_tail ? stage_.head_node_id : stage_.next_node_id;
+        if (!mon_target.empty() && mon_target != self_node_id_) {
+            comm_->start_peer_monitor(mon_target, session_fd_cfg_.peer_ping_interval_ms,
+                                      session_fd_cfg_.peer_ping_timeout_ms);
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(resume_mu_);
         resume_signaled_ = true;
@@ -1105,7 +1154,27 @@ void DistributedExecutor::worker_data_loop() {
               << "' -> forwarding to '"
               << (stage_.is_tail ? stage_.head_node_id : stage_.next_node_id) << "'\n";
 
+    if (comm_ && session_fd_cfg_.peer_ping_enabled && comm_->supports_peer_monitor() && !session_faulted_.load()) {
+        const std::string mon_target = stage_.is_tail ? stage_.head_node_id : stage_.next_node_id;
+        if (!mon_target.empty() && mon_target != self_node_id_) {
+            comm_->start_peer_monitor(mon_target, session_fd_cfg_.peer_ping_interval_ms,
+                                      session_fd_cfg_.peer_ping_timeout_ms);
+        }
+    }
+
     while (!data_stop_ && !stop_requested_) {
+        if (comm_ && session_fd_cfg_.peer_ping_enabled && comm_->supports_peer_monitor() && !session_faulted_.load()) {
+            std::string dead_peer, dead_reason;
+            if (comm_->poll_peer_monitor_fault(dead_peer, dead_reason)) {
+                FaultEvent pev;
+                pev.session_id     = stage_.session_id;
+                pev.failed_node_id = dead_peer;
+                pev.reason         = dead_reason;
+                report_peer_fault(pev);
+                comm_->stop_all_peer_monitors();
+                session_faulted_.store(true);
+            }
+        }
         FaultEvent fev;
         if (session_faulted_.load() || fault_detector_.poll_for_fault(fev)) {
             if (!session_faulted_.load()) {
@@ -1280,8 +1349,12 @@ int DistributedExecutor::run_worker(const ExecutorConfig & cfg) {
 
         auto now = std::chrono::steady_clock::now();
         double elapsed = std::chrono::duration<double>(now - last_hb).count();
+        const bool peer_ping_active =
+            stage_loaded_ && session_fd_cfg_.peer_ping_enabled && comm_ && comm_->supports_peer_monitor();
         const double hb_interval = stage_loaded_
-            ? std::max(0.2, static_cast<double>(session_fd_cfg_.inference_heartbeat_ms) / 1000.0)
+            ? (peer_ping_active
+                   ? std::max(5.0, static_cast<double>(session_fd_cfg_.active_coordinator_keepalive_sec))
+                   : std::max(0.2, static_cast<double>(session_fd_cfg_.inference_heartbeat_ms) / 1000.0))
             : cfg_.coordinator.heartbeat_interval_sec;
         if (elapsed >= hb_interval) {
             send_heartbeat(stage_loaded_ ? "ASSIGNED" : "IDLE", stage_.session_id);
@@ -1373,10 +1446,26 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
             }
             auto now = std::chrono::steady_clock::now();
             double elapsed = std::chrono::duration<double>(now - last_hb).count();
-            const double hb_interval = std::max(0.2, static_cast<double>(session_fd_cfg_.inference_heartbeat_ms) / 1000.0);
+            const bool peer_ping_active =
+                session_fd_cfg_.peer_ping_enabled && comm_ && comm_->supports_peer_monitor();
+            const double hb_interval = peer_ping_active
+                ? std::max(5.0, static_cast<double>(session_fd_cfg_.active_coordinator_keepalive_sec))
+                : std::max(0.2, static_cast<double>(session_fd_cfg_.inference_heartbeat_ms) / 1000.0);
             if (elapsed >= hb_interval) {
                 send_heartbeat("BUSY", stage_.session_id);
                 last_hb = now;
+            }
+            if (peer_ping_active && !session_faulted_.load()) {
+                std::string dead_peer, dead_reason;
+                if (comm_->poll_peer_monitor_fault(dead_peer, dead_reason)) {
+                    FaultEvent pev;
+                    pev.session_id     = stage_.session_id;
+                    pev.failed_node_id = dead_peer;
+                    pev.reason         = dead_reason;
+                    report_peer_fault(pev);
+                    comm_->stop_all_peer_monitors();
+                    session_faulted_.store(true);
+                }
             }
         }
     });
@@ -1548,7 +1637,14 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
               << " | Wire=" << session_comm_cfg_.activation_dtype << "\n"
               << "Prompt: " << format_prompt_preview(popts.prompt) << "\n\n" << std::flush;
 
-    if (comm_) comm_->reset_traffic_stats();
+    if (comm_) {
+        comm_->reset_traffic_stats();
+        if (session_fd_cfg_.peer_ping_enabled && comm_->supports_peer_monitor() &&
+            !stage_.next_node_id.empty() && stage_.next_node_id != self_node_id_) {
+            comm_->start_peer_monitor(stage_.next_node_id, session_fd_cfg_.peer_ping_interval_ms,
+                                      session_fd_cfg_.peer_ping_timeout_ms);
+        }
+    }
 
     auto t_pp_start = std::chrono::high_resolution_clock::now();
     std::vector<float> h_last;
@@ -1625,6 +1721,13 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
               << " (" << tot_net.tx_packets << " pkts) | Total RX: "
               << format_bytes(tot_net.rx_bytes) << " (" << tot_net.rx_packets
               << " pkts) | Combined: " << format_bytes(tot_net.tx_bytes + tot_net.rx_bytes) << "\n";
+    if (comm_ && comm_->supports_peer_monitor()) {
+        comm_->stop_all_peer_monitors();
+        uint64_t psent = 0, pskip = 0;
+        comm_->get_peer_monitor_stats(psent, pskip);
+        std::cout << "[PeerMonitor] Activity-gated pings: sent=" << psent
+                  << ", skipped_by_traffic=" << pskip << "\n";
+    }
 
     hb_stop = true;
     hb_thread.join();
@@ -1749,10 +1852,26 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             }
             auto now = std::chrono::steady_clock::now();
             double elapsed = std::chrono::duration<double>(now - last_hb).count();
-            const double hb_interval = std::max(0.2, static_cast<double>(session_fd_cfg_.inference_heartbeat_ms) / 1000.0);
+            const bool peer_ping_active =
+                session_fd_cfg_.peer_ping_enabled && comm_ && comm_->supports_peer_monitor();
+            const double hb_interval = peer_ping_active
+                ? std::max(5.0, static_cast<double>(session_fd_cfg_.active_coordinator_keepalive_sec))
+                : std::max(0.2, static_cast<double>(session_fd_cfg_.inference_heartbeat_ms) / 1000.0);
             if (elapsed >= hb_interval) {
                 send_heartbeat("BUSY", stage_.session_id);
                 last_hb = now;
+            }
+            if (peer_ping_active && !session_faulted_.load()) {
+                std::string dead_peer, dead_reason;
+                if (comm_->poll_peer_monitor_fault(dead_peer, dead_reason)) {
+                    FaultEvent pev;
+                    pev.session_id     = stage_.session_id;
+                    pev.failed_node_id = dead_peer;
+                    pev.reason         = dead_reason;
+                    report_peer_fault(pev);
+                    comm_->stop_all_peer_monitors();
+                    session_faulted_.store(true);
+                }
             }
         }
     });
@@ -1783,7 +1902,14 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
         bool ok = reset_ok;
         lk.unlock();
         responding_.reset();
-        if (comm_) comm_->reset_traffic_stats();
+        if (comm_) {
+        comm_->reset_traffic_stats();
+        if (session_fd_cfg_.peer_ping_enabled && comm_->supports_peer_monitor() &&
+            !stage_.next_node_id.empty() && stage_.next_node_id != self_node_id_) {
+            comm_->start_peer_monitor(stage_.next_node_id, session_fd_cfg_.peer_ping_interval_ms,
+                                      session_fd_cfg_.peer_ping_timeout_ms);
+        }
+    }
         return ok;
     };
 
@@ -2068,7 +2194,14 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             reasoning_.truncate_kv_cache(prefix_len);
         }
         responding_.reset();
-        if (comm_) comm_->reset_traffic_stats();
+        if (comm_) {
+        comm_->reset_traffic_stats();
+        if (session_fd_cfg_.peer_ping_enabled && comm_->supports_peer_monitor() &&
+            !stage_.next_node_id.empty() && stage_.next_node_id != self_node_id_) {
+            comm_->start_peer_monitor(stage_.next_node_id, session_fd_cfg_.peer_ping_interval_ms,
+                                      session_fd_cfg_.peer_ping_timeout_ms);
+        }
+    }
 
         const size_t d_model      = static_cast<size_t>(reasoning_.get_config().d_model);
         const size_t delta_tokens = p_out.n_tokens - prefix_len;

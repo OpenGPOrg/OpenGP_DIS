@@ -68,13 +68,20 @@ class CoordinatorServer:
         self._pending_recovery: Dict[str, PlannedStage] = {}
         self._recovering_sessions: set = set()
         self._faulted_session_nodes: set = set()
+        self._session_stats: Dict[str, Dict[str, int]] = {}
 
     def _next_node_id(self) -> str:
         self._seq += 1
         return f"node-{self._seq:02d}"
 
     async def _send_json(self, ws: Any, payload: Dict[str, Any]) -> None:
-        await ws.send(json.dumps(payload))
+        raw = json.dumps(payload)
+        sid = payload.get("session_id")
+        if sid and sid in self._session_stats:
+            st = self._session_stats[sid]
+            st["ctrl_tx"] += 1
+            st["ws_tx_bytes"] += len(raw)
+        await ws.send(raw)
 
     async def _rpc(self, node: ConnectedNode, req: Dict[str, Any], timeout: float = 120.0) -> Dict[str, Any]:
         req_id = str(uuid.uuid4())
@@ -97,6 +104,52 @@ class CoordinatorServer:
         for nid in stale:
             log.warning("Removing stale node %s (no heartbeat > %.1fs)", nid, self.stale_timeout_sec)
             self._nodes.pop(nid, None)
+
+    async def _handle_peer_fault_report(
+        self,
+        session_id: str,
+        failed_node_id: str,
+        reason: str,
+        reporter_node_id: str,
+        step_id: int,
+    ) -> None:
+        # Edge Case #1: Verify failed_node via 1-shot WS PING_CHECK before expensive failover.
+        failed_node = self._nodes.get(failed_node_id)
+        reporter_node = self._nodes.get(reporter_node_id)
+        if failed_node and reporter_node:
+            try:
+                ping_resp = await self._rpc(failed_node, {"type": "PING_CHECK", "session_id": session_id}, timeout=2.0)
+                if ping_resp.get("ok", False):
+                    log.warning(
+                        "[FaultDetection] Asymmetric P2P fault (%s -> %s, reason=%s): %s is ALIVE via WS — attempting RECONNECT_PEER",
+                        reporter_node_id, failed_node_id, reason, failed_node_id,
+                    )
+                    r1 = await self._rpc(
+                        reporter_node,
+                        {"type": "RECONNECT_PEER", "session_id": session_id, "peer_node_id": failed_node_id},
+                        timeout=10.0,
+                    )
+                    r2 = await self._rpc(
+                        failed_node,
+                        {"type": "RECONNECT_PEER", "session_id": session_id, "peer_node_id": reporter_node_id},
+                        timeout=10.0,
+                    )
+                    if r1.get("ok", False) and r2.get("ok", False):
+                        log.info(
+                            "[FaultDetection] RECONNECT_PEER succeeded between %s <-> %s — avoiding failover",
+                            reporter_node_id, failed_node_id,
+                        )
+                        return
+            except Exception as exc:
+                log.warning("[FaultDetection] PING_CHECK/RECONNECT_PEER failed for %s: %s", failed_node_id, exc)
+
+        await self._broadcast_node_fault(
+            session_id=session_id,
+            failed_node_id=failed_node_id,
+            reason=reason,
+            reporter_node_id=reporter_node_id,
+            step_id=step_id,
+        )
 
     async def _broadcast_node_fault(
         self,
@@ -381,6 +434,14 @@ class CoordinatorServer:
                 if node_id and node_id in self._nodes:
                     self._nodes[node_id].last_seen = time.monotonic()
 
+                sid_in = msg.get("session_id")
+                if sid_in and sid_in in self._session_stats:
+                    st = self._session_stats[sid_in]
+                    st["ctrl_rx"] += 1
+                    st["ws_rx_bytes"] += len(raw)
+                    if msg.get("type") == "HEARTBEAT":
+                        st["hb_count"] += 1
+
                 req_id = msg.get("request_id")
                 if req_id and req_id in self._pending:
                     fut = self._pending.get(req_id)
@@ -405,7 +466,7 @@ class CoordinatorServer:
                     reason = str(msg.get("reason", "ack_timeout"))
                     step_id = int(msg.get("step_id", 0))
                     asyncio.create_task(
-                        self._broadcast_node_fault(
+                        self._handle_peer_fault_report(
                             session_id=sid,
                             failed_node_id=failed_nid,
                             reason=reason,
@@ -612,8 +673,15 @@ class CoordinatorServer:
             "kv_per_tok": kv_per_tok,
         }
         fd_cfg = session_cfg.get("fault_detection") or {}
-        coord_timeout_ms = float(fd_cfg.get("coordinator_timeout_ms", 5000))
-        self._session_timeout_sec[session_id] = max(1.0, coord_timeout_ms / 1000.0)
+        cm_cfg = session_cfg.get("communicator") or {}
+        peer_ping_active = bool(fd_cfg.get("peer_ping_enabled", False)) and str(cm_cfg.get("transport", "ipv4_tcp")) == "libp2p"
+        if peer_ping_active:
+            keepalive_sec = float(fd_cfg.get("active_coordinator_keepalive_sec", 30))
+            self._session_timeout_sec[session_id] = max(10.0, 2.0 * keepalive_sec)
+        else:
+            coord_timeout_ms = float(fd_cfg.get("coordinator_timeout_ms", 5000))
+            self._session_timeout_sec[session_id] = max(1.0, coord_timeout_ms / 1000.0)
+        self._session_stats[session_id] = {"hb_count": 0, "ctrl_rx": 0, "ctrl_tx": 0, "ws_rx_bytes": 0, "ws_tx_bytes": 0}
 
         # Phase A: Push Master's session_config so all nodes initialize the same transport & wire format
         async def prepare_one(st: PlannedStage) -> Dict[str, Any]:
@@ -764,6 +832,12 @@ class CoordinatorServer:
         if action == "UNLOAD_STAGE":
             # Deregister session before awaiting RPCs so Head's immediate WS close
             # or workers returning to IDLE cannot trigger spurious NODE_FAULT broadcasts.
+            st = self._session_stats.pop(session_id, None)
+            if st:
+                log.info(
+                    "[SessionStats] %s: hb_count=%d ctrl_rx=%d ctrl_tx=%d ws_rx_bytes=%d ws_tx_bytes=%d",
+                    session_id, st["hb_count"], st["ctrl_rx"], st["ctrl_tx"], st["ws_rx_bytes"], st["ws_tx_bytes"],
+                )
             self._sessions.pop(session_id, None)
             self._active_sessions.discard(session_id)
             self._session_timeout_sec.pop(session_id, None)

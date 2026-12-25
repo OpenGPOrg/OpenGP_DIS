@@ -119,11 +119,15 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
     }
 
     if (const JsonValue * fd = root.find("fault_detection")) {
-        out.fault_detection.mode                   = read_str(fd, "mode", out.fault_detection.mode);
-        out.fault_detection.ack_timeout_ms         = read_int(fd, "ack_timeout_ms", out.fault_detection.ack_timeout_ms);
-        out.fault_detection.coordinator_timeout_ms = read_int(fd, "coordinator_timeout_ms", out.fault_detection.coordinator_timeout_ms);
-        out.fault_detection.inference_heartbeat_ms = read_int(fd, "inference_heartbeat_ms", out.fault_detection.inference_heartbeat_ms);
-        out.fault_detection.poll_interval_ms       = read_int(fd, "poll_interval_ms", out.fault_detection.poll_interval_ms);
+        out.fault_detection.mode                             = read_str(fd, "mode", out.fault_detection.mode);
+        out.fault_detection.ack_timeout_ms                   = read_int(fd, "ack_timeout_ms", out.fault_detection.ack_timeout_ms);
+        out.fault_detection.coordinator_timeout_ms           = read_int(fd, "coordinator_timeout_ms", out.fault_detection.coordinator_timeout_ms);
+        out.fault_detection.inference_heartbeat_ms           = read_int(fd, "inference_heartbeat_ms", out.fault_detection.inference_heartbeat_ms);
+        out.fault_detection.poll_interval_ms                 = read_int(fd, "poll_interval_ms", out.fault_detection.poll_interval_ms);
+        out.fault_detection.peer_ping_enabled                = read_bool(fd, "peer_ping_enabled", out.fault_detection.peer_ping_enabled);
+        out.fault_detection.peer_ping_interval_ms            = read_int(fd, "peer_ping_interval_ms", out.fault_detection.peer_ping_interval_ms);
+        out.fault_detection.peer_ping_timeout_ms             = read_int(fd, "peer_ping_timeout_ms", out.fault_detection.peer_ping_timeout_ms);
+        out.fault_detection.active_coordinator_keepalive_sec = read_int(fd, "active_coordinator_keepalive_sec", out.fault_detection.active_coordinator_keepalive_sec);
     }
 
     if (const JsonValue * pc = root.find("passive_checkpoint")) {

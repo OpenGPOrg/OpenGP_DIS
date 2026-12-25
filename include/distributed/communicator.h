@@ -113,6 +113,21 @@ public:
     virtual CommTrafficStats get_traffic_stats() const = 0;
     virtual void reset_traffic_stats() = 0;
 
+    // Optional peer-delegated activity-gated health monitor (supported on libp2p via /ipfs/ping/1.0.0).
+    virtual bool supports_peer_monitor() const { return false; }
+    virtual void start_peer_monitor(const std::string & peer_node_id, int interval_ms, int timeout_ms) {
+        (void)peer_node_id; (void)interval_ms; (void)timeout_ms;
+    }
+    virtual void stop_peer_monitor(const std::string & peer_node_id) { (void)peer_node_id; }
+    virtual void stop_all_peer_monitors() {}
+    virtual bool poll_peer_monitor_fault(std::string & out_peer_node_id, std::string & out_reason) {
+        (void)out_peer_node_id; (void)out_reason; return false;
+    }
+    virtual bool reconnect_peer(const std::string & peer_node_id) { (void)peer_node_id; return false; }
+    virtual void get_peer_monitor_stats(uint64_t & out_pings_sent, uint64_t & out_pings_skipped) const {
+        out_pings_sent = 0; out_pings_skipped = 0;
+    }
+
     virtual void reset_links() = 0;
     virtual void close_all() = 0;
 };
