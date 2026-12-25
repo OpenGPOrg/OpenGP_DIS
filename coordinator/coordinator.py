@@ -99,7 +99,8 @@ class CoordinatorServer:
         now = time.monotonic()
         stale = [
             nid for nid, n in self._nodes.items()
-            if (now - n.last_seen) > self.stale_timeout_sec and n.session_id not in self._recovering_sessions
+            if (now - n.last_seen) > self._session_timeout_sec.get(n.session_id, self.stale_timeout_sec)
+            and n.session_id not in self._recovering_sessions
         ]
         for nid in stale:
             log.warning("Removing stale node %s (no heartbeat > %.1fs)", nid, self.stale_timeout_sec)
