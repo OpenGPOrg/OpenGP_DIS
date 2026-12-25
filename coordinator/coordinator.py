@@ -51,6 +51,8 @@ class ConnectedNode:
             cpu_threads=int(hw.get("cpu_threads", 1)),
             contribution_pct=self.contribution_pct,
             is_head=(self.node_id == head_node_id),
+            measured_bw_gbps=float(hw.get("measured_bw_gbps", 0.0) or 0.0),
+            measured_prefill_gflops=float(hw.get("measured_prefill_gflops", 0.0) or 0.0),
         )
 
 
@@ -254,8 +256,9 @@ class CoordinatorServer:
             free_vram = int(hw.get("free_vram_bytes", 0) * n.contribution_pct)
             free_ram = int(hw.get("free_ram_bytes", 0) * n.contribution_pct)
             is_gpu = hw.get("backend_kind", "CPU") != "CPU"
+            measured_bw = float(hw.get("measured_bw_gbps", 0.0) or 0.0)
             fits = (free_vram + free_ram) >= total_need if total_need > 0 else True
-            return (1 if fits else 0, 1 if is_gpu else 0, free_vram, free_ram)
+            return (1 if fits else 0, 1 if is_gpu else 0, measured_bw, free_vram, free_ram)
 
         candidates.sort(key=_score, reverse=True)
         return candidates[0]
@@ -514,6 +517,10 @@ class CoordinatorServer:
                                     "backend": n.hardware.get("backend_kind", "CPU"),
                                     "device": n.hardware.get("device_name", ""),
                                     "free_vram_mb": round(n.hardware.get("free_vram_bytes", 0) / 1048576.0, 1),
+                                    "measured_bw_gbps": round(float(n.hardware.get("measured_bw_gbps", 0.0) or 0.0), 1),
+                                    "measured_prefill_gflops": round(
+                                        float(n.hardware.get("measured_prefill_gflops", 0.0) or 0.0), 1
+                                    ),
                                     "models": n.available_models,
                                     "state": n.state,
                                 }
@@ -558,13 +565,17 @@ class CoordinatorServer:
 
         vram_mb = hw.get("free_vram_bytes", 0) / (1024.0 * 1024.0)
         ram_mb = hw.get("free_ram_bytes", 0) / (1024.0 * 1024.0)
+        meas_bw = float(hw.get("measured_bw_gbps", 0.0) or 0.0)
+        meas_gf = float(hw.get("measured_prefill_gflops", 0.0) or 0.0)
+        bench_str = f" | bw={meas_bw:.1f} GB/s | prefill={meas_gf:.1f} GFLOP/s" if meas_bw > 0.0 else ""
         log.info(
-            "Registered %s (%s | %s | free_vram=%.1f MB | free_ram=%.1f MB | endpoint=%s | models=%s)",
+            "Registered %s (%s | %s | free_vram=%.1f MB | free_ram=%.1f MB%s | endpoint=%s | models=%s)",
             node_id,
             hw.get("backend_kind", "CPU"),
             hw.get("device_name", ""),
             vram_mb,
             ram_mb,
+            bench_str,
             endpoint,
             models,
         )

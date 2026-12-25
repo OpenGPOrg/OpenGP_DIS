@@ -226,8 +226,15 @@ bool DistributedExecutor::init_and_register(const ExecutorConfig & cfg) {
     std::cout << "[Executor] Hardware : " << hw_.backend_kind << " | " << hw_.device_name << "\n"
               << "[Executor] Memory   : free_vram=" << (hw_.free_vram_bytes / (1024 * 1024))
               << " MB, free_ram=" << (hw_.free_ram_bytes / (1024 * 1024))
-              << " MB, contrib=" << static_cast<int>(cfg_.node.vram_contribution_pct * 100) << "%\n"
-              << "[Executor] Models   : " << models_map_.size() << " GGUF file(s) in '"
+              << " MB, contrib=" << static_cast<int>(cfg_.node.vram_contribution_pct * 100) << "%\n";
+    if (hw_.measured_bw_gbps > 0.0) {
+        char bbuf[160];
+        std::snprintf(bbuf, sizeof(bbuf),
+                      "[Executor] Benchmark: decode_bw=%.1f GB/s, prefill=%.1f GFLOP/s (calibrated in %.0f ms)\n",
+                      hw_.measured_bw_gbps, hw_.measured_prefill_gflops, hw_.benchmark_elapsed_ms);
+        std::cout << bbuf;
+    }
+    std::cout << "[Executor] Models   : " << models_map_.size() << " GGUF file(s) in '"
               << cfg_.node.models_dir << "'\n";
 
     while (!stop_requested_) {
@@ -251,6 +258,8 @@ bool DistributedExecutor::init_and_register(const ExecutorConfig & cfg) {
     hw_obj.set("free_ram_bytes", JsonValue::from_int(static_cast<int64_t>(hw_.free_ram_bytes)));
     hw_obj.set("total_ram_bytes", JsonValue::from_int(static_cast<int64_t>(hw_.total_ram_bytes)));
     hw_obj.set("cpu_threads", JsonValue::from_int(hw_.cpu_threads));
+    hw_obj.set("measured_bw_gbps", JsonValue::from_double(hw_.measured_bw_gbps));
+    hw_obj.set("measured_prefill_gflops", JsonValue::from_double(hw_.measured_prefill_gflops));
 
     JsonValue models_arr = JsonValue::array();
     for (const auto & kv : models_map_) {

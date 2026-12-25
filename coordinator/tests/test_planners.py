@@ -270,6 +270,84 @@ class TestLayerPlanners(unittest.TestCase):
         self.assertIsNotNone(chosen)
         self.assertEqual(chosen.node_id, "standby-big")
 
+    def test_empirical_benchmark_overrides_static_vram_tiers(self) -> None:
+        # Compare a 16 GB older/slower GPU (measured 180 GB/s) against a 12 GB faster GPU
+        # (measured 520 GB/s). Without benchmarks, static VRAM tiers would prefer the 16 GB GPU.
+        head = make_laptop_cpu("head-cpu")
+        head.measured_bw_gbps = 14.5
+        head.measured_prefill_gflops = 32.0
+
+        slow_big_gpu = make_rtx_4070_ti("gpu-16g-slow")
+        slow_big_gpu.measured_bw_gbps = 180.0
+        slow_big_gpu.measured_prefill_gflops = 4000.0
+
+        fast_12g_gpu = make_small_gpu("gpu-12g-fast", free_vram_mb=11000, total_vram_mb=12288)
+        fast_12g_gpu.measured_bw_gbps = 520.0
+        fast_12g_gpu.measured_prefill_gflops = 18000.0
+
+        for strat in ("greedy", "optimal"):
+            with self.subTest(strategy=strat):
+                stages = plan_pipeline_stages(
+                    candidates=[head, slow_big_gpu, fast_12g_gpu],
+                    head_node_id=head.node_id,
+                    n_layers=self.n_layers,
+                    layer_weight_bytes=self.layer_weights,
+                    kv_bytes_per_tok_attn=self.kv_per_tok,
+                    requested_ctx_size=self.ctx_size,
+                    strategy=strat,
+                    lm_head_bytes=self.lm_head_bytes,
+                    d_model=self.d_model,
+                )
+                self._assert_valid_ring(stages, self.n_layers)
+                # Faster measured GPU must be placed at Tail (owning lm_head) and get more layers
+                self.assertEqual(stages[-1].node_id, fast_12g_gpu.node_id)
+                self.assertTrue(stages[-1].lm_head_on_tail)
+                by_id = {s.node_id: s.layer_end - s.layer_start for s in stages}
+                self.assertGreater(by_id[fast_12g_gpu.node_id], by_id[slow_big_gpu.node_id])
+                self.assertEqual(by_id[head.node_id], 1)
+
+        # Base planner must stay strictly untouched (ignores measured_bw_gbps)
+        base_stages = plan_pipeline_stages(
+            candidates=[head, slow_big_gpu],
+            head_node_id=head.node_id,
+            n_layers=self.n_layers,
+            layer_weight_bytes=self.layer_weights,
+            kv_bytes_per_tok_attn=self.kv_per_tok,
+            requested_ctx_size=self.ctx_size,
+            strategy="base",
+            lm_head_bytes=self.lm_head_bytes,
+            d_model=self.d_model,
+        )
+        self.assertEqual(base_stages[0].layer_end, 2)
+        self.assertFalse(base_stages[0].lm_head_on_tail)
+
+    def test_connected_node_maps_benchmark_fields(self) -> None:
+        from coordinator import ConnectedNode
+
+        cn = ConnectedNode(
+            node_id="node-01",
+            ws=None,
+            endpoint="127.0.0.1:9001",
+            hardware={
+                "backend_kind": "CUDA",
+                "device_name": "RTX 4070 Ti SUPER",
+                "is_gpu": True,
+                "is_igpu": False,
+                "free_vram_bytes": 15 * 1024 ** 3,
+                "total_vram_bytes": 16 * 1024 ** 3,
+                "free_ram_bytes": 32 * 1024 ** 3,
+                "total_ram_bytes": 64 * 1024 ** 3,
+                "cpu_threads": 16,
+                "measured_bw_gbps": 584.2,
+                "measured_prefill_gflops": 21500.0,
+            },
+            available_models=["test.gguf"],
+            contribution_pct=0.85,
+        )
+        cand = cn.to_candidate("node-02")
+        self.assertAlmostEqual(cand.measured_bw_gbps, 584.2)
+        self.assertAlmostEqual(cand.measured_prefill_gflops, 21500.0)
+
 
 if __name__ == "__main__":
     unittest.main()

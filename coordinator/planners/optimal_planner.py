@@ -113,8 +113,8 @@ class OptimalLayerPlanner(LayerPlannerStrategy):
         ranked_workers = sorted(
             workers,
             key=lambda w: (
-                2 if is_discrete_gpu(w) else (1 if w.is_gpu else 0),
                 estimate_bandwidth_gbps(w),
+                2 if is_discrete_gpu(w) else (1 if w.is_gpu else 0),
                 effective_memory_budget(w),
             ),
             reverse=True,

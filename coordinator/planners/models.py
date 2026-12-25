@@ -20,6 +20,8 @@ class NodeCandidate:
     cpu_threads: int
     contribution_pct: float
     is_head: bool = False
+    measured_bw_gbps: float = 0.0
+    measured_prefill_gflops: float = 0.0
 
 
 @dataclass

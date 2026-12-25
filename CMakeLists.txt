@@ -99,6 +99,7 @@ set(OPENGP_DISTRIBUTED_SOURCES
     src/server/mini_json.cpp
     src/server/http_server.cpp
     src/distributed/config.cpp
+    src/distributed/node_benchmark.cpp
     src/distributed/system_probe.cpp
     src/distributed/communicator.cpp
     src/distributed/tcp_connection.cpp

@@ -50,9 +50,12 @@ def effective_memory_budget(node: NodeCandidate) -> int:
 def estimate_bandwidth_gbps(node: NodeCandidate) -> float:
     """
     Estimate effective memory bandwidth (GB/s) for decode-time GEMV latency modeling.
-    Decode is strongly memory-bandwidth bound, so device tier + VRAM/thread class
-    gives a much better latency proxy than raw memory capacity alone.
+    Uses empirical startup Q4_K micro-benchmark measurement when reported by the node,
+    falling back to hardware-tier heuristics for older/unbenchmarked nodes.
     """
+    if float(node.measured_bw_gbps or 0.0) > 0.0:
+        return max(0.5, float(node.measured_bw_gbps))
+
     if is_discrete_gpu(node):
         vram_gb = max(1.0, node.total_vram_bytes / float(1024 ** 3))
         if node.backend_kind.upper() == "CUDA":
@@ -87,7 +90,12 @@ def estimate_lm_head_ms(node: NodeCandidate, lm_head_bytes: int, d_model: int) -
     """Estimate decode time (ms) for the output lm_head projection + sampling on `node`."""
     eff_bytes = lm_head_bytes if lm_head_bytes > 0 else max(128 * 1024 * 1024, max(1, d_model) * 65536)
     bw_bytes_per_ms = estimate_bandwidth_gbps(node) * 1e6
-    eff_factor = 0.85 if is_discrete_gpu(node) else (0.55 if node.is_gpu else 0.35)
+    if float(node.measured_bw_gbps or 0.0) > 0.0:
+        # Measured bandwidth already captures Q4_K matvec efficiency; apply only a mild
+        # discount for large-vocab output.weight + softmax/top-k sampling overhead.
+        eff_factor = 0.90 if is_discrete_gpu(node) else (0.80 if node.is_gpu else 0.75)
+    else:
+        eff_factor = 0.85 if is_discrete_gpu(node) else (0.55 if node.is_gpu else 0.35)
     return (float(eff_bytes) / (bw_bytes_per_ms * eff_factor)) + (0.4 if is_discrete_gpu(node) else 3.0)
 
 

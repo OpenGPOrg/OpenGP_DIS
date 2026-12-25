@@ -1,8 +1,10 @@
 #include "distributed/system_probe.h"
+#include "distributed/node_benchmark.h"
 #include "reasoner/backend_selector.h"
 #include "reasoner/weight_store.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "gguf.h"
 
 #include <cstdlib>
@@ -98,6 +100,14 @@ HardwareProfile probe_hardware(reasoner::DevicePreference pref, int gpu_id, int 
             hp.free_vram_bytes  = free_vram;
             hp.total_vram_bytes = total_vram;
 
+            NodeBenchmarkResult bench = run_node_benchmark(
+                sel.backend, !sel.is_igpu, free_vram, sel.label, /*verbose=*/true);
+            if (bench.ok) {
+                hp.measured_bw_gbps        = bench.decode_bw_gbps;
+                hp.measured_prefill_gflops = bench.prefill_gflops;
+                hp.benchmark_elapsed_ms    = bench.elapsed_ms;
+            }
+
             // Free temporary probe handle immediately so 0 MB VRAM remains locked while idle
             ggml_backend_free(sel.backend);
             return hp;
@@ -108,6 +118,19 @@ HardwareProfile probe_hardware(reasoner::DevicePreference pref, int gpu_id, int 
     hp.device_name  = "CPU (" + std::to_string(n_cpu) + " threads)";
     hp.is_gpu       = false;
     hp.is_igpu      = false;
+
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    if (cpu) {
+        ggml_backend_cpu_set_n_threads(cpu, n_cpu);
+        NodeBenchmarkResult bench = run_node_benchmark(
+            cpu, /*is_discrete_gpu=*/false, /*free_vram_bytes=*/0, hp.device_name, /*verbose=*/true);
+        if (bench.ok) {
+            hp.measured_bw_gbps        = bench.decode_bw_gbps;
+            hp.measured_prefill_gflops = bench.prefill_gflops;
+            hp.benchmark_elapsed_ms    = bench.elapsed_ms;
+        }
+        ggml_backend_free(cpu);
+    }
     return hp;
 }
 
