@@ -928,67 +928,91 @@ void DistributedExecutor::handle_recover_stage(const JsonValue & msg) {
 
         const auto t_replay_start = std::chrono::steady_clock::now();
         size_t replayed_tokens = 0;
-        constexpr size_t kReplaySubBatch = 8;
+
+        // Concatenate all restored checkpoint blobs into one full ActivationPacket
+        // to eliminate repeated ggml_gallocr reallocations and stream weights once per pass.
+        reasoner::ActivationPacket full_in;
+        full_in.next_layer         = st.layer_start;
+        full_in.final_norm_applied = false;
+        bool has_data = false;
         for (const auto & b : blobs) {
             std::vector<WireActivationMsg> msgs;
             if (!unpack_activation_batch(b.payload, max_bytes, msgs)) continue;
-
-            // Concatenate all unpacked activations in this checkpoint blob, then replay in small sub-batches
-            // so we can send Coordinator heartbeats between passes and avoid stale-node pruning on slow CPUs.
-            reasoner::ActivationPacket batched_in;
-            batched_in.next_layer         = st.layer_start;
-            batched_in.final_norm_applied = false;
-            bool has_data = false;
             for (const auto & am : msgs) {
                 reasoner::ActivationPacket pin;
                 if (!decode_activation_packet(am, pin)) continue;
                 if (!has_data) {
-                    batched_in.d_model = pin.d_model;
-                    has_data           = true;
-                } else if (pin.d_model != batched_in.d_model) {
+                    full_in.d_model = pin.d_model;
+                    has_data        = true;
+                } else if (pin.d_model != full_in.d_model) {
                     continue;
                 }
-                batched_in.hidden_states.insert(batched_in.hidden_states.end(),
-                                                pin.hidden_states.begin(), pin.hidden_states.end());
-                batched_in.pos_ids.insert(batched_in.pos_ids.end(),
-                                          pin.pos_ids.begin(), pin.pos_ids.end());
-                batched_in.n_tokens += pin.n_tokens;
+                full_in.hidden_states.insert(full_in.hidden_states.end(),
+                                             pin.hidden_states.begin(), pin.hidden_states.end());
+                full_in.pos_ids.insert(full_in.pos_ids.end(),
+                                       pin.pos_ids.begin(), pin.pos_ids.end());
+                full_in.n_tokens += pin.n_tokens;
             }
-            if (has_data && batched_in.n_tokens > 0) {
-                bool blob_ok = true;
-                for (size_t off = 0; off < batched_in.n_tokens; off += kReplaySubBatch) {
-                    const size_t cnt = std::min(kReplaySubBatch, batched_in.n_tokens - off);
-                    reasoner::ActivationPacket sub_in;
-                    sub_in.d_model            = batched_in.d_model;
-                    sub_in.next_layer         = st.layer_start;
-                    sub_in.final_norm_applied = false;
-                    sub_in.n_tokens           = cnt;
-                    const size_t h_off = off * batched_in.d_model;
-                    const size_t h_end = h_off + cnt * batched_in.d_model;
-                    sub_in.hidden_states.assign(
-                        batched_in.hidden_states.begin() + static_cast<std::ptrdiff_t>(h_off),
-                        batched_in.hidden_states.begin() + static_cast<std::ptrdiff_t>(h_end));
-                    sub_in.pos_ids.assign(
-                        batched_in.pos_ids.begin() + static_cast<std::ptrdiff_t>(off),
-                        batched_in.pos_ids.begin() + static_cast<std::ptrdiff_t>(off + cnt));
+        }
 
-                    reasoner::ActivationPacket sub_out;
-                    if (!reasoning_.forward_packet(sub_in, sub_out)) {
-                        std::fprintf(stderr, "[-] [Recovery] Failed replaying batched checkpoint pos=%u off=%zu (%zu toks)\n",
-                                     b.start_pos, off, cnt);
-                        blob_ok = false;
+        if (has_data && full_in.n_tokens > 0) {
+            // Keep Coordinator WS alive independently of the compute call via a lightweight heartbeat thread.
+            std::atomic<bool> hb_stop{false};
+            std::thread hb_thread([&]() {
+                int ticks = 0;
+                while (!hb_stop.load()) {
+                    ::poll(nullptr, 0, 200);
+                    if (++ticks >= 10 && !hb_stop.load()) { // ~2s interval
+                        send_heartbeat("ASSIGNED", st.session_id);
+                        ticks = 0;
+                    }
+                }
+            });
+
+            // Single-shot replay up to 512 tokens per forward pass to bound peak scratch RAM on CPU nodes.
+            constexpr size_t kMaxBatchTokens = 512;
+            if (full_in.n_tokens <= kMaxBatchTokens) {
+                reasoner::ActivationPacket full_out;
+                if (reasoning_.forward_packet(full_in, full_out)) {
+                    replayed_tokens = full_in.n_tokens;
+                } else {
+                    std::fprintf(stderr, "[-] [Recovery] Failed single-shot batched replay (%zu toks)\n",
+                                 full_in.n_tokens);
+                }
+            } else {
+                for (size_t off = 0; off < full_in.n_tokens; off += kMaxBatchTokens) {
+                    const size_t cnt = std::min(kMaxBatchTokens, full_in.n_tokens - off);
+                    reasoner::ActivationPacket chunk_in;
+                    chunk_in.d_model            = full_in.d_model;
+                    chunk_in.next_layer         = st.layer_start;
+                    chunk_in.final_norm_applied = false;
+                    chunk_in.n_tokens           = cnt;
+                    const size_t h_off = off * full_in.d_model;
+                    const size_t h_end = h_off + cnt * full_in.d_model;
+                    chunk_in.hidden_states.assign(
+                        full_in.hidden_states.begin() + static_cast<std::ptrdiff_t>(h_off),
+                        full_in.hidden_states.begin() + static_cast<std::ptrdiff_t>(h_end));
+                    chunk_in.pos_ids.assign(
+                        full_in.pos_ids.begin() + static_cast<std::ptrdiff_t>(off),
+                        full_in.pos_ids.begin() + static_cast<std::ptrdiff_t>(off + cnt));
+
+                    reasoner::ActivationPacket chunk_out;
+                    if (!reasoning_.forward_packet(chunk_in, chunk_out)) {
+                        std::fprintf(stderr, "[-] [Recovery] Failed batched replay chunk off=%zu (%zu toks)\n",
+                                     off, cnt);
                         break;
                     }
                     replayed_tokens += cnt;
-                    send_heartbeat("ASSIGNED", st.session_id);
                 }
-                if (!blob_ok) break;
             }
+
+            hb_stop.store(true);
+            hb_thread.join();
         }
         const auto replay_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t_replay_start).count();
         std::cout << "[Recovery] Hydrated " << blobs.size() << " checkpoint(s) ("
-                  << replayed_tokens << " tok(s) in " << replay_ms << " ms) from group=" << group_key
+                  << replayed_tokens << " tok(s) in " << replay_ms << " ms, batched) from group=" << group_key
                   << " -> n_past=" << reasoning_.get_kv_cache().get_n_past() << "\n" << std::flush;
     } else {
         std::fprintf(stderr, "[!] [Recovery] No passive checkpoints restored for group=%s (n_past=0; relying on tail replay)\n",
