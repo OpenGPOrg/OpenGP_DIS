@@ -348,6 +348,11 @@ bool ActivationCheckpointBuffer::enabled() const {
     return enabled_;
 }
 
+void ActivationCheckpointBuffer::set_verbose(bool verbose) {
+    std::lock_guard<std::mutex> lk(mu_);
+    verbose_ = verbose;
+}
+
 std::string ActivationCheckpointBuffer::group_key() const {
     std::lock_guard<std::mutex> lk(mu_);
     return group_key_;
@@ -463,9 +468,11 @@ void ActivationCheckpointBuffer::upload_loop() {
                 std::remove_if(tail_items_.begin(), tail_items_.end(),
                                [&](const BufferedItem & it) { return it.end_pos <= job.end_pos; }),
                 tail_items_.end());
-            std::fprintf(stdout, "[Checkpoint] Stored %s/%s (pos=[%u..%u), %u toks, %zu bytes)\n",
-                         job.group_key.c_str(), job.cp_id.c_str(),
-                         job.start_pos, job.end_pos, job.n_tokens, job.blob.size());
+            if (verbose_) {
+                std::fprintf(stdout, "[Checkpoint] Stored %s/%s (pos=[%u..%u), %u toks, %zu bytes)\n",
+                             job.group_key.c_str(), job.cp_id.c_str(),
+                             job.start_pos, job.end_pos, job.n_tokens, job.blob.size());
+            }
         } else {
             // Keep items in RAM (mark unqueued) so direct tail replay from prev_node_id still has them.
             std::lock_guard<std::mutex> lk(mu_);

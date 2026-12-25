@@ -95,6 +95,8 @@ public:
 
     void stop_session();
 
+    void set_verbose(bool verbose);
+
     void record_step(const WireActivationMsg & msg);
 
     // Returns all buffered activations whose start position >= from_pos, ordered by start_pos.
@@ -127,6 +129,7 @@ private:
     std::condition_variable                cv_;
     bool                                   running_           = false;
     bool                                   enabled_           = false;
+    bool                                   verbose_           = true;
     PassiveCheckpointConfig                cfg_;
     std::string                            group_key_;
     size_t                                 max_payload_bytes_ = 64ULL * 1024ULL * 1024ULL;

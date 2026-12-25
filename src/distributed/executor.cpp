@@ -1402,6 +1402,7 @@ int DistributedExecutor::run_worker(const ExecutorConfig & cfg) {
 
 int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadPromptOptions & popts) {
     if (!init_and_register(cfg)) return 1;
+    checkpoint_buf_.set_verbose(false);
 
     if (models_map_.find(popts.model_id) == models_map_.end()) {
         std::fprintf(stderr, "[-] Head node does not have model '%s' in '%s'\n",
@@ -1784,6 +1785,7 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
 
 int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadPromptOptions & popts) {
     if (!init_and_register(cfg)) return 1;
+    checkpoint_buf_.set_verbose(true);
 
     if (models_map_.find(popts.model_id) == models_map_.end()) {
         std::fprintf(stderr, "[-] Head node does not have model '%s' in '%s'\n",
