@@ -1,5 +1,6 @@
 #include "distributed/fault_detector.h"
 
+#include <algorithm>
 #include <set>
 
 namespace opengp {
@@ -26,11 +27,29 @@ int jint_fd(const server::JsonValue & obj, const char * key, int def = 0) {
 AckTimeoutStrategy::AckTimeoutStrategy(int ack_timeout_ms)
     : ack_timeout_ms_(ack_timeout_ms > 0 ? ack_timeout_ms : 5000) {}
 
+int AckTimeoutStrategy::effective_timeout_ms(size_t payload_bytes) const {
+    // Small frames (all single-token decode packets <= 64 KiB) keep exact ack_timeout_ms_.
+    constexpr size_t   kSmallFrameThresholdBytes = 64ULL * 1024ULL;
+    // Conservative 64 KiB/s (~0.52 Mbps) WAN transfer floor for multi-token Prefill bursts.
+    constexpr uint64_t kMinWanBytesPerSec        = 64ULL * 1024ULL;
+    const uint64_t     kMaxTimeoutMs             = static_cast<uint64_t>(std::max(ack_timeout_ms_, 120000));
+
+    if (payload_bytes <= kSmallFrameThresholdBytes) {
+        return ack_timeout_ms_;
+    }
+    const uint64_t excess_bytes = static_cast<uint64_t>(payload_bytes - kSmallFrameThresholdBytes);
+    const uint64_t extra_ms     = ((excess_bytes * 1000ULL) + kMinWanBytesPerSec - 1ULL) / kMinWanBytesPerSec;
+    const uint64_t total_ms     = static_cast<uint64_t>(ack_timeout_ms_) + extra_ms;
+    return static_cast<int>(std::min(total_ms, kMaxTimeoutMs));
+}
+
 void AckTimeoutStrategy::on_packet_sent(const std::string & peer_id,
                                         uint32_t            packet_id,
-                                        uint32_t            step_id) {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(ack_timeout_ms_);
+                                        uint32_t            step_id,
+                                        size_t              payload_bytes) {
+    const int  timeout_ms = effective_timeout_ms(payload_bytes);
+    const auto deadline   = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(timeout_ms);
     pending_[std::make_pair(peer_id, packet_id)] = PendingAck{step_id, deadline, false};
 }
 
@@ -72,10 +91,12 @@ void AckTimeoutStrategy::reset_session(const std::string & session_id) {
 
 void CoordinatorHealthStrategy::on_packet_sent(const std::string & peer_id,
                                                uint32_t            packet_id,
-                                               uint32_t            step_id) {
+                                               uint32_t            step_id,
+                                               size_t              payload_bytes) {
     (void)peer_id;
     (void)packet_id;
     (void)step_id;
+    (void)payload_bytes;
 }
 
 void CoordinatorHealthStrategy::on_ack_received(const std::string & peer_id,
@@ -137,9 +158,10 @@ bool CompositeFaultStrategy::requires_ack() const {
 
 void CompositeFaultStrategy::on_packet_sent(const std::string & peer_id,
                                             uint32_t            packet_id,
-                                            uint32_t            step_id) {
+                                            uint32_t            step_id,
+                                            size_t              payload_bytes) {
     for (auto & s : strategies_) {
-        if (s) s->on_packet_sent(peer_id, packet_id, step_id);
+        if (s) s->on_packet_sent(peer_id, packet_id, step_id, payload_bytes);
     }
 }
 
@@ -241,22 +263,24 @@ void FaultDetectionFacade::reset_session(const std::string & session_id) {
 }
 
 uint32_t FaultDetectionFacade::register_outgoing_packet(const std::string & peer_id,
-                                                        uint32_t            step_id) {
+                                                        uint32_t            step_id,
+                                                        size_t              payload_bytes) {
     std::lock_guard<std::mutex> lk(mu_);
     const uint32_t pid = next_packet_id_++;
     if (next_packet_id_ == 0) next_packet_id_ = 1;
     if (strategy_) {
-        strategy_->on_packet_sent(peer_id, pid, step_id);
+        strategy_->on_packet_sent(peer_id, pid, step_id, payload_bytes);
     }
     return pid;
 }
 
 void FaultDetectionFacade::register_outgoing_packet_with_id(const std::string & peer_id,
                                                             uint32_t            packet_id,
-                                                            uint32_t            step_id) {
+                                                            uint32_t            step_id,
+                                                            size_t              payload_bytes) {
     std::lock_guard<std::mutex> lk(mu_);
     if (strategy_) {
-        strategy_->on_packet_sent(peer_id, packet_id, step_id);
+        strategy_->on_packet_sent(peer_id, packet_id, step_id, payload_bytes);
     }
 }
 

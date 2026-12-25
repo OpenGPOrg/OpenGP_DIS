@@ -4,6 +4,7 @@
 #include "server/mini_json.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -35,7 +36,8 @@ public:
 
     virtual void on_packet_sent(const std::string & peer_id,
                                 uint32_t            packet_id,
-                                uint32_t            step_id) = 0;
+                                uint32_t            step_id,
+                                size_t              payload_bytes = 0) = 0;
     virtual void on_ack_received(const std::string & peer_id,
                                  uint32_t            packet_id) = 0;
     virtual void on_coordinator_event(const server::JsonValue & msg) = 0;
@@ -53,12 +55,18 @@ public:
 
     void on_packet_sent(const std::string & peer_id,
                         uint32_t            packet_id,
-                        uint32_t            step_id) override;
+                        uint32_t            step_id,
+                        size_t              payload_bytes = 0) override;
     void on_ack_received(const std::string & peer_id,
                          uint32_t            packet_id) override;
     void on_coordinator_event(const server::JsonValue & msg) override;
     std::vector<FaultEvent> tick(std::chrono::steady_clock::time_point now) override;
     void reset_session(const std::string & session_id) override;
+
+    // Scales the base ack_timeout_ms_ for large frames (> 64 KiB, e.g. multi-token Prefill)
+    // so slow WAN links do not trigger false-positive ack_timeout faults while small decode
+    // packets keep the exact configured ack_timeout_ms_.
+    int effective_timeout_ms(size_t payload_bytes) const;
 
 private:
     struct PendingAck {
@@ -80,7 +88,8 @@ public:
 
     void on_packet_sent(const std::string & peer_id,
                         uint32_t            packet_id,
-                        uint32_t            step_id) override;
+                        uint32_t            step_id,
+                        size_t              payload_bytes = 0) override;
     void on_ack_received(const std::string & peer_id,
                          uint32_t            packet_id) override;
     void on_coordinator_event(const server::JsonValue & msg) override;
@@ -102,7 +111,8 @@ public:
 
     void on_packet_sent(const std::string & peer_id,
                         uint32_t            packet_id,
-                        uint32_t            step_id) override;
+                        uint32_t            step_id,
+                        size_t              payload_bytes = 0) override;
     void on_ack_received(const std::string & peer_id,
                          uint32_t            packet_id) override;
     void on_coordinator_event(const server::JsonValue & msg) override;
@@ -125,10 +135,13 @@ public:
     std::string strategy_name() const;
 
     void reset_session(const std::string & session_id);
-    uint32_t register_outgoing_packet(const std::string & peer_id, uint32_t step_id);
+    uint32_t register_outgoing_packet(const std::string & peer_id,
+                                      uint32_t            step_id,
+                                      size_t              payload_bytes = 0);
     void register_outgoing_packet_with_id(const std::string & peer_id,
                                           uint32_t            packet_id,
-                                          uint32_t            step_id);
+                                          uint32_t            step_id,
+                                          size_t              payload_bytes = 0);
     void register_incoming_ack(const std::string & peer_id, uint32_t packet_id);
     void ingest_coordinator_event(const server::JsonValue & msg);
 

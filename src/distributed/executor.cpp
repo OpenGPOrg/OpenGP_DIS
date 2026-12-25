@@ -1461,8 +1461,9 @@ void DistributedExecutor::worker_data_loop() {
             }
             checkpoint_buf_.record_step(out_msg);
             if (fault_detector_.uses_ack()) {
+                const size_t wire_bytes = out_msg.payload.size() + out_msg.pos_ids.size() * sizeof(int32_t);
                 fault_detector_.register_outgoing_packet_with_id(
-                    stage_.next_node_id, in_msg.step_id, in_msg.step_id);
+                    stage_.next_node_id, in_msg.step_id, in_msg.step_id, wire_bytes);
                 if (!wait_for_ack_from(stage_.next_node_id, in_msg.step_id)) {
                     continue;
                 }
@@ -1595,7 +1596,9 @@ bool DistributedExecutor::execute_distributed_step(const std::vector<float> &   
         bool ack_ok    = true;
         auto t_ack0    = clk::now();
         if (fault_detector_.uses_ack()) {
-            fault_detector_.register_outgoing_packet_with_id(stage_.next_node_id, step_id, step_id);
+            const size_t wire_bytes = out_msg.payload.size() + out_msg.pos_ids.size() * sizeof(int32_t);
+            fault_detector_.register_outgoing_packet_with_id(
+                stage_.next_node_id, step_id, step_id, wire_bytes);
             WireActivationMsg piggyback;
             if (!wait_for_ack_from(stage_.next_node_id, step_id,
                                    (stage_.prev_node_id == stage_.next_node_id) ? &piggyback : nullptr)) {
