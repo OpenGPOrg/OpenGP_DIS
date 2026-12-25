@@ -325,9 +325,29 @@ class CoordinatorServer:
                 st.head_node_id = stages[0].node_id
             peer_dir = {st.node_id: st.endpoint for st in stages}
 
-            # Pull major checkpoints from passive RS+Kademlia cluster into replacement KV cache
+            # Run RECOVER_STAGE on replacement and UPDATE_NEIGHBORS on surviving stages in parallel
+            # so both sides call prepare_links() simultaneously (enables direct IPv6 UDP hole-punching
+            # through stateful firewalls without requiring a relay hop).
             group_key = f"{session_id}_{failed_stage.layer_start - 1}"
-            rec_resp = await self._rpc(
+
+            async def update_neighbor(st: PlannedStage) -> Dict[str, Any]:
+                node = self._nodes.get(st.node_id)
+                if not node:
+                    return {"ok": True}
+                return await self._rpc(
+                    node,
+                    {
+                        "type": "UPDATE_NEIGHBORS",
+                        "session_id": session_id,
+                        "prev_node_id": st.prev_node_id,
+                        "next_node_id": st.next_node_id,
+                        "head_node_id": st.head_node_id,
+                        "peer_directory": peer_dir,
+                    },
+                    timeout=30.0,
+                )
+
+            recover_coro = self._rpc(
                 repl,
                 {
                     "type": "RECOVER_STAGE",
@@ -347,29 +367,12 @@ class CoordinatorServer:
                 },
                 timeout=180.0,
             )
+            neighbor_coros = [update_neighbor(st) for st in stages if st.node_id != new_stage.node_id]
+            results = await asyncio.gather(recover_coro, *neighbor_coros)
+            rec_resp = results[0]
             if not rec_resp.get("ok", False):
                 raise RuntimeError(f"RECOVER_STAGE failed: {rec_resp.get('error', '')}")
             major_n_past = int(rec_resp.get("n_past", 0))
-
-            # Update surviving neighbors' ring pointers & links
-            for st in stages:
-                if st.node_id == new_stage.node_id:
-                    continue
-                node = self._nodes.get(st.node_id)
-                if not node:
-                    continue
-                await self._rpc(
-                    node,
-                    {
-                        "type": "UPDATE_NEIGHBORS",
-                        "session_id": session_id,
-                        "prev_node_id": st.prev_node_id,
-                        "next_node_id": st.next_node_id,
-                        "head_node_id": st.head_node_id,
-                        "peer_directory": peer_dir,
-                    },
-                    timeout=30.0,
-                )
 
             # Have upstream prev_node send any unflushed in-memory tail directly to replacement
             prev_node = self._nodes.get(new_stage.prev_node_id)
