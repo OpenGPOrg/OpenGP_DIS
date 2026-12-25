@@ -97,9 +97,11 @@ class CoordinatorServer:
 
     def _prune_stale_nodes(self) -> None:
         now = time.monotonic()
+        session_nodes = {st.node_id for stages in self._sessions.values() for st in stages}
         stale = [
             nid for nid, n in self._nodes.items()
-            if (now - n.last_seen) > self._session_timeout_sec.get(n.session_id, self.stale_timeout_sec)
+            if nid not in session_nodes
+            and (now - n.last_seen) > self._session_timeout_sec.get(n.session_id, self.stale_timeout_sec)
             and n.session_id not in self._recovering_sessions
         ]
         for nid in stale:
@@ -564,8 +566,16 @@ class CoordinatorServer:
         if not node:
             return
         node.last_seen = time.monotonic()
-        node.state = str(msg.get("state", node.state))
-        node.session_id = str(msg.get("session_id", node.session_id))
+        hb_state = str(msg.get("state", "")).strip()
+        hb_sid = str(msg.get("session_id", "")).strip()
+        if node.session_id and node.session_id in self._sessions:
+            if hb_sid == node.session_id and hb_state:
+                node.state = hb_state
+        else:
+            if hb_state:
+                node.state = hb_state
+            if hb_sid:
+                node.session_id = hb_sid
         node.vram_used_bytes = int(msg.get("vram_used_bytes", node.vram_used_bytes))
 
     async def _on_inference_request(self, msg: Dict[str, Any]) -> None:
@@ -800,6 +810,8 @@ class CoordinatorServer:
             n = self._nodes.get(st.node_id)
             if n:
                 n.last_seen = ready_now
+                n.session_id = session_id
+                n.state = "ASSIGNED"
         self._active_sessions.add(session_id)
         await self._send_json(
             head.ws,
