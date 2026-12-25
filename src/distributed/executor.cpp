@@ -1229,7 +1229,17 @@ void DistributedExecutor::worker_data_loop() {
                     awaiting_tail_replay_.store(false);
                 }
             } else {
-                ::poll(nullptr, 0, poll_ms);
+                WireActivationMsg stale_msg;
+                if (!comm_->recv_packet(stage_.prev_node_id, stale_msg, poll_ms)) {
+                    continue;
+                }
+                // Discard stale ACT_INTERMEDIATE while paused; Head will retry cleanly after RESUME_SESSION
+                if (stale_msg.msg_type == WireMsgType::ACT_ACK) {
+                    uint32_t ack_pid = 0;
+                    if (decode_ack(stale_msg, ack_pid)) {
+                        fault_detector_.register_incoming_ack(stage_.prev_node_id, ack_pid);
+                    }
+                }
             }
             continue;
         }
@@ -1570,7 +1580,7 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
                 if (!wait_for_ack_from(stage_.next_node_id, step_id,
                                        (stage_.prev_node_id == stage_.next_node_id) ? &piggyback : nullptr)) {
                     ack_ok = false;
-                } else if (piggyback.msg_type == WireMsgType::ACT_FINAL_HIDDEN) {
+                } else if (piggyback.msg_type == WireMsgType::ACT_FINAL_HIDDEN && piggyback.step_id == step_id) {
                     final_msg = std::move(piggyback);
                     got_final = true;
                 }
@@ -1616,6 +1626,12 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
                         if (decode_ack(final_msg, ack_pid)) {
                             fault_detector_.register_incoming_ack(stage_.prev_node_id, ack_pid);
                         }
+                        continue;
+                    }
+                    if (final_msg.msg_type != WireMsgType::ACT_FINAL_HIDDEN || final_msg.step_id != step_id) {
+                        std::fprintf(stderr,
+                                     "[!] [Recovery] Head dropped stale/duplicate packet (type=%u, step=%u, expected=%u)\n",
+                                     static_cast<unsigned>(final_msg.msg_type), final_msg.step_id, step_id);
                         continue;
                     }
                     got_final = true;
@@ -2003,7 +2019,7 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
                 if (!wait_for_ack_from(stage_.next_node_id, step_id,
                                        (stage_.prev_node_id == stage_.next_node_id) ? &piggyback : nullptr)) {
                     ack_ok = false;
-                } else if (piggyback.msg_type == WireMsgType::ACT_FINAL_HIDDEN) {
+                } else if (piggyback.msg_type == WireMsgType::ACT_FINAL_HIDDEN && piggyback.step_id == step_id) {
                     final_msg = std::move(piggyback);
                     got_final = true;
                 }
@@ -2049,6 +2065,12 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
                         if (decode_ack(final_msg, ack_pid)) {
                             fault_detector_.register_incoming_ack(stage_.prev_node_id, ack_pid);
                         }
+                        continue;
+                    }
+                    if (final_msg.msg_type != WireMsgType::ACT_FINAL_HIDDEN || final_msg.step_id != step_id) {
+                        std::fprintf(stderr,
+                                     "[!] [Recovery] Head dropped stale/duplicate packet (type=%u, step=%u, expected=%u)\n",
+                                     static_cast<unsigned>(final_msg.msg_type), final_msg.step_id, step_id);
                         continue;
                     }
                     got_final = true;
