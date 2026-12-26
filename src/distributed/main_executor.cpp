@@ -47,10 +47,11 @@ void print_usage(const char * prog) {
               << "  --port <N>               HTTP listen port (default: 8080)\n"
               << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n\n"
               << "Experimental Attack Options (--role worker):\n"
-              << "  --attack-mode <mode>     none | prefill_inflate | decode_inflate | kv_desync (default: none)\n"
+              << "  --attack-mode <mode>     none | prefill_inflate | decode_inflate | kv_desync | omission_or_stall (default: none)\n"
               << "  --attack-extra-tokens <N> Extra synthetic tokens appended on inflate attacks (default: 0)\n"
-              << "  --attack-step <N>        Target decode step_id >= 1, or -1 for every decode step (default: -1)\n"
+              << "  --attack-step <N>        Target step_id (0=prefill, >=1=decode), or -1 for all applicable steps (default: -1)\n"
               << "  --attack-pos-override <N> Forged pos_ids[0] for kv_desync (0 = reset, < n_past = truncate, default: 0)\n"
+              << "  --attack-delay-ms <N>    Pre-send stall in ms for omission_or_stall; 0 drops packet (default: 0)\n"
               << "  --attack-payload <type>  uniform | normal_matched | zero | duplicate_last (default: uniform)\n"
               << "  --attack-seed <N>        PRNG seed for synthetic payloads (0 = random_device, default: 42)\n";
 }
@@ -120,6 +121,9 @@ int main(int argc, char ** argv) {
         }
         else if (arg == "--attack-pos-override") {
             cfg.attack.pos_override = std::atoi(need("--attack-pos-override").c_str());
+        }
+        else if (arg == "--attack-delay-ms") {
+            cfg.attack.delay_ms = std::max(0, std::atoi(need("--attack-delay-ms").c_str()));
         }
         else if (arg == "--attack-payload") { cfg.attack.payload = need("--attack-payload"); }
         else if (arg == "--attack-seed") {

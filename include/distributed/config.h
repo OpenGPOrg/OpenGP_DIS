@@ -51,11 +51,12 @@ struct CommunicatorConfig {
 
 struct AttackConfig {
     bool        enabled      = false;
-    std::string mode         = "none";    // none | prefill_inflate | decode_inflate | kv_desync
+    std::string mode         = "none";    // none | prefill_inflate | decode_inflate | kv_desync | omission_or_stall
     std::string payload      = "uniform"; // uniform | normal_matched | zero | duplicate_last
     int         extra_tokens = 0;         // Extra synthetic tokens appended on inflate attacks
-    int         step         = -1;        // Target decode step_id (>= 1), or -1 for every decode step
+    int         step         = -1;        // Target step_id (0=prefill, >=1=decode), or -1 for all applicable steps
     int         pos_override = 0;         // Forged pos_ids[0] for kv_desync (0 = reset, < n_past = truncate)
+    int         delay_ms     = 0;         // Pre-send stall in ms for omission_or_stall (0 = drop packet)
     uint32_t    seed         = 42;        // PRNG seed for synthetic payloads (0 = random_device)
 };
 

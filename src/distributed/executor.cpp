@@ -207,6 +207,7 @@ bool DistributedExecutor::init_and_register(const ExecutorConfig & cfg) {
                   << " extra_tokens=" << cfg_.attack.extra_tokens
                   << " step=" << cfg_.attack.step
                   << " pos_override=" << cfg_.attack.pos_override
+                  << " delay_ms=" << cfg_.attack.delay_ms
                   << " seed=" << cfg_.attack.seed << "\n";
     }
 
@@ -769,6 +770,13 @@ bool apply_kv_desync_attack(reasoner::ActivationPacket & pkt_out,
     }
     return true;
 }
+
+bool should_trigger_omission_or_stall(const AttackConfig & atk, uint32_t step_id) {
+    if (!atk.enabled || atk.mode != "omission_or_stall") {
+        return false;
+    }
+    return (atk.step < 0) || (step_id == static_cast<uint32_t>(atk.step));
+}
 } // namespace
 
 void DistributedExecutor::worker_data_loop() {
@@ -834,37 +842,67 @@ void DistributedExecutor::worker_data_loop() {
 
         size_t  injected       = 0;
         bool    desync_applied = false;
+        bool    omission_drop  = false;
+        bool    omission_stall = false;
         size_t  n_out          = 0;
         int32_t pos0_out       = -1;
-        if (stage_.is_tail) {
-            const size_t d_model = pkt_out.d_model;
-            const float * last_ptr = pkt_out.hidden_states.data() + (pkt_out.n_tokens - 1) * d_model;
-            std::vector<float> last_vec(last_ptr, last_ptr + d_model);
-            WireActivationMsg out_msg = encode_final_hidden(
-                last_vec, in_msg.session_id, in_msg.step_id,
-                static_cast<uint32_t>(pkt_out.next_layer), final_dtype);
-            if (!comm_->send_packet(stage_.head_node_id, out_msg)) {
-                std::fprintf(stderr, "[-] Tail: failed to send H_L[-1] to head '%s'\n",
-                             stage_.head_node_id.c_str());
-                continue;
-            }
-            n_out = 1;
-        } else {
-            injected       = apply_token_inflate_attack(pkt_out, cfg_.attack, in_msg.step_id);
-            desync_applied = apply_kv_desync_attack(pkt_out, cfg_.attack, in_msg.step_id);
-            pos0_out       = pkt_out.pos_ids.empty() ? -1 : pkt_out.pos_ids[0];
 
-            WireActivationMsg out_msg = encode_activation_packet(
-                pkt_out, in_msg.session_id, in_msg.step_id, inter_dtype);
-            if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
-                std::fprintf(stderr, "[-] Worker: failed to send activation to '%s'\n",
-                             stage_.next_node_id.c_str());
-                continue;
+        if (should_trigger_omission_or_stall(cfg_.attack, in_msg.step_id)) {
+            if (cfg_.attack.delay_ms <= 0) {
+                omission_drop = true;
+            } else {
+                omission_stall = true;
+                int rem = cfg_.attack.delay_ms;
+                while (rem > 0 && !data_stop_ && !stop_requested_) {
+                    int chunk = std::min(rem, 50);
+                    ::poll(nullptr, 0, chunk);
+                    rem -= chunk;
+                }
+                if (data_stop_ || stop_requested_) {
+                    break;
+                }
             }
-            n_out = pkt_out.n_tokens;
         }
 
-        const bool attack_fired = (injected > 0) || desync_applied;
+        if (!omission_drop) {
+            if (stage_.is_tail) {
+                const size_t d_model = pkt_out.d_model;
+                const float * last_ptr = pkt_out.hidden_states.data() + (pkt_out.n_tokens - 1) * d_model;
+                std::vector<float> last_vec(last_ptr, last_ptr + d_model);
+                WireActivationMsg out_msg = encode_final_hidden(
+                    last_vec, in_msg.session_id, in_msg.step_id,
+                    static_cast<uint32_t>(pkt_out.next_layer), final_dtype);
+                if (!comm_->send_packet(stage_.head_node_id, out_msg)) {
+                    std::fprintf(stderr, "[-] Tail: failed to send H_L[-1] to head '%s'\n",
+                                 stage_.head_node_id.c_str());
+                    continue;
+                }
+                n_out = 1;
+            } else {
+                injected       = apply_token_inflate_attack(pkt_out, cfg_.attack, in_msg.step_id);
+                desync_applied = apply_kv_desync_attack(pkt_out, cfg_.attack, in_msg.step_id);
+                pos0_out       = pkt_out.pos_ids.empty() ? -1 : pkt_out.pos_ids[0];
+
+                WireActivationMsg out_msg = encode_activation_packet(
+                    pkt_out, in_msg.session_id, in_msg.step_id, inter_dtype);
+                if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
+                    std::fprintf(stderr, "[-] Worker: failed to send activation to '%s'\n",
+                                 stage_.next_node_id.c_str());
+                    continue;
+                }
+                n_out = pkt_out.n_tokens;
+            }
+        }
+
+        const char * attack_label = "none";
+        if (omission_drop) {
+            attack_label = "omission_drop";
+        } else if (omission_stall) {
+            attack_label = "omission_stall";
+        } else if (injected > 0 || desync_applied) {
+            attack_label = cfg_.attack.mode.c_str();
+        }
+        const bool attack_fired = (omission_drop || omission_stall || injected > 0 || desync_applied);
         if (in_msg.step_id == 0 || attack_fired || n_in > 1 || kv_anomaly) {
             const CommTrafficStats net_post_tx = comm_->get_traffic_stats();
             const uint64_t step_tx_bytes = (net_post_tx.tx_bytes >= net_post_rx.tx_bytes)
@@ -879,7 +917,7 @@ void DistributedExecutor::worker_data_loop() {
                          static_cast<unsigned long long>(step_rx_bytes),
                          static_cast<unsigned long long>(step_tx_bytes),
                          pos0_in, pos0_out, n_past_after,
-                         attack_fired ? cfg_.attack.mode.c_str() : "none");
+                         attack_label);
             std::fflush(stdout);
         }
     }

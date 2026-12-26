@@ -134,6 +134,7 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
         out.attack.extra_tokens = std::max(0, read_int(atk, "extra_tokens", out.attack.extra_tokens));
         out.attack.step         = read_int(atk, "step", out.attack.step);
         out.attack.pos_override = read_int(atk, "pos_override", out.attack.pos_override);
+        out.attack.delay_ms     = std::max(0, read_int(atk, "delay_ms", out.attack.delay_ms));
         out.attack.seed         = read_u32(atk, "seed", out.attack.seed);
     }
 
