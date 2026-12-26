@@ -132,6 +132,7 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
         out.attack.mode         = read_str(atk, "mode", out.attack.mode);
         out.attack.payload      = read_str(atk, "payload", out.attack.payload);
         out.attack.extra_tokens = std::max(0, read_int(atk, "extra_tokens", out.attack.extra_tokens));
+        out.attack.step         = read_int(atk, "step", out.attack.step);
         out.attack.seed         = read_u32(atk, "seed", out.attack.seed);
     }
 

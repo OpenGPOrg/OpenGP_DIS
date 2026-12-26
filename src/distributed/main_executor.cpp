@@ -47,8 +47,9 @@ void print_usage(const char * prog) {
               << "  --port <N>               HTTP listen port (default: 8080)\n"
               << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n\n"
               << "Experimental Attack Options (--role worker):\n"
-              << "  --attack-mode <mode>     none | prefill_inflate (default: none)\n"
-              << "  --attack-extra-tokens <N> Extra synthetic tokens appended on prefill (default: 0)\n"
+              << "  --attack-mode <mode>     none | prefill_inflate | decode_inflate (default: none)\n"
+              << "  --attack-extra-tokens <N> Extra synthetic tokens appended on inflate attacks (default: 0)\n"
+              << "  --attack-step <N>        Target decode step_id >= 1, or -1 for every decode step (default: -1)\n"
               << "  --attack-payload <type>  uniform | normal_matched | zero | duplicate_last (default: uniform)\n"
               << "  --attack-seed <N>        PRNG seed for synthetic payloads (0 = random_device, default: 42)\n";
 }
@@ -112,6 +113,9 @@ int main(int argc, char ** argv) {
         }
         else if (arg == "--attack-extra-tokens") {
             cfg.attack.extra_tokens = std::max(0, std::atoi(need("--attack-extra-tokens").c_str()));
+        }
+        else if (arg == "--attack-step") {
+            cfg.attack.step = std::atoi(need("--attack-step").c_str());
         }
         else if (arg == "--attack-payload") { cfg.attack.payload = need("--attack-payload"); }
         else if (arg == "--attack-seed") {

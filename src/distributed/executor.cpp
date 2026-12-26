@@ -205,6 +205,7 @@ bool DistributedExecutor::init_and_register(const ExecutorConfig & cfg) {
         std::cout << "[Attack] Enabled  : mode=" << cfg_.attack.mode
                   << " payload=" << cfg_.attack.payload
                   << " extra_tokens=" << cfg_.attack.extra_tokens
+                  << " step=" << cfg_.attack.step
                   << " seed=" << cfg_.attack.seed << "\n";
     }
 
@@ -675,10 +676,16 @@ void DistributedExecutor::stop_worker_data_thread() {
 }
 
 namespace {
-size_t apply_prefill_inflate_attack(reasoner::ActivationPacket & pkt_out,
-                                    const AttackConfig &         atk,
-                                    uint32_t                     step_id) {
-    if (!atk.enabled || atk.mode != "prefill_inflate" || atk.extra_tokens <= 0 || pkt_out.d_model == 0) {
+size_t apply_token_inflate_attack(reasoner::ActivationPacket & pkt_out,
+                                  const AttackConfig &         atk,
+                                  uint32_t                     step_id) {
+    bool should_inflate = false;
+    if (atk.mode == "prefill_inflate") {
+        should_inflate = (step_id == 0);
+    } else if (atk.mode == "decode_inflate") {
+        should_inflate = (step_id >= 1) && (atk.step < 0 || step_id == static_cast<uint32_t>(atk.step));
+    }
+    if (!atk.enabled || !should_inflate || atk.extra_tokens <= 0 || pkt_out.d_model == 0) {
         return 0;
     }
     const size_t extra   = static_cast<size_t>(atk.extra_tokens);
@@ -815,9 +822,7 @@ void DistributedExecutor::worker_data_loop() {
             }
             n_out = 1;
         } else {
-            if (in_msg.step_id == 0) {
-                injected = apply_prefill_inflate_attack(pkt_out, cfg_.attack, in_msg.step_id);
-            }
+            injected = apply_token_inflate_attack(pkt_out, cfg_.attack, in_msg.step_id);
 
             WireActivationMsg out_msg = encode_activation_packet(
                 pkt_out, in_msg.session_id, in_msg.step_id, inter_dtype);
@@ -829,7 +834,7 @@ void DistributedExecutor::worker_data_loop() {
             n_out = pkt_out.n_tokens;
         }
 
-        if (in_msg.step_id == 0 || injected > 0) {
+        if (in_msg.step_id == 0 || injected > 0 || n_in > 1) {
             const CommTrafficStats net_post_tx = comm_->get_traffic_stats();
             const uint64_t step_tx_bytes = (net_post_tx.tx_bytes >= net_post_rx.tx_bytes)
                                                ? (net_post_tx.tx_bytes - net_post_rx.tx_bytes) : 0;
