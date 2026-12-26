@@ -136,12 +136,36 @@ python3 coordinator/coordinator.py --host 0.0.0.0 --port 8765
 # 2. Honest volunteer worker(s) (attack disabled by default)
 ./build/opengp_executor --config config/cluster_auto_worker_config.json --role worker
 
-# 3. Adversarial worker (prefill token inflation — no recompilation needed to sweep parameters)
+# 3a. Adversarial worker — prefill token inflation
 ./build/opengp_executor --config config/cluster_auto_worker_config.json --role worker \
   --attack-mode prefill_inflate \
   --attack-extra-tokens 100 \
   --attack-payload normal_matched \
   --attack-seed 42
+
+# 3b. Adversarial worker — decode token inflation (all decode steps, or pass --attack-step N)
+./build/opengp_executor --config config/cluster_auto_worker_config.json --role worker \
+  --attack-mode decode_inflate \
+  --attack-extra-tokens 8 \
+  --attack-step -1 \
+  --attack-payload duplicate_last
+
+# 3c. Adversarial worker — KV-cache desync (forges pos_ids[0] = 0 at decode step 3)
+./build/opengp_executor --config config/cluster_auto_worker_config.json --role worker \
+  --attack-mode kv_desync \
+  --attack-step 3 \
+  --attack-pos-override 0
+
+# 3d. Adversarial worker — stall (delay_ms > 0) or packet drop (delay_ms = 0), incl. Tail
+./build/opengp_executor --config config/cluster_auto_worker_config.json --role worker \
+  --attack-mode omission_or_stall \
+  --attack-step -1 \
+  --attack-delay-ms 500
+# Packet drop example at decode step 2:
+./build/opengp_executor --config config/cluster_auto_worker_config.json --role worker \
+  --attack-mode omission_or_stall \
+  --attack-step 2 \
+  --attack-delay-ms 0
 
 # 4. Deterministic Head (pass --temp 0 --seed 42 explicitly; --min-nodes = 1 Head + N workers)
 ./build/opengp_executor --config config/cluster_auto_master_config.json \
@@ -159,8 +183,11 @@ python3 coordinator/coordinator.py --host 0.0.0.0 --port 8765
 
 | CLI Flag | JSON Key (`"attack"`) | Values / Default | Notes |
 | :--- | :--- | :--- | :--- |
-| `--attack-mode <mode>` | `mode` | `none` \| `prefill_inflate` (default: `none`) | Sets `enabled = true` when not `none` |
-| `--attack-extra-tokens <N>` | `extra_tokens` | integer ≥ 0 (default: `0`) | Synthetic tokens appended during prefill (`step_id == 0`) |
+| `--attack-mode <mode>` | `mode` | `none` \| `prefill_inflate` \| `decode_inflate` \| `kv_desync` \| `omission_or_stall` (default: `none`) | Sets `enabled = true` when not `none` |
+| `--attack-extra-tokens <N>` | `extra_tokens` | integer ≥ 0 (default: `0`) | Synthetic tokens appended on `prefill_inflate` / `decode_inflate` |
+| `--attack-step <N>` | `step` | integer (default: `-1`) | Target `step_id` (`0` = prefill, `>= 1` = decode), or `-1` for all applicable steps |
+| `--attack-pos-override <N>` | `pos_override` | integer (default: `0`) | Forged `pos_ids[0]` for `kv_desync` (`0` resets KV cache, `< n_past` truncates KV cache) |
+| `--attack-delay-ms <N>` | `delay_ms` | integer ≥ 0 (default: `0`) | Pre-send stall in ms for `omission_or_stall`; `0` drops the outgoing packet |
 | `--attack-payload <type>` | `payload` | `uniform` \| `normal_matched` \| `zero` \| `duplicate_last` (default: `uniform`) | Synthetic vector generator for appended tokens |
 | `--attack-seed <N>` | `seed` | uint32 (`0` = `std::random_device`, default: `42`) | Seeded once per packet so every appended token is distinct and reproducible |
 
@@ -172,13 +199,18 @@ python3 coordinator/coordinator.py --host 0.0.0.0 --port 8765
   "mode": "prefill_inflate",
   "payload": "normal_matched",
   "extra_tokens": 100,
+  "step": -1,
+  "pos_override": 0,
+  "delay_ms": 0,
   "seed": 42
 }
 ```
 
 **Experimental notes:**
-- **Stage placement:** On homogeneous hardware, `LayerPlanner` assigns stages in worker registration order. Start workers sequentially to control whether the adversarial worker is Stage 1, Stage 2, or Tail (`prefill_inflate` only affects intermediate stages because the Tail returns a single final hidden vector to Head).
-- **Telemetry:** Each worker prints a `[Worker Step]` line on prefill / injected steps with `node`, `session`, `layers`, `tail`, `step`, `n_in`, `n_out`, `forward_ms`, `rx_bytes`, `tx_bytes`, and `attack`. Head prints `Temp=` and `Seed=` in the `[Pipeline]` banner.
+- **Stage placement:** `prefill_inflate`, `decode_inflate`, and `kv_desync` apply only to intermediate workers because the Tail sends a single final hidden vector without `pos_ids`. `omission_or_stall` applies pre-send to **all workers including Tail**. On a single host, pass `--device cpu` and start workers sequentially so equal scores in `LayerPlanner` assign stages in registration order.
+- **Telemetry:** Each worker prints a `[Worker Step]` line on prefill (`step == 0`), whenever an attack fires, when `n_in > 1`, or when a downstream decode step hits a KV position anomaly. Fields: `node`, `session`, `layers`, `tail`, `step`, `n_in`, `n_out`, `forward_ms`, `rx_bytes`, `tx_bytes`, `pos0_in`, `pos0_out`, `kv_past`, and `attack` (`none`, `prefill_inflate`, `decode_inflate`, `kv_desync`, `omission_stall`, or `omission_drop`). Head prints `Temp=` and `Seed=` in the `[Pipeline]` banner.
+- **Packet-drop timeouts:** When `omission_or_stall` drops a packet (`delay_ms == 0`), Head blocks until `communicator.io_timeout_ms` expires (`120000 ms` default in `include/distributed/config.h`, `600000 ms` in `config/master_config.example.json`) before reporting `network_error`.
+- **Methodology:** See [`docs/TRACK_A_RESEARCH_PROPOSAL.md`](docs/TRACK_A_RESEARCH_PROPOSAL.md) for the Track A threat model, attack taxonomy, and evaluation protocol.
 
 ### 4. Diagnostic Phase Tools
 ```bash
