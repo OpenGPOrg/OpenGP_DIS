@@ -133,6 +133,7 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
         out.attack.payload      = read_str(atk, "payload", out.attack.payload);
         out.attack.extra_tokens = std::max(0, read_int(atk, "extra_tokens", out.attack.extra_tokens));
         out.attack.step         = read_int(atk, "step", out.attack.step);
+        out.attack.pos_override = read_int(atk, "pos_override", out.attack.pos_override);
         out.attack.seed         = read_u32(atk, "seed", out.attack.seed);
     }
 

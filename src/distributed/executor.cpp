@@ -206,6 +206,7 @@ bool DistributedExecutor::init_and_register(const ExecutorConfig & cfg) {
                   << " payload=" << cfg_.attack.payload
                   << " extra_tokens=" << cfg_.attack.extra_tokens
                   << " step=" << cfg_.attack.step
+                  << " pos_override=" << cfg_.attack.pos_override
                   << " seed=" << cfg_.attack.seed << "\n";
     }
 
@@ -751,6 +752,23 @@ size_t apply_token_inflate_attack(reasoner::ActivationPacket & pkt_out,
     }
     return extra;
 }
+
+bool apply_kv_desync_attack(reasoner::ActivationPacket & pkt_out,
+                            const AttackConfig &         atk,
+                            uint32_t                     step_id) {
+    if (!atk.enabled || atk.mode != "kv_desync" || pkt_out.pos_ids.empty()) {
+        return false;
+    }
+    const bool step_match =
+        (step_id >= 1) && (atk.step < 0 || step_id == static_cast<uint32_t>(atk.step));
+    if (!step_match) {
+        return false;
+    }
+    for (size_t i = 0; i < pkt_out.pos_ids.size(); ++i) {
+        pkt_out.pos_ids[i] = atk.pos_override + static_cast<int32_t>(i);
+    }
+    return true;
+}
 } // namespace
 
 void DistributedExecutor::worker_data_loop() {
@@ -776,21 +794,28 @@ void DistributedExecutor::worker_data_loop() {
             std::fprintf(stderr, "[-] Worker: failed to decode incoming WireActivationMsg\n");
             continue;
         }
-        const size_t n_in = pkt_in.n_tokens;
+        const size_t  n_in    = pkt_in.n_tokens;
+        const int32_t pos0_in = pkt_in.pos_ids.empty() ? -1 : pkt_in.pos_ids[0];
 
         reasoner::ActivationPacket pkt_out;
-        double fwd_ms = 0.0;
+        double fwd_ms       = 0.0;
+        bool   kv_anomaly   = false;
+        size_t n_past_after = 0;
         {
             std::lock_guard<std::mutex> lk(engine_mu_);
             if (!stage_loaded_ || in_msg.session_id != hash_session_id(stage_.session_id)) {
                 std::fprintf(stderr, "[-] Worker: session mismatch or stage unloaded\n");
                 continue;
             }
+            const size_t n_past_before = reasoning_.get_kv_cache().get_n_past();
             if (!pkt_in.pos_ids.empty()) {
                 const size_t target_past = static_cast<size_t>(std::max<int32_t>(0, pkt_in.pos_ids[0]));
+                if (in_msg.step_id >= 1 && (target_past == 0 || target_past != n_past_before)) {
+                    kv_anomaly = true;
+                }
                 if (target_past == 0) {
                     reasoning_.reset_kv_cache();
-                } else if (target_past < reasoning_.get_kv_cache().get_n_past()) {
+                } else if (target_past < n_past_before) {
                     reasoning_.truncate_kv_cache(target_past);
                 }
             }
@@ -801,13 +826,16 @@ void DistributedExecutor::worker_data_loop() {
             }
             const auto t_fwd_end = std::chrono::steady_clock::now();
             fwd_ms = std::chrono::duration<double, std::milli>(t_fwd_end - t_fwd_start).count();
+            n_past_after = reasoning_.get_kv_cache().get_n_past();
             if (in_msg.step_id == 0 && reasoning_.get_config().is_hybrid_ssm()) {
                 reasoning_.save_recurrent_checkpoint();
             }
         }
 
-        size_t injected = 0;
-        size_t n_out    = 0;
+        size_t  injected       = 0;
+        bool    desync_applied = false;
+        size_t  n_out          = 0;
+        int32_t pos0_out       = -1;
         if (stage_.is_tail) {
             const size_t d_model = pkt_out.d_model;
             const float * last_ptr = pkt_out.hidden_states.data() + (pkt_out.n_tokens - 1) * d_model;
@@ -822,7 +850,9 @@ void DistributedExecutor::worker_data_loop() {
             }
             n_out = 1;
         } else {
-            injected = apply_token_inflate_attack(pkt_out, cfg_.attack, in_msg.step_id);
+            injected       = apply_token_inflate_attack(pkt_out, cfg_.attack, in_msg.step_id);
+            desync_applied = apply_kv_desync_attack(pkt_out, cfg_.attack, in_msg.step_id);
+            pos0_out       = pkt_out.pos_ids.empty() ? -1 : pkt_out.pos_ids[0];
 
             WireActivationMsg out_msg = encode_activation_packet(
                 pkt_out, in_msg.session_id, in_msg.step_id, inter_dtype);
@@ -834,19 +864,22 @@ void DistributedExecutor::worker_data_loop() {
             n_out = pkt_out.n_tokens;
         }
 
-        if (in_msg.step_id == 0 || injected > 0 || n_in > 1) {
+        const bool attack_fired = (injected > 0) || desync_applied;
+        if (in_msg.step_id == 0 || attack_fired || n_in > 1 || kv_anomaly) {
             const CommTrafficStats net_post_tx = comm_->get_traffic_stats();
             const uint64_t step_tx_bytes = (net_post_tx.tx_bytes >= net_post_rx.tx_bytes)
                                                ? (net_post_tx.tx_bytes - net_post_rx.tx_bytes) : 0;
             std::fprintf(stdout,
                          "[Worker Step] node=%s session=%s layers=[%d..%d) tail=%d step=%u "
-                         "n_in=%zu n_out=%zu forward_ms=%.2f rx_bytes=%llu tx_bytes=%llu attack=%s\n",
+                         "n_in=%zu n_out=%zu forward_ms=%.2f rx_bytes=%llu tx_bytes=%llu "
+                         "pos0_in=%d pos0_out=%d kv_past=%zu attack=%s\n",
                          self_node_id_.c_str(), stage_.session_id.c_str(),
                          stage_.layer_start, stage_.layer_end, stage_.is_tail ? 1 : 0,
                          in_msg.step_id, n_in, n_out, fwd_ms,
                          static_cast<unsigned long long>(step_rx_bytes),
                          static_cast<unsigned long long>(step_tx_bytes),
-                         (injected > 0) ? cfg_.attack.mode.c_str() : "none");
+                         pos0_in, pos0_out, n_past_after,
+                         attack_fired ? cfg_.attack.mode.c_str() : "none");
             std::fflush(stdout);
         }
     }
