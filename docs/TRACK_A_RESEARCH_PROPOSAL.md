@@ -203,6 +203,9 @@ Adding `pos_ids_hash` (`32 B`) + `sig_head` (`64 B`) + `sig_sender` (`64 B`) = *
 
 ## 5. Part III — Evaluation Matrix & Paper Deliverables
 
+> [!NOTE]
+> **Evaluation Archive:** Preliminary and future multi-machine empirical runs (configurations, sanitized CSV/JSON outputs, reports, and caveats) are tracked in [`docs/eval/README.md`](eval/README.md).
+
 ### 5.1 The 2×2 Evaluation Matrix
 | Quadrant | `--attack-mode` | `--security` | Purpose & Primary Metrics |
 | :--- | :--- | :--- | :--- |

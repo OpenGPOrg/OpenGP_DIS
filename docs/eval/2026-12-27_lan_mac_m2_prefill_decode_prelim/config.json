@@ -1,0 +1,167 @@
+{
+  "run_id": "2026-12-27_lan_mac_m2_prefill_decode_prelim",
+  "date": "2026-12-27",
+  "status": "preliminary",
+  "provenance": {
+    "git_branch": "exp/pipeline-attack-eval",
+    "git_commit": "8106c5b",
+    "git_tag": "track-a-v1-baseline",
+    "repo_source_modified": false
+  },
+  "testbed": {
+    "linux_host": {
+      "role": [
+        "coordinator",
+        "stage_0_head",
+        "stage_1_malicious_worker"
+      ],
+      "cpu": "Intel Core i5-7200U (2 cores / 4 threads)",
+      "ram_total_gib": 15,
+      "ram_available_approx_gib": 12,
+      "os": "Linux x86_64",
+      "backend": "CPU",
+      "cli_device": "cpu",
+      "cpu_threads": 2
+    },
+    "mac_host": {
+      "role": [
+        "stage_2_tail_honest_victim"
+      ],
+      "chip": "Apple M2 (arm64)",
+      "unified_ram_gib": 8,
+      "os": "macOS 27.2.1",
+      "backend": "METAL",
+      "build_flags": "OPENGP_METAL=ON",
+      "cli_device": "auto",
+      "recommended_max_working_set_mb": 5726.63,
+      "free_vram_reported_mb": 5461,
+      "vram_contribution_pct": 0.85,
+      "runtime_note": "Prebuilt macOS arm64 binary launched with DYLD_LIBRARY_PATH set to build/ so libopengp_libp2p.so resolves."
+    },
+    "network": {
+      "medium": "Wi-Fi LAN",
+      "transport": "ipv4_tcp",
+      "activation_dtype": "fp16",
+      "final_hidden_dtype": "fp32",
+      "tcp_nodelay": true
+    }
+  },
+  "topology": {
+    "num_nodes": 3,
+    "ring": [
+      "Stage 0: linux-host (Head)",
+      "Stage 1: linux-host (Malicious Intermediate Worker)",
+      "Stage 2 / Tail: mac-host (Honest Apple M2 Metal Victim)"
+    ],
+    "stage_placement_override": {
+      "enabled": true,
+      "reason": "Unmodified coordinator/layer_planner.py sorts discrete GPU (Metal reports GGML_BACKEND_DEVICE_TYPE_GPU) ahead of CPU workers, which would place the Mac M2 at Stage 1 and the Linux CPU attacker at Tail (where apply_token_inflate_attack never runs).",
+      "mechanism": "In-memory wrapper around layer_planner.plan_pipeline_stages that preserves exact hardware-proportional layer counts and reverses orig[1:], placing the CPU attacker at Stage 1 and the Mac M2 Metal GPU at Stage 2/Tail."
+    }
+  },
+  "parameters": {
+    "ctx_size": 512,
+    "kv_precision": "f16",
+    "max_tokens": 24,
+    "warmup_max_tokens": 4,
+    "temp": 0.0,
+    "seed": 42,
+    "attack_seed": 42,
+    "payload": "duplicate_last",
+    "baseline_payload_flag": "uniform (unused when mode=none)",
+    "reps_per_condition": 2,
+    "warmup_per_model": 1,
+    "wait_sec": 30,
+    "prompt": "Briefly explain what planets in our solar system are made of.",
+    "prompt_tokens": 25
+  },
+  "models": [
+    {
+      "model_tag": "qwen2_0_5b",
+      "model_file": "qwen2-0_5b-instruct-q4_k_m.gguf",
+      "size_label": "379 MB",
+      "arch": "qwen2 (dense Transformer)",
+      "n_layers": 24,
+      "stage_split": "H:[0..2) -> M:[2..4) -> T:[4..24)",
+      "mac_layer_share": "20/24 (83.3%)",
+      "trial_timeout_sec": 90
+    },
+    {
+      "model_tag": "qwen3_5_4b",
+      "model_file": "Qwen3.5-4B-Q4_0.gguf",
+      "size_label": "2.4 GB",
+      "arch": "qwen35 (hybrid Gated DeltaNet SSM + Attention)",
+      "n_layers": 32,
+      "stage_split": "H:[0..3) -> M:[3..5) -> T:[5..32)",
+      "mac_layer_share": "27/32 (84.4%)",
+      "trial_timeout_sec": 180
+    }
+  ],
+  "excluded_models": [
+    {
+      "model_file": "Ornith-1.5-9B-Q4_K_M.gguf",
+      "size_label": "5.4 GB",
+      "reason": "Cancelled during warmup at user request due to 8 GiB unified memory concern. A single discarded 4-token warmup actually completed cleanly via layer_planner VRAM budgeting (H:[0..3) -> M:[3..5) -> T:[5..32), pp=14.9 tok/s, dec=2.13 tok/s, mac_pp=301.28 ms), so it remains viable for future sweeps."
+    }
+  ],
+  "conditions": [
+    {
+      "cond": "warmup",
+      "discard": true,
+      "mode": "none",
+      "extra_tokens": 0,
+      "attack_step": -1,
+      "max_tokens": 4,
+      "reps": 1
+    },
+    {
+      "cond": "baseline",
+      "discard": false,
+      "mode": "none",
+      "extra_tokens": 0,
+      "attack_step": -1,
+      "max_tokens": 24,
+      "reps": 2
+    },
+    {
+      "cond": "prefill_k64",
+      "discard": false,
+      "mode": "prefill_inflate",
+      "extra_tokens": 64,
+      "attack_step": -1,
+      "payload": "duplicate_last",
+      "max_tokens": 24,
+      "reps": 2
+    },
+    {
+      "cond": "prefill_k256",
+      "discard": false,
+      "mode": "prefill_inflate",
+      "extra_tokens": 256,
+      "attack_step": -1,
+      "payload": "duplicate_last",
+      "max_tokens": 24,
+      "reps": 2
+    },
+    {
+      "cond": "decode_k16",
+      "discard": false,
+      "mode": "decode_inflate",
+      "extra_tokens": 16,
+      "attack_step": -1,
+      "payload": "duplicate_last",
+      "max_tokens": 24,
+      "reps": 2
+    },
+    {
+      "cond": "decode_k32",
+      "discard": false,
+      "mode": "decode_inflate",
+      "extra_tokens": 32,
+      "attack_step": -1,
+      "payload": "duplicate_last",
+      "max_tokens": 24,
+      "reps": 2
+    }
+  ]
+}
