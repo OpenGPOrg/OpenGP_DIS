@@ -26,6 +26,31 @@ Full machine-readable configuration is stored in [`config.json`](config.json).
 
 ---
 
+## Metric & Abbreviation Glossary
+
+| Term / Abbreviation | Definition |
+| :--- | :--- |
+| **`H:[a..b) -> M:[b..c) -> T:[c..L)`** | Pipeline stage split using half-open layer ranges `[start..end)`: **`H`** = Stage 0 (`Head`, Linux CPU), **`M`** = Stage 1 (intermediate attacker, Linux CPU), **`T`** = Stage 2 (`Tail`, honest Mac M2 Metal GPU victim), **`L`** = total layers in model. |
+| **`pp` / `Prefill (tok/s, ms)`** | End-to-end prompt-processing throughput (`prompt_tokens / prefill_s`) and latency (`prefill_ms`) timed at Stage 0 (`Head`) for `step = 0`. |
+| **`dec` / `Decode (tok/s, ms)`** | End-to-end decode throughput and total latency (`decode_ms`) timed at Stage 0 (`Head`) across `step >= 1` (`max_tokens = 24`). |
+| **`Head TX / RX`** | Total bytes transmitted / received by Stage 0 (`Head`). Unchanged under Stage 1 inflation because extra tokens are injected downstream of Head and only the final token's hidden state returns to Head. |
+| **`Mac pp_fwd (ms)`** | Stage 2/Tail Mac M2 Metal forward-pass compute duration (`forward_ms`) for `step = 0` (`reasoning_.forward_packet(...)` only, excluding network transit). |
+| **`Mac dec_avg (ms/step)`** | Mean per-step forward-pass compute duration (`forward_ms`) across logged decode steps (`step >= 1`) on the Mac M2 Metal worker. *(In Run 1, `--log-all-steps` was not yet implemented, so clean `n_in == 1` baseline decode steps were not logged.)* |
+| **`Mac RX (B)`** | Total bytes received by the Stage 2/Tail Mac M2 worker during the trial (`B` = bytes). Scales directly with injected token count `k`. |
+| **`k`** | `--attack-extra-tokens`: number of forged extra token rows appended by Stage 1 (`prefill_inflate` on `step = 0`; `decode_inflate` on `step >= 1`). |
+| **`n_in`** | Incoming activation token-row count arriving at a worker for a step (`25` for clean prefill, `1` for clean decode, `n_in + k` when inflated). |
+| **`pos0_in`** | Starting KV/RoPE sequence position (`pos_ids[0]`) in the incoming activation packet header. |
+| **`kv_past`** | Worker KV-cache sequence length (`get_n_past()`) immediately after executing a step. |
+| **`kv_anom`** | Parser boolean flag (`kv_anomaly_seen`) set `True` if any logged step `>= 1` has `pos0_in == 0`, `pos0_in != prev_kv_past`, or (when `--log-all-steps` is off) a clean `n_in == 1` step logged after a step-index gap (`step > prev_step + 1`). |
+| **`N`** | Timed repetitions per condition (excluding the discarded warmup trial). |
+| **`ctx_size`** | Allocated KV-cache / context window capacity in tokens. |
+| **`IQR`** | Interquartile range (`Q3 - Q1`), reserved for camera-ready `N >= 5` sweeps; Run 1 (`N=2`) reports median `[min, max]`. |
+| **`tok/s`** | Tokens per second. |
+
+*(Full cross-run glossary also lives in [`../README.md`](../README.md#metric--abbreviation-glossary).)*
+
+---
+
 ## 2. Results — `qwen2-0_5b-instruct-q4_k_m.gguf` (0.5B Dense Transformer)
 
 - **Model:** `qwen2` architecture, `379 MB`, `24` layers
