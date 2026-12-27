@@ -31,7 +31,8 @@ void print_usage(const char * prog) {
               << "  --device auto|gpu|cpu    Compute backend preference\n"
               << "  --gpu-id <id>            GPU device index (-1 = auto)\n"
               << "  --vram-pct <0.1-0.95>    Max fraction of free VRAM to contribute\n"
-              << "  --kv-precision <type>    f16 | f32 | q8_0 | q4_0\n\n"
+              << "  --kv-precision <type>    f16 | f32 | q8_0 | q4_0\n"
+              << "  --log-all-steps          Log [Worker Step] telemetry on every decode step (including clean n_in=1)\n\n"
               << "Head Prompt Options (--role head):\n"
               << "  --model <model_id>       Model filename to run (required in head role)\n"
               << "  --prompt <text>          Prompt text (required in head role)\n"
@@ -97,6 +98,7 @@ int main(int argc, char ** argv) {
         else if (arg == "--gpu-id")         { cfg.node.gpu_id = std::atoi(need("--gpu-id").c_str()); }
         else if (arg == "--vram-pct")       { cfg.node.vram_contribution_pct = std::strtof(need("--vram-pct").c_str(), nullptr); }
         else if (arg == "--kv-precision")   { cfg.node.kv_precision = need("--kv-precision"); }
+        else if (arg == "--log-all-steps")  { cfg.node.log_all_steps = true; }
         else if (arg == "--model")          { popts.model_id = need("--model"); }
         else if (arg == "--prompt")         { popts.prompt = need("--prompt"); }
         else if (arg == "--system")         { popts.system_prompt = need("--system"); }

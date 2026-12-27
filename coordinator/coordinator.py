@@ -55,9 +55,15 @@ class ConnectedNode:
 
 
 class CoordinatorServer:
-    def __init__(self, stale_timeout_sec: float = 20.0, heartbeat_interval_sec: float = 5.0) -> None:
+    def __init__(
+        self,
+        stale_timeout_sec: float = 20.0,
+        heartbeat_interval_sec: float = 5.0,
+        worker_placement: str = "best_first",
+    ) -> None:
         self.stale_timeout_sec = stale_timeout_sec
         self.heartbeat_interval_sec = heartbeat_interval_sec
+        self.worker_placement = worker_placement
         self._seq = 0
         self._nodes: Dict[str, ConnectedNode] = {}
         self._pending: Dict[str, asyncio.Future] = {}
@@ -268,6 +274,7 @@ class CoordinatorServer:
             layer_weight_bytes=layer_weights,
             kv_bytes_per_tok_attn=kv_per_tok,
             requested_ctx_size=req_ctx,
+            worker_placement=self.worker_placement,
         )
 
         session_id = f"sess-{uuid.uuid4().hex[:12]}"
@@ -425,9 +432,25 @@ class CoordinatorServer:
             self._sessions.pop(session_id, None)
 
 
-async def run_server(host: str, port: int, stale_timeout: float, heartbeat_interval: float) -> None:
-    coord = CoordinatorServer(stale_timeout_sec=stale_timeout, heartbeat_interval_sec=heartbeat_interval)
-    log.info("Listening on ws://%s:%d (stale_timeout=%.1fs)", host, port, stale_timeout)
+async def run_server(
+    host: str,
+    port: int,
+    stale_timeout: float,
+    heartbeat_interval: float,
+    worker_placement: str = "best_first",
+) -> None:
+    coord = CoordinatorServer(
+        stale_timeout_sec=stale_timeout,
+        heartbeat_interval_sec=heartbeat_interval,
+        worker_placement=worker_placement,
+    )
+    log.info(
+        "Listening on ws://%s:%d (stale_timeout=%.1fs, worker_placement=%s)",
+        host,
+        port,
+        stale_timeout,
+        worker_placement,
+    )
     async with websockets.serve(
         coord.handle_ws,
         host,
@@ -445,9 +468,23 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765, help="Listen port (default: 8765)")
     parser.add_argument("--stale-timeout", type=float, default=600.0, help="Worker heartbeat timeout in seconds")
     parser.add_argument("--heartbeat-interval", type=float, default=5.0, help="Requested worker heartbeat interval")
+    parser.add_argument(
+        "--worker-placement",
+        choices=("best_first", "gpu_last", "registration"),
+        default="best_first",
+        help="Worker stage ordering policy (default: best_first)",
+    )
     args = parser.parse_args()
     try:
-        asyncio.run(run_server(args.host, args.port, args.stale_timeout, args.heartbeat_interval))
+        asyncio.run(
+            run_server(
+                args.host,
+                args.port,
+                args.stale_timeout,
+                args.heartbeat_interval,
+                args.worker_placement,
+            )
+        )
     except KeyboardInterrupt:
         log.info("Shutting down Coordinator.")
 

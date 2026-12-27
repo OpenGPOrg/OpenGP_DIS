@@ -903,7 +903,7 @@ void DistributedExecutor::worker_data_loop() {
             attack_label = cfg_.attack.mode.c_str();
         }
         const bool attack_fired = (omission_drop || omission_stall || injected > 0 || desync_applied);
-        if (in_msg.step_id == 0 || attack_fired || n_in > 1 || kv_anomaly) {
+        if (cfg_.node.log_all_steps || in_msg.step_id == 0 || attack_fired || n_in > 1 || kv_anomaly) {
             const CommTrafficStats net_post_tx = comm_->get_traffic_stats();
             const uint64_t step_tx_bytes = (net_post_tx.tx_bytes >= net_post_rx.tx_bytes)
                                                ? (net_post_tx.tx_bytes - net_post_rx.tx_bytes) : 0;

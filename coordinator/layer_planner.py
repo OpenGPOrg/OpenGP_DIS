@@ -73,11 +73,17 @@ def plan_pipeline_stages(
     kv_bytes_per_tok_attn: int,
     requested_ctx_size: int,
     prefer_single_node_if_fits: bool = False,
+    worker_placement: str = "best_first",
 ) -> List[PlannedStage]:
     if n_layers <= 0:
         raise ValueError("Model must have at least 1 layer")
     if not candidates:
         raise ValueError("No eligible nodes available for model")
+    if worker_placement not in ("best_first", "gpu_last", "registration"):
+        raise ValueError(
+            f"Unsupported worker_placement '{worker_placement}' "
+            "(expected 'best_first', 'gpu_last', or 'registration')"
+        )
 
     head_candidates = [c for c in candidates if c.node_id == head_node_id]
     if not head_candidates:
@@ -99,14 +105,16 @@ def plan_pipeline_stages(
         b, s = _compute_budget_and_score(w, max_gpu_score)
         scored_workers.append((w, b, s))
 
-    # Best-to-least sort for workers: discrete GPU -> iGPU -> CPU, then higher score
-    scored_workers.sort(
-        key=lambda item: (
-            2 if _is_discrete_gpu(item[0]) else (1 if item[0].is_gpu else 0),
-            item[2],
-        ),
-        reverse=True,
-    )
+    # Worker ordering: default best_first (discrete GPU -> iGPU -> CPU, then higher score),
+    # gpu_last (inverse for placing CPU attackers upstream of GPU victims), or registration order.
+    if worker_placement != "registration":
+        scored_workers.sort(
+            key=lambda item: (
+                2 if _is_discrete_gpu(item[0]) else (1 if item[0].is_gpu else 0),
+                item[2],
+            ),
+            reverse=(worker_placement == "best_first"),
+        )
 
     head_budget, head_score = _compute_budget_and_score(head, max_gpu_score)
 

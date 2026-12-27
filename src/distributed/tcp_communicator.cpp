@@ -172,9 +172,14 @@ bool Ipv4TcpCommunicator::prepare_links(const std::string & prev_node_id,
                                         const std::string & next_node_id,
                                         const std::string & head_node_id) {
     (void) prev_node_id;
-    (void) next_node_id;
-    (void) head_node_id;
-    return ensure_listener();
+    if (!ensure_listener()) return false;
+    const std::string & out_peer = !head_node_id.empty() ? head_node_id : next_node_id;
+    if (!out_peer.empty() && out_peer != self_node_id_) {
+        if (get_or_connect_outbound(out_peer) < 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int Ipv4TcpCommunicator::get_or_connect_outbound(const std::string & peer_node_id) {

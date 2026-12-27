@@ -21,6 +21,7 @@ struct NodeConfig {
     float       vram_contribution_pct = 0.85f;
     std::string kv_precision          = "f16";   // f16 | f32 | q8_0 | q4_0
     std::string lm_head_device        = "auto";  // auto | gpu | cpu
+    bool        log_all_steps         = false;   // Emit [Worker Step] on clean n_in=1 decode steps too
 };
 
 struct Libp2pConfig {
