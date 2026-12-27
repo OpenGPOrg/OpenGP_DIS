@@ -1,90 +1,95 @@
-# OGPA v2 Protocol Specification
+# OGPA v2 Protocol Specification (Revision 2 — Red-Team Hardened)
 ## Authenticated Pipeline Metadata, KV-State Hardening, and Anti-Framing Blame Attribution for OpenGP_DIS
 
 - **Branch:** `exp/pipeline-auth-defense` (branched from `exp/pipeline-attack-eval` tag `track-a-v1-baseline`, commit `8106c5b`)
-- **Status:** Verified specification — pre-implementation freeze (Milestones M4–M5 blueprint)
-- **Verification Artifact:** Machine-checked against RFC 8032 TV1–TV3, RFC 7693 BLAKE2b-256, live OpenSSL `3.0.13` Ed25519 sign/verify parity, binary framing round-trips, and 18 adversarial/race state-machine scenarios (0% false eviction, 100% Track A block rate).
+- **Status:** Red-team verified specification — pre-implementation freeze (Milestones M4–M5 blueprint)
+- **Verification Artifact:** Machine-checked against RFC 8032 TV1–TV3, RFC 7693 BLAKE2b-256, live OpenSSL `3.0.13` Ed25519 sign/verify parity, order-$2L$ torsion & non-canonical negative vectors, binary framing round-trips, and 24 adversarial, concurrency, and recovery state-machine scenarios.
 
 ---
 
-## 1. Scope, Threat Model, and Trust Boundaries
+## 1. Scope, Threat Model, and Exact Attribution Guarantees
 
 ### 1.1 Security Goals (Layer 1 — Metadata, Liveness, and Blame Integrity)
 When `--security strict` is enabled (propagated session-wide from Head via Coordinator `PREPARE_TRANSPORT`), **OGPA v2** provides:
 1. **Zero-RTT Pre-Execution Structural & KV Authentication:** Every worker deterministically blocks `prefill_inflate`, `decode_inflate`, `kv_desync` (reset/truncation/forward-jump), `ctx_overflow`, header/dtype/layer/Tail tampering, cross-session replay, cross-turn replay, and step skipping **before** mutating KV cache or invoking `forward_packet()`, with **zero extra Coordinator round-trips on the happy path**.
-2. **Non-Repudiable Commission Attribution (0% False Eviction):** Any worker that signs an activation packet violating objective invariants (`V1`–`V7`) produces a compact (`< 1 KB`, no tensor payload) self-contained `COMMISSION_FRAUD_PROOF` verifiable independently by Coordinator and Head.
-3. **Anti-Framing & Omission Attribution (0% False Eviction of Honest Workers under $f = 1$):** No malicious worker can evict an honest neighbor by submitting forged fraud proofs, submitting valid packets as fake fraud proofs, spamming omission reports on inactive/future steps, impersonating an upstream peer over `ipv4_tcp`, or dropping P2P packets to provoke repeated witness challenges.
+2. **Unconditional 0% False Eviction on Cryptographic Proofs (Path 1):**
+   - Any worker signing a packet that violates objective stateless invariants (`V1`–`V7`) produces a compact (`< 1 KB`, zero tensor payload) `COMMISSION_FRAUD_PROOF` → **hard quarantine** (0% false positive over arbitrary asynchronous/lossy networks).
+   - Any worker reporter signing a `COMMISSION_FRAUD_PROOF` whose embedded packet is `V1`–`V7`-compliant produces a non-repudiable anti-framing counter-proof → **hard quarantine of the reporter** (0% false positive).
+3. **Qualified Anti-Framing & Omission Attribution (Path 2):**
+   - **Direct Witness Failure (`CHALLENGE_STEP` / `DELIVER_WITNESS_STEP` timeout or invalid signature to Coordinator):** **0% false eviction** assuming the honest node's control WebSocket to Coordinator responds within `challenge_deadline_ms` → **hard quarantine**.
+   - **Pair-Ambiguous Witness Compliance (Pigeonhole Attribution, $m \ge 3$ workers, $f = 1$):** When both endpoints of a stalled P2P hop `(u, v)` comply under Coordinator witness relay, **0% false eviction holds under reliable honest-to-honest P2P links**. To protect honest nodes against transient WAN/Wi-Fi packet loss on real networks, `edge_suspicion[(u, v)]` decays to `0` after `EDGE_DECAY_CLEAN_STEPS = 32` consecutive clean steps, and pigeonhole attribution applies **session-scoped soft quarantine** (excluding the suspect from the active session rather than a permanent global ban).
 4. **Backward Compatibility for 2×2 Evaluation:** `--security none` keeps `OGPA v1` (`version = 1`, 40-byte header) byte-identical to `track-a-v1-baseline`.
 
 ### 1.2 Threat Model & Explicit Assumptions
-- **Trusted Principals:** The **Head** (Stage `0`, runs Perception, Stage 0 layers, `lm_head`, and Sampler) and the **Coordinator** (matchmaking, key directory distribution, fault adjudication, and re-planning).
-- **Adversary ($f = 1$ Single Byzantine Worker):** At most one participating volunteer worker $W^* \in \{W_1, \dots, W_m\}$ is arbitrarily Byzantine: it may inflate `n_tokens`, forge `pos_ids`, alter header fields, drop or stall packets, corrupt wire bytes, send invalid signatures, replay prior packets, impersonate peers on `ipv4_tcp`, or file false fault reports against honest neighbors.
-- **Control-Plane Transport Boundary (Explicit):** `WsControlClient` (`src/distributed/control_client.cpp`) currently speaks plaintext `ws://`. Under `OGPA v2`, key registration (`REGISTER`) and stage/pubkey distribution (`ASSIGN_STAGE`) assume a trusted control network (localhost, private LAN, SSH tunnel, or TLS-terminating `wss://` reverse proxy). Full untrusted-Coordinator / `libp2p` `PeerID`-pinned Ed25519 identity sharing (requiring exposing the Go host key or sign callback in `vendor/libp2p_bridge/bridge.go`) is explicitly deferred as future work and **not** claimed here.
+- **Trusted Principals:** The **Head** (Stage `0`, runs Perception, Stage 0 layers, `lm_head`, and Sampler; **never** subject to quarantine) and the **Coordinator** (matchmaking, key directory distribution, fault adjudication, and re-planning).
+- **Adversary ($f = 1$ Single Byzantine Worker):** At most one participating volunteer worker $W^* \in \{W_1, \dots, W_m\}$ is arbitrarily Byzantine: it may inflate `n_tokens`, forge `pos_ids`, alter header fields, craft torsion-tweaked signatures, drop or stall packets, stop reading TCP sockets (`recv` zero-window stall), open slowloris TCP connections, replay prior packets, impersonate peers on `ipv4_tcp`, or file false fault reports.
+- **Control-Plane Transport Boundary (Explicit):** `WsControlClient` (`src/distributed/control_client.cpp`) currently speaks plaintext `ws://`. Under `OGPA v2`, key registration (`REGISTER`) and stage/pubkey distribution (`ASSIGN_STAGE`) assume a trusted control network (localhost, private LAN, SSH tunnel, or TLS-terminating `wss://` reverse proxy). Full untrusted-Coordinator / `libp2p` `PeerID`-pinned Ed25519 identity sharing is explicitly deferred as future work and **not** claimed here.
 - **Explicit Non-Goals (Out of Scope for Track A):**
   1. Valid-shape activation-value poisoning, lazy/free-riding layer skipping, or model weight substitution (Layer 2 compute integrity — e.g., SVIP, TOPLOC).
-  2. Multi-worker collusion ($f \ge 2$, e.g., $W_j$ and $W_{j+1}$ colluding to conceal inflation or frame a third worker).
+  2. Multi-worker collusion ($f \ge 2$).
   3. Activation-inversion / prompt-reconstruction privacy.
 
 ---
 
-## 2. Pre-Implementation Design Audit (13 Flaws Caught & Resolved)
+## 2. Pre-Implementation Design & Red-Team Audit (22 Flaws Caught & Resolved)
 
-Inspecting the live `OpenGP_DIS` codebase and stress-testing the draft design in `docs/TRACK_A_RESEARCH_PROPOSAL.md` surfaced **13 concrete defects** that are resolved in this specification before writing implementation code:
+Inspecting the live `OpenGP_DIS` codebase and red-teaming Revision 1 of this spec caught **22 concrete defects** before writing implementation code:
 
-| # | Flaw Discovered in Draft / Live Codebase | Root Cause in Existing Code | Resolution in OGPA v2 Spec |
+| # | Flaw Discovered | Root Cause in Codebase / Rev 1 Draft | Resolution in OGPA v2 (Rev 2) |
 |---:|---|---|---|
-| 1 | **Multi-turn `step_id` reset breaks naive monotonic `step_id`** | `run_head_server` (`src/distributed/executor.cpp:1602`) reuses the same `session_id` across chat requests (Zero-RPC prefix reuse) and resets `step_id = 0` on every new turn. | Add monotonic `uint32_t turn_id` (`4 B`) to `OGPA v2` header, `M_step`, and `M_hop`. Enforce strict lexicographical `(turn_id, step_id)` monotonicity (`same turn && step == next_step`, or `turn > last_turn && step == 0`). |
-| 2 | **`Ipv4TcpCommunicator` bypasses `communicator.cpp` framing** | `Libp2pCommunicator` uses `serialize_wire_msg()` / `deserialize_wire_msg()`, whereas `Ipv4TcpCommunicator` (`tcp_communicator.cpp:258,360`) duplicates the 40 B `v1` header inline with hardcoded `kFrameVersion = 1`. | Unify `OGPA v1` & `OGPA v2` header encode/decode helpers in `communicator.cpp` and route **both** `Ipv4TcpCommunicator` and `Libp2pCommunicator` through them. |
-| 3 | **Cross-hop impersonation via unauthenticated `OGPH` on `ipv4_tcp`** | `Ipv4TcpCommunicator::accept_until_peer` (`tcp_communicator.cpp:335-346`) trusts a plaintext `peer_id` string and overwrites `inbound_fds_[peer_id]`, letting $W_3$ hijack $W_1$'s socket into $W_2$ and frame `(W_1, W_2)`. | Add 1-RTT authenticated **`OGPH v2`** handshake (`OGPC` 32 B CSPRNG nonce + Ed25519 signature over `"OGPA-HELLO-V2"`) on `ipv4_tcp` when `--security strict`, verifying `sender_id == stage_.prev_node_id` and `sig_hello` before touching `inbound_fds_`. |
-| 4 | **`recv_packet` boolean conflates poll timeout with malformed frame** | `worker_data_loop` (`executor.cpp:785`) loops on `if (!recv_packet(..., 200)) continue;`, silently swallowing malformed frames or EOF as normal idle waits. | Add `enum class RecvStatus { OK, TIMEOUT, MALFORMED_FRAME, TRANSPORT_ERROR }` so corrupted frames/EOF immediately emit Path 2 `OMISSION_REPORT` instead of waiting for timeout. |
-| 5 | **Workers do not receive `effective_ctx` in `ASSIGN_STAGE`** | `coordinator/coordinator.py:377-398` sends `effective_ctx_size` only to Head in `PIPELINE_READY`, never back to workers. | Commit `session_ctx_hash` to `requested_ctx_size` (sent to every node in `ASSIGN_STAGE`, zero extra RTT). Each worker enforces `pos0 + n_tokens <= reasoning_.get_ctx_size()` (`>= effective_ctx`), guaranteeing zero `ctx_overflow` crash. |
-| 6 | **Monocypher `crypto_eddsa_*` is NOT RFC 8032 Ed25519** | Core `monocypher.c` uses BLAKE2b-512 inside EdDSA, which is incompatible with RFC 8032 / OpenSSL / Python `cryptography` (SHA-512). | Vendor Monocypher 4.x **`monocypher.c/.h`** (for RFC 7693 BLAKE2b-256) **and** **`src/optional/monocypher-ed25519.c/.h`** (exact RFC 8032 SHA-512 Ed25519). Cross-verify C++ ↔ Python against the golden vectors in Section 9. |
-| 7 | **Auxiliary `pos0` framing vector & Tail `ACT_FINAL_HIDDEN` ambiguity** | Any input to `M_step` not signed inside `M_hop` lets a malicious reporter frame an honest sender; Tail returns `n_tokens=1, pos_ids=[]` even during multi-token prefill. | Replace auxiliary `pos0` with `cert_n_tokens (4 B)` inside `HeadStepCert` (making the auth extension 8-byte aligned at `168 B`) and sign **every** `M_step` input inside `M_hop`. Tail echoes `HeadStepCert` verbatim; Coordinator can verify Tail fraud proofs statelessly with zero Head secret state. |
-| 8 | **Stale replay cannot be a stateless commission proof** | A replayed old valid packet passes `V1`–`V7`; treating replays as commission proofs would let $W_{j+1}$ frame $W_j$ by submitting old packets. | Restrict `COMMISSION_FRAUD_PROOF` strictly to stateless predicates `V1`–`V7`. Workers idempotently ignore stale `(turn, step) < expected` packets (zero KV change, zero false blame). Any signed `COMMISSION_FRAUD_PROOF` passing `V1`–`V7` is a provable **anti-framing counter-proof** against the reporter! |
-| 9 | **Per-node sender challenge budget is vulnerable to receiver framing** | Draft Proposal Section 4.3 proposed a per-node challenge cap on sender $W_j$; malicious $W_{j+1}$ could drop honest $W_j$'s P2P packets and comply on witness relay to exhaust $W_j$'s budget. | Replace per-node sender budget with **symmetric pairwise directed edge suspicion `edge_suspicion[(u, v)]`**, topology re-plan separating suspect pairs, **pigeonhole attribution** (`>= 2` distinct broken neighbors for $m \ge 3$), and direct attribution on trusted-Head boundary edges. |
-| 10 | **`run_head_prompt`'s `hb_thread` discards incoming WS messages** | `executor.cpp:990-993` reads WS into `dummy` and drops it, preventing Head from answering `QUERY_ACTIVE_STEP` / `CHALLENGE_STEP` during CLI prompt runs. | Upgrade `run_head_prompt`'s `hb_thread` to dispatch incoming control messages via `handle_control_message(...)` (matching `run_head_server` at `executor.cpp:1300-1325`). |
-| 11 | **Slow-link `DELIVER_WITNESS_STEP` double-execution race** | If $W_{j+1}$ finishes `(turn, step)` over P2P just before `DELIVER_WITNESS_STEP` arrives, naive re-execution would double-append to KV cache. | Workers check 1-slot `last_sent_msg_` keyed by `(turn_id, step_id)` before executing a witness packet and reply idempotently with `already_completed = true` and the cached signed output header. |
-| 12 | **Large prefill witness frames exceed Coordinator's 32 MiB WS cap** | `coordinator.py:435` sets `max_size = 32 MiB`; e.g., an 8B 4096-token fp16 prefill is `33.6 MiB` raw (`~44.8 MiB` base64). | Cap full-frame WS witness relay at `MAX_WS_WITNESS_BYTES = 16 MiB` (`~21.3 MiB` base64). Above `16 MiB`, degrade cleanly to header-only witness verification + edge-suspicion re-plan. `COMMISSION_FRAUD_PROOF` is always `< 1 KB`. |
-| 13 | **48-bit `session_id` entropy & multiplication overflow edge cases** | `coordinator.py:273` truncates UUID4 to 12 hex chars (48 bits); `communicator.cpp:98` computes `n_tokens * d_model * elem_sz` without explicit 64-bit overflow guards. | Upgrade `session_id` to full 128-bit UUID (`sess-<32 hex>`); enforce overflow-safe `uint64_t` shape arithmetic and tight `n_pos <= max_payload_bytes / 4` bounds in deserialization. |
+| 1 | **Multi-turn `step_id` reset breaks naive monotonic `step_id`** | `run_head_server` (`executor.cpp:1602`) reuses `session_id` across HTTP requests and resets `step_id = 0` each turn. | Add monotonic `uint32_t turn_id` (`4 B`) to `OGPA v2`, `M_step`, and `M_hop` with lexicographical `(turn_id, step_id)` transitions. |
+| 2 | **`Ipv4TcpCommunicator` bypasses `communicator.cpp` framing** | `tcp_communicator.cpp:258,360` hardcodes 40 B `v1` headers inline instead of calling `serialize_wire_msg` / `deserialize_wire_msg`. | Unify `OGPA v1` & `OGPA v2` framing helpers across `Ipv4TcpCommunicator` and `Libp2pCommunicator`. |
+| 3 | **Cross-hop impersonation via unauthenticated `OGPH` on `ipv4_tcp`** | `tcp_communicator.cpp:335-346` trusts plaintext `peer_id` and overwrites `inbound_fds_[peer_id]`, letting $W_3$ hijack $W_1$'s socket into $W_2$. | Add 1-RTT challenge-response **`OGPH v2`** (`OGPC` 32 B CSPRNG nonce + Ed25519 signature over `"OGPA-HELLO-V2"`) before touching `inbound_fds_`. |
+| 4 | **`recv_packet` boolean conflates poll timeout with malformed frame** | `executor.cpp:785` treats `false` from `recv_packet(..., 200)` as idle timeout, swallowing corrupted frames. | Add `enum class RecvStatus { OK, TIMEOUT, MALFORMED_FRAME, TRANSPORT_ERROR }`. |
+| 5 | **Workers do not receive `effective_ctx` in `ASSIGN_STAGE`** | `coordinator.py:377-398` sends `effective_ctx_size` only to Head in `PIPELINE_READY`. | Bind `session_ctx_hash` to `requested_ctx_size` (known to all nodes at `ASSIGN_STAGE`); enforce local `pos0 + n_tokens <= reasoning_.get_ctx_size()`. |
+| 6 | **Monocypher `crypto_eddsa_*` is NOT RFC 8032 Ed25519** | Core `monocypher.c` uses BLAKE2b-512 inside EdDSA instead of SHA-512. | Vendor `monocypher.{c,h}` (BLAKE2b-256) + `src/optional/monocypher-ed25519.{c,h}` (RFC 8032 SHA-512 Ed25519). |
+| 7 | **Auxiliary `pos0` framing vector & Tail `ACT_FINAL_HIDDEN` verification** | Unauthenticated auxiliary fields let reporters frame senders; Tail returns `n_tokens=1, pos_ids=[]` even during prefill. | Include `cert_n_tokens (4 B)` inside `HeadStepCert` (`168 B` 8-byte aligned auth block) and sign all `M_step` inputs inside `M_hop`. |
+| 8 | **Stale replay cannot be a stateless commission proof** | Replayed old packets pass `V1`–`V7`; treating them as commission proofs lets receivers frame senders. | Restrict `COMMISSION_FRAUD_PROOF` strictly to `V1`–`V7`; silently drop stale `(turn, step) < expected`. |
+| 9 | **Per-node sender challenge budget is vulnerable to receiver framing** | Draft Proposal Section 4.3 penalized sender $W_j$ alone when $W_{j+1}$ dropped P2P and complied on witness. | Replace with symmetric pairwise directed `edge_suspicion[(u, v)]` + edge-separating re-plan + pigeonhole attribution. |
+| 10 | **`run_head_prompt`'s `hb_thread` discards incoming WS messages** | `executor.cpp:990-993` reads WS messages into `dummy` and drops them. | Dispatch read-only/abort control messages (`QUERY_ACTIVE_STEP`, `CHALLENGE_STEP`, `DELIVER_WITNESS_STEP`, `SESSION_ABORTED`) in `hb_thread`. |
+| 11 | **Slow-link `DELIVER_WITNESS_STEP` double-execution race** | Late witness arrival after P2P completion would double-append to KV cache. | Check 1-slot `last_sent_msg_` keyed by `(turn_id, step_id)` and return `already_completed = true` idempotently. |
+| 12 | **Large prefill witness frames exceed Coordinator's 32 MiB WS cap** | `coordinator.py:435` caps WS frames at `32 MiB` (`8B` 4096-tok fp16 prefill is `33.6 MiB` raw / `44.8 MiB` base64). | Cap full-frame WS witness relay at `MAX_WS_WITNESS_BYTES = 16 MiB`; fall back to header-only witness + edge suspicion above `16 MiB`. |
+| 13 | **48-bit `session_id` entropy & multiplication overflow edge cases** | `coordinator.py:273` truncates UUID4 to 48 bits; `communicator.cpp:98` multiplies `size_t` shapes directly. | Use full 128-bit UUID4 `session_id` and overflow-safe `uint64_t` shape bounds. |
+| 14 | **[Rev 2] C++ Use-After-Free on Head if `hb_thread` runs `UNLOAD_STAGE` / `ASSIGN_STAGE`** | `executor.cpp:368,522,628,1086`: Head's main thread uses `comm_` and `responding_` without `engine_mu_`; `hb_thread` calling `comm_.reset()` crashes Head. | Coordinator sends `UNLOAD_STAGE` **only to workers** and sends `SESSION_ABORTED` to Head. `hb_thread` only sets `session_aborted_ = true`; Head polls `recv_packet` in `200 ms` slices, joins `hb_thread`, and runs recovery single-threaded on the main thread. |
+| 15 | **[Rev 2] C++ Deadlock on TCP zero-window stall during `UNLOAD_STAGE`** | `tcp_communicator.cpp:32-45` blocks in `::send()` without `POLLOUT` timeout, and `executor.cpp:614` calls `data_thread_.join()` **before** `comm_->close_all()`. | Add `poll(POLLOUT)` timeout + abort flag to `send_all`, and call `comm_->abort_active_io()` (`::shutdown(fd, SHUT_RDWR)`) **before** `data_thread_.join()`. |
+| 16 | **[Rev 2] Tail step-replay self-contradiction quarantining `Head`** | Rev 1 Section 5.1 told Head to emit `COMMISSION_FRAUD_PROOF` on Tail cert-echo mismatch; replayed Step 0 passes `V1`–`V7`, triggering `QUARANTINE_REPORTER_FRAMING` on `Head`! | Head drops stale `(turn, step) < active_step_` on `ACT_FINAL_HIDDEN` (`IGNORED_STALE` → Path 2 timeout challenge). **No node** may emit `COMMISSION_FRAUD_PROOF` unless `V1`–`V7` fails, and Coordinator never quarantines `head_id`. |
+| 17 | **[Rev 2] Ed25519 cofactored vs. cofactorless split-brain on order-$2L$ $R'$** | $R' = [r]B + T_2$ has order $2L$ (passes 8-point small-order filter): cofactored / `PyNaCl` accepts (`True`), while cofactorless / OpenSSL / `cryptography` rejects (`False`), breaking fraud-proof consensus; Monocypher also reduces `y mod p` unless `y < p` is checked. | Mandate **one** identical verifier in both C++ and Python: **strict cofactorless `[S]B == R + [k]A`** with explicit `y < p` (on `pk` and `R`), `S < L`, and 8-point small-order rejection. Use a single deterministic Python verifier (no `cryptography` vs. `nacl` switching) and test negative vectors (`R' = [r]B + T_2`, `y = p`, `S = L`) in `opengp_ogpa_test`. |
+| 18 | **[Rev 2] Zero-crypto slowloris framing in `accept_until_peer`** | `tcp_communicator.cpp:328-339` blocks `5,000 ms` on a single accepted socket's hello; $W_3$ can open 3 silent sockets to $W_2$ (`15 s`) and stall `(W_1, W_2)` past `step_watchdog_ms`. | Restrict `peer_directory` in `ASSIGN_STAGE` to adjacent peers only, and multiplex `listen_fd_` + bounded pending-handshake sockets (max 8, `1,000 ms` deadline) concurrently via `::poll()`. |
+| 19 | **[Rev 2] Mid-decode recovery duplicates already-streamed tokens** | Rev 1 Section 6.3 replayed only prompt tokens from `step_id = 0`, re-emitting tokens `1..s` to stdout / HTTP SSE on mid-decode faults. | Head tracks `committed_tokens = prompt_tokens || emitted_gen_tokens[0..s-1]`, runs one prefill (`turn_id = 0, step_id = 0`) over all `n_prompt + s` tokens on the recovered ring, and resumes decoding directly at token $s + 1$ (capped at `max_session_recoveries = 3`). |
+| 20 | **[Rev 2] Unqualified "0% FP" overclaim for Path 2 pigeonhole on lossy WANs** | 1 attacker-broken edge `(W1, W2)` + 1 natural WAN timeout edge `(W3, W2)` gives honest `W2` 2 broken neighbors. | Qualify network assumption explicitly; decay `edge_suspicion[(u, v)]` after `32` consecutive clean steps; make pigeonhole attribution **session-scoped soft quarantine** rather than permanent hard ban. |
+| 21 | **[Rev 2] `layer_planner.py` hard-sorts scores & lacks budget-checked edge constraints** | `layer_planner.py:103-109` unconditionally sorts by score; permuting heterogeneous nodes on hybrid MoE/dense models can exceed a small node's VRAM budget. | Add constrained permutation search to `plan_pipeline_stages` that avoids `broken_edges` **and** validates per-stage memory budgets (`stage_est_bytes <= budget`), returning `no_feasible_separating_permutation` cleanly if infeasible. |
+| 22 | **[Rev 2] `OMISSION_REPORT` step-boundary race & tight-loop WS flood** | Dead stream returning `TRANSPORT_ERROR` in `0 ms` floods thousands of WS reports/sec; step-boundary `active == false` window could penalize honest reporters. | Deduplicate `OMISSION_REPORT` per worker to at most **1 per `(session_id, turn_id, expected_step)`** + `100 ms` error backoff; Coordinator silently ignores non-active reports (zero penalty to either node) with token-bucket rate limiting. |
 
 ---
 
-## 3. Cryptographic Primitives & Key Lifecycle
+## 3. Cryptographic Primitives & Consensus Verification Rules
 
 ### 3.1 Algorithms (Mandatory Standards)
-| Primitive | Standard | Parameters | C++ Implementation | Python (`coordinator/ogpa_crypto.py`) |
+| Primitive | Standard | Parameters | C++ (`pipeline_auth.cpp`) | Python (`coordinator/ogpa_crypto.py`) |
 |---|---|---|---|---|
-| **Signature** | **RFC 8032 Pure Ed25519** (SHA-512) | 32 B pubkey, 64 B sig | Vendored Monocypher 4.x `vendor/monocypher/monocypher-ed25519.{c,h}` (`crypto_ed25519_*`) | `cryptography` / `nacl` fast path if installed; pure-stdlib RFC 8032 verifier fallback (`hashlib.sha512`, ~2–4 ms, fault-path only) |
+| **Signature** | **RFC 8032 Pure Ed25519** (SHA-512, **cofactorless** verify) | 32 B pubkey, 64 B sig | Vendored Monocypher 4.x `vendor/monocypher/monocypher-ed25519.{c,h}` + strict canonical/cofactorless wrapper | Single deterministic pure-stdlib strict cofactorless RFC 8032 verifier (`hashlib.sha512`, ~2 ms, fault-path only — **no** dynamic switching between `cryptography` and `PyNaCl`) |
 | **Hash** | **RFC 7693 BLAKE2b-256** (unkeyed) | 32 B digest | Vendored Monocypher 4.x `vendor/monocypher/monocypher.{c,h}` (`crypto_blake2b`, digest size 32) | Python stdlib `hashlib.blake2b(data, digest_size=32).digest()` |
-| **CSPRNG** | OS Entropy | 32 B seeds & nonces | `getrandom()` / `/dev/urandom` (Linux), `arc4random_buf()` (macOS), `BCryptGenRandom()` (Windows). **Never** `std::mt19937`. | `os.urandom(32)` / `secrets.token_bytes(32)` |
+| **CSPRNG** | OS Entropy | 32 B seeds & nonces | `getrandom()` / `/dev/urandom` (Linux), `arc4random_buf()` (macOS), `BCryptGenRandom()` (Windows). **Never** `std::mt19937`. | `os.urandom(32)` |
 
-> **Critical Implementation Guard:** Do **NOT** call Monocypher's `crypto_eddsa_*` (BLAKE2b-512 EdDSA). Always use `crypto_ed25519_key_pair`, `crypto_ed25519_sign`, and `crypto_ed25519_check` from `monocypher-ed25519.{c,h}` so C++, Python, OpenSSL, and RFC 8032 test vectors are bit-for-bit identical.
+### 3.2 Strict Cofactorless Verification Rules (Exact C++ ↔ Python Parity)
+Both C++ and Python MUST enforce **all four** checks identically so no signature is ever accepted by a Worker and rejected by Coordinator (or vice versa):
+1. **Canonical Public Key `pk` (32 B, checked at `REGISTER`, `ASSIGN_STAGE`, and verify):**
+   - `y = uint255_le(pk) < p = 2^255 - 19` (explicitly checked before `ge_frombytes` so `y >= p` is never silently reduced `mod p`).
+   - Valid Edwards25519 curve point (`(y^2 - 1)/(d y^2 + 1)` is a quadratic residue `mod p`, and `!(x == 0 && sign == 1)`).
+   - **Not** in the 8-element torsion subgroup (`[8]A != O`, equivalently `pk` is not one of the 8 canonical hex encodings listed in Section 9).
+2. **Canonical Signature `sig = R_enc || S_enc` (64 B):**
+   - `R_enc` (`sig[0..31]`): `y < p`, valid canonical curve point, and `[8]R != O`.
+   - `S_enc` (`sig[32..63]`): `S = uint256_le(S_enc) < L = 2^252 + 27742317777372353535851937790883648493`.
+3. **Challenge Scalar:** `k = uint512_le(SHA512(R_enc || pk || msg)) mod L`.
+4. **Exact Cofactorless Group Equation:** **`[S]B == R + [k]A`** (rejects order-$2L$/$4L$/$8L$ torsion-tweaked $R' = [r]B + T_i$, matching OpenSSL `3.x` and verified against the negative torsion vector in Section 9). *(If upstream `monocypher-ed25519.c` multiplies by 8 internally, our vendored copy or `pipeline_auth.cpp` wrapper MUST enforce cofactorless `[S]B == R + [k]A` and pass all positive and negative golden vectors in `opengp_ogpa_test`.)*
 
-### 3.2 Strict Verification Consensus Rules (C++ ↔ Python Parity)
-To prevent an adversary from crafting a borderline signature that a Worker rejects while the Coordinator accepts (or vice versa), **both** C++ (`pipeline_auth.cpp`) and Python (`coordinator/ogpa_crypto.py`) MUST enforce identical strict checks:
-1. **Canonical Public Key Validation (checked at `REGISTER` and `ASSIGN_STAGE`):**
-   - Exactly 32 bytes; canonical Edwards25519 encoding (`y < p = 2^255 - 19`, valid square root, no non-canonical negative zero `x == 0 && sign == 1`).
-   - **Reject all 8 small-order torsion points** (verified in Section 9):
-     - `0000000000000000000000000000000000000000000000000000000000000000`
-     - `0000000000000000000000000000000000000000000000000000000000000080`
-     - `0100000000000000000000000000000000000000000000000000000000000000`
-     - `26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05`
-     - `26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85`
-     - `c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a`
-     - `c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa`
-     - `ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f`
-2. **Canonical Signature Validation:**
-   - Exactly 64 bytes `(R || S)`.
-   - `R` MUST decode canonically and MUST NOT be one of the 8 small-order points.
-   - `S` (little-endian 256-bit integer) MUST satisfy `S < L` where `L = 2^252 + 27742317777372353535851937790883648493`.
-3. **Verification Equation:** Cofactorless `[S]B == R + [k]A` (note: during M4 vendoring, confirm Monocypher's `crypto_ed25519_check` matches cofactorless verification and add explicit C++ pre-checks for `S < L` and the 8 small-order points on both `pk` and `R`).
-
-### 3.3 Key Lifecycle
-1. At executor startup (`init_and_register`), each node generates an ephemeral 32-byte OS CSPRNG seed, derives `(sk, pk)`, and sends `"pubkey": "<64 lowercase hex>"` in `REGISTER`.
-2. Coordinator validates `pubkey` (canonical + non-small-order); invalid keys cause `REGISTER` rejection.
-3. In `ASSIGN_STAGE`, Coordinator sends the full ordered `stages` roster (`node_id`, `pubkey`, `layer_start`, `layer_end`, `is_head`, `is_tail`) alongside `peer_directory`, `d_model`, `n_layers`, `ctx_size` (`requested_ctx_size`), and `session_config` (`security_mode`, `activation_dtype`, `final_hidden_dtype`).
-4. Coordinator, Head, and every Worker independently compute the exact 32-byte `session_ctx_hash` (Section 4.3).
-5. Private keys are zeroed cleanly (`crypto_wipe`) on destructor / shutdown.
+### 3.3 Key Lifecycle & Least-Privilege Directory
+1. At startup (`init_and_register`), each node generates a 32-byte OS CSPRNG seed, derives `(sk, pk)`, and includes `"pubkey": "<64 lowercase hex>"` in `REGISTER`.
+2. Coordinator rejects `REGISTER` if `pubkey` fails Section 3.2 Rule 1.
+3. In `ASSIGN_STAGE`, Coordinator distributes:
+   - The full ordered `stages` roster (`node_id`, `pubkey`, `layer_start`, `layer_end`, `is_head`, `is_tail`) so all nodes compute identical `session_ctx_hash`.
+   - A **least-privilege `peer_directory`** containing **only** network endpoints for `prev_node_id`, `next_node_id`, and (if `is_tail`) `head_node_id`.
+4. Private keys and seeds are wiped (`crypto_wipe`) on destructor / shutdown.
 
 ---
 
@@ -93,7 +98,7 @@ To prevent an adversary from crafting a borderline signature that a Worker rejec
 All multi-byte integers are **little-endian**. `OGPA v1` (`version = 1`, 40-byte header) is unchanged when `--security none`.
 
 ### 4.1 `OGPA v2` Frame Layout (`--security strict`, `version = 2`)
-Fixed header = **208 bytes** (`40 B` v1-compatible base header + `168 B` authentication block, 8-byte aligned):
+Fixed header = **208 bytes** (`40 B` base header + `168 B` authentication block, 8-byte aligned):
 
 | Offset | Size (B) | Type | Field | Constraints (`--security strict`) |
 |---:|---:|---|---|---|
@@ -102,7 +107,7 @@ Fixed header = **208 bytes** (`40 B` v1-compatible base header + `168 B` authent
 | `5` | 1 | `uint8` | `msg_type` | `1` (`ACT_INTERMEDIATE`) or `2` (`ACT_FINAL_HIDDEN`) |
 | `6` | 1 | `uint8` | `dtype` | `0` (`FP32`) or `1` (`FP16`) |
 | `7` | 1 | `uint8` | `flags` | Bit 0 = `final_norm_applied`; **bits 1..7 MUST be `0`** (`(flags & ~1) != 0` → `MALFORMED_FRAME`) |
-| `8` | 8 | `uint64_le` | `session_id_hash` | FNV-1a 64-bit hash of `session_id` (fast early demux only; cryptographic binding uses `session_ctx_hash`) |
+| `8` | 8 | `uint64_le` | `session_id_hash` | FNV-1a 64-bit hash of `session_id` (fast early demux only) |
 | `16` | 4 | `uint32_le` | `step_id` | `0` = prefill, `>= 1` = decode step |
 | `20` | 4 | `uint32_le` | `n_tokens` | Token count carried in this packet |
 | `24` | 4 | `uint32_le` | `d_model` | Hidden dimension |
@@ -117,18 +122,18 @@ Fixed header = **208 bytes** (`40 B` v1-compatible base header + `168 B` authent
 | `208` | `4 * n_pos` | `int32_le[]` | `pos_ids` | Token position indices (empty for `ACT_FINAL_HIDDEN`) |
 | `208 + 4*n_pos` | `payload_bytes` | `uint8[]` | `payload` | Contiguous tensor bytes |
 
-**Transport Unification & `RecvStatus`:**
-- Both `Ipv4TcpCommunicator` and `Libp2pCommunicator` MUST use the shared `OGPA v1/v2` framing helpers (`serialize_wire_msg` / `deserialize_wire_msg` + streaming header reader for TCP).
-- `ICommunicator::recv_packet` reports `enum class RecvStatus { OK, TIMEOUT, MALFORMED_FRAME, TRANSPORT_ERROR }`.
-- Deserialization verifies `len == 208 + uint64_t(n_pos) * 4 + uint64_t(payload_bytes)` using overflow-safe 64-bit math before allocating. Frames exceeding `max_message_mb` return `MALFORMED_FRAME`.
+**Transport Unification, Non-Blocking Send, & `abort_active_io()`:**
+- Both `Ipv4TcpCommunicator` and `Libp2pCommunicator` route through shared `OGPA v1/v2` header/frame serializers and report `enum class RecvStatus { OK, TIMEOUT, MALFORMED_FRAME, TRANSPORT_ERROR }`.
+- `Ipv4TcpCommunicator::send_all` polls `POLLOUT` in `200 ms` slices up to `io_timeout_ms` while checking `std::atomic<bool> io_aborted_`.
+- `ICommunicator::abort_active_io()` sets `io_aborted_ = true` and calls `::shutdown(fd, SHUT_RDWR)` on active sockets **before** `data_thread_.join()`, eliminating blocking-`::send()` deadlocks on `UNLOAD_STAGE`.
 
-### 4.2 Authenticated `OGPH v2` TCP Handshake (`ipv4_tcp` + `--security strict` only)
-To close the unauthenticated peer-hello hijack vector in `tcp_communicator.cpp:335-346`:
-1. Listener (`receiver_id`) immediately sends 36 bytes: `le32(0x4350474F)` (`"OGPC"`) `|| N_srv[32]` (fresh OS CSPRNG nonce per accepted socket).
-2. Connector (`sender_id`) computes:
+### 4.2 Non-Blocking Authenticated `OGPH v2` TCP Handshake (`ipv4_tcp` + `--security strict`)
+1. `Ipv4TcpCommunicator` maintains a bounded `pending_handshakes_` pool (max `8` sockets, `1,000 ms` total handshake deadline per socket; oldest evicted if full) multiplexed alongside `listen_fd_` in a single `::poll()` loop so silent/slowloris connections never block legitimate peers.
+2. On `::accept()`, listener queues 36 bytes to the pending socket: `le32(0x4350474F)` (`"OGPC"`) `|| N_srv[32]` (fresh OS CSPRNG nonce).
+3. Connector signs:
    ```text
    M_hello = BLAKE2b_256(
-       "OGPA-HELLO-V2"                    // 13 B ASCII
+       "OGPA-HELLO-V2"                    // 13 B
        || session_ctx_hash                // 32 B
        || le16(len(sender_id))   || sender_id
        || le16(len(receiver_id)) || receiver_id
@@ -137,14 +142,12 @@ To close the unauthenticated peer-hello hijack vector in `tcp_communicator.cpp:3
    sig_hello = Ed25519_Sign(sk_sender, M_hello)
    ```
    and sends `le32(0x4850474F)` (`"OGPH"`) `|| u8(2) || u8(0) || le16(len(sender_id)) || sender_id || sig_hello[64]`.
-3. Listener verifies: `sender_id` is in the active session's expected inbound peer set (`stage_.prev_node_id`), `M_hello` matches, and `Ed25519_Verify_Strict(pk_sender, M_hello, sig_hello) == true`. Only then does it bind `inbound_fds_[sender_id] = client_fd`; otherwise it closes `client_fd` immediately without disturbing any existing connection.
-4. Cost: 1 RTT once on TCP connection setup; **0 bytes and 0 µs per inference step**. (Under `libp2p`, Noise/TLS already authenticates `RemotePeer()`.)
+4. Listener verifies `sender_id == expected_inbound_peer_id` and `Ed25519_Verify_Strict(pk_sender, M_hello, sig_hello) == true` **before** binding `inbound_fds_[sender_id] = client_fd`; invalid handshakes close `client_fd` immediately without disturbing existing sockets.
 
 ### 4.3 Canonical Hash Transcripts
-All strings are UTF-8, length-prefixed with `le16(len)`. All hashes are **BLAKE2b-256 (32 B)** with distinct ASCII domain separators:
+All strings are UTF-8, length-prefixed with `le16(len)`. All digests are **BLAKE2b-256 (32 B)**:
 
 ```text
-// 1. Session Context Commitment (computed once at ASSIGN_STAGE by Coordinator, Head, and every Worker)
 session_ctx_hash = BLAKE2b_256(
     "OGPA-SESSION-V2"                     // 15 B
     || le16(len(session_id)) || session_id
@@ -163,11 +166,9 @@ session_ctx_hash = BLAKE2b_256(
          || u8(role_flags)                // bit0=is_head, bit1=is_tail, bits2..7=0
 )
 
-// 2. Position-ID & Payload Digests
 actual_pos_hash = BLAKE2b_256(pos_ids[0..n_pos-1] as packed int32_le bytes)  // empty => BLAKE2b_256("")
 payload_hash    = BLAKE2b_256(payload[0..payload_bytes-1])
 
-// 3. Head Step Certificate Transcript (signed by sk_head -> sig_head)
 M_step = BLAKE2b_256(
     "OGPA-STEP-V2"                        // 12 B
     || session_ctx_hash                   // 32 B
@@ -178,7 +179,6 @@ M_step = BLAKE2b_256(
     || cert_pos_ids_hash                  // 32 B
 )
 
-// 4. Per-Hop Sender Signature Transcript (signed by sk_sender -> sig_sender)
 M_hop = BLAKE2b_256(
     "OGPA-HOP-V2"                         // 11 B
     || session_ctx_hash                   // 32 B
@@ -195,7 +195,6 @@ M_hop = BLAKE2b_256(
     || sig_head                           // 64 B
 )
 
-// 5. Signed Control-Plane Fault Report Transcript (signed by sk_reporter -> sig_reporter)
 M_report = BLAKE2b_256(
     "OGPA-REPORT-V2"                      // 14 B
     || session_ctx_hash                   // 32 B
@@ -205,11 +204,7 @@ M_report = BLAKE2b_256(
 )
 ```
 
-> **Invariance Property:** Every single input to `M_step` (`session_ctx_hash`, `turn_id`, `step_id`, `cert_n_tokens`, `d_model`, `cert_pos_ids_hash`) plus `sig_head`, `n_tokens`, `actual_pos_hash`, `n_pos`, `payload_bytes`, and `payload_hash` is explicitly bound inside `M_hop` under `sig_sender`. No reporter can alter any field checked by `V1`–`V7` without invalidating `sig_sender`.
-
 ### 4.4 Verified Wire-Overhead Scaling (`+168 B/packet`)
-Exact byte math verified against observed `OGPA v1` packets (`Qwen2-0.5B`: `1,836 B` decode, `44,940 B` 25-tok prefill, `3,624 B` Tail return):
-
 | Model (`d_model`) | Packet Type | `OGPA v1` Bytes | `OGPA v2` Bytes | Delta | Overhead (%) |
 |---|---|---:|---:|---:|---:|
 | `Qwen2-0.5B` (`896`) | 25-tok prefill (`ACT_INTERMEDIATE`, `fp16`) | `44,940` | `45,108` | `+168 B` | **+0.37%** |
@@ -220,66 +215,64 @@ Exact byte math verified against observed `OGPA v1` packets (`Qwen2-0.5B`: `1,83
 | `8B` (`4096`) | 1-tok decode (`ACT_INTERMEDIATE`, `fp16`) | `8,236` | `8,404` | `+168 B` | **+2.04%** |
 | `70B` (`8192`) | 1-tok decode (`ACT_INTERMEDIATE`, `fp16`) | `16,428` | `16,596` | `+168 B` | **+1.02%** |
 
-*(Note: The `+168 B` delta is `+8 B` above the proposal's initial `+160 B` estimate due to `turn_id` (`4 B`) for multi-turn replay safety and `cert_n_tokens` (`4 B`) for self-contained Tail fraud proofs.)*
-
 ---
 
-## 5. Execution & Verification State Machines
+## 5. Execution, Concurrency, and Verification State Machines
 
 ### 5.1 Head State Machine (`run_head_prompt` and `run_head_server`)
-- Maintain `turn_id` initialized to `0` on `ASSIGN_STAGE` and reset to `0` on `RESET_SESSION`.
-  - In `run_head_prompt`: `turn_id = 0` for the prompt (`step_id = 0` prefill, `1..T` decode).
-  - In `run_head_server`: first HTTP completion uses `turn_id = 0`; each subsequent HTTP completion increments `turn_id` (`1, 2, ...`) before prefill (`step_id = 0`), supporting Zero-RPC prefix reuse (`pos_ids[0] = prefix_len`) and full reset (`pos_ids[0] = 0`) cleanly.
-- Before calling `comm_->send_packet(stage_.next_node_id, out_msg)`:
-  1. Compute `cert_pos_ids_hash = BLAKE2b_256(pos_ids)`, `M_step`, and `sig_head = Ed25519_Sign(sk_head, M_step)`.
-  2. Set `active_step_ = {active: true, turn_id, step_id, cert_n_tokens, cert_pos_ids_hash, sig_head, started_at}` (protected by `step_state_mu_`).
-  3. Compute `M_hop` and `sig_sender = Ed25519_Sign(sk_head, M_hop)`, store in 1-slot `last_sent_msg_`, and send to `stage_.next_node_id`.
-- Wait for Tail's `ACT_FINAL_HIDDEN` up to `step_watchdog_ms` (default `15,000 ms` in `strict` mode, configurable via `--step-watchdog-ms`).
-  - On `RecvStatus::OK`: verify `sig_sender` under `pk_tail`, predicates `V1`–`V7`, **and** exact match `(turn_id, step_id, cert_n_tokens, cert_pos_ids_hash, sig_head) == active_step_`. If valid, clear `active_step_.active = false` and proceed to sampling.
-  - On `V1`–`V7` / cert-echo violation with valid `sig_sender`: emit `COMMISSION_FRAUD_PROOF` naming `tail` → immediate quarantine & session recovery.
-  - On `MALFORMED_FRAME`, `TRANSPORT_ERROR`, invalid `sig_sender`, or `step_watchdog_ms` expiry: send `STEP_STALLED` to Coordinator (which triggers Path 2 Witness Challenge / recovery).
-- **Control-Thread Requirement:** Both `run_head_prompt` and `run_head_server` MUST dispatch incoming control messages in `hb_thread` (`QUERY_ACTIVE_STEP`, `CHALLENGE_STEP`, `NODE_QUARANTINED`, `SESSION_RECOVERY`) while a step is in flight.
+- **Turn Tracking:** `turn_id = 0` on `ASSIGN_STAGE` / `RESET_SESSION`; incremented (`1, 2, ...`) before each subsequent HTTP request prefill (`step_id = 0`) in `run_head_server`.
+- **Dispatch Step:**
+  1. Sign `M_step` (`sig_head`), record `active_step_ = {active: true, turn_id, step_id, cert_n_tokens, cert_pos_ids_hash, sig_head, started_at}` under `step_state_mu_`.
+  2. Sign `M_hop` (`sig_sender`), cache in `last_sent_msg_`, and transmit to `stage_.next_node_id`.
+- **Sliced Non-Blocking Wait for Tail (`200 ms` poll slices):**
+  - Loop in `200 ms` increments until `step_watchdog_ms` (default `15,000 ms`):
+    1. If `session_aborted_.load()` or `stop_requested_.load()` → exit `run_distributed_step` immediately (`<= 200 ms` reaction time on upstream commission eviction!).
+    2. Check `head_witness_inbox_` (under `step_state_mu_`) before calling `comm_->recv_packet(stage_.prev_node_id, final_msg, 200, &recv_status)`.
+    3. On `RecvStatus::OK` (or witness frame):
+       - Verify `Ed25519_Verify_Strict(pk_tail, M_hop, final_msg.sig_sender)` → if false, break to `STEP_STALLED` (Path 2).
+       - Evaluate stateless predicates **`V1`–`V7`** → if **non-empty**, emit `COMMISSION_FRAUD_PROOF` naming Tail (Path 1) and wait for `session_aborted_`.
+       - Check `(final_msg.turn_id, final_msg.step_id)` against `active_step_`:
+         - If `< (active_step_.turn_id, active_step_.step_id)`: **silently ignore stale/replayed `ACT_FINAL_HIDDEN`** (`IGNORED_STALE` — **never** emit `COMMISSION_FRAUD_PROOF` when `V1`–`V7` is empty!) and keep polling until `step_watchdog_ms`.
+         - Verify exact match to `active_step_`'s `(turn_id, step_id, cert_n_tokens, cert_pos_ids_hash, sig_head)` → clear `active_step_.active = false` and advance to token sampling.
+    4. On `MALFORMED_FRAME`, `TRANSPORT_ERROR`, or `step_watchdog_ms` expiry: send `STEP_STALLED` once to Coordinator and continue `200 ms` polling up to `challenge_deadline_ms * 2` for either `head_witness_inbox_` delivery or `session_aborted_`.
+- **Race-Free `hb_thread` Isolation Rule:**
+  - `hb_thread` (in **both** `run_head_prompt` and `run_head_server`) handles **only** `QUERY_ACTIVE_STEP`, `CHALLENGE_STEP`, `DELIVER_WITNESS_STEP` (pushing into `head_witness_inbox_`), `NODE_QUARANTINED`, and `SESSION_ABORTED` (setting `session_aborted_ = true`).
+  - `hb_thread` **NEVER** calls `handle_unload_stage`, `handle_prepare_transport`, or `handle_assign_stage`, and **NEVER** mutates `comm_`, `stage_`, `reasoning_`, or `responding_`. All teardown and recovery matchmaking run single-threaded on Head's main thread after `hb_thread.join()`.
 
 ### 5.2 Worker State Machine (Intermediate Workers & Tail)
 Each worker maintains under `step_state_mu_`:
 - `bool has_started = false; uint32_t last_turn = 0; uint32_t next_step = 0;`
-- `std::optional<WireActivationMsg> last_sent_msg_;` (1-slot cache, cleared on `ASSIGN_STAGE` / `RESET_SESSION` / `UNLOAD_STAGE`)
-- `std::optional<WireActivationMsg> witness_inbox_;` (injected by main thread on `DELIVER_WITNESS_STEP`, polled first by `worker_data_loop`)
+- `std::optional<WireActivationMsg> last_sent_msg_;` (1-slot cache)
+- `std::optional<WireActivationMsg> witness_inbox_;`
+- `std::optional<std::pair<uint32_t, uint32_t>> last_omission_reported_step_;` (deduplicates `OMISSION_REPORT` to at most **1** per `(turn_id, expected_step)`)
 
 **Exact Pre-Execution Verification Order (strictly BEFORE any KV mutation or `forward_packet`):**
-1. **Receive:** Pop `witness_inbox_` if present (`via_witness = true`), else call `comm_->recv_packet(stage_.prev_node_id, in_msg, 200, &recv_status)`.
+1. **Receive:** Pop `witness_inbox_` if present (`via_witness = true`), else `comm_->recv_packet(stage_.prev_node_id, in_msg, 200, &recv_status)`.
    - `TIMEOUT`: `continue;`
-   - `MALFORMED_FRAME` or `TRANSPORT_ERROR`: emit signed `OMISSION_REPORT` (Path 2) naming `stage_.prev_node_id`, `continue;`.
-2. **Fast Session Filter:** If `in_msg.session_id_hash != hash_session_id(stage_.session_id)` → emit `OMISSION_REPORT("session_mismatch")`, `continue;`.
+   - `MALFORMED_FRAME` or `TRANSPORT_ERROR`: emit `OMISSION_REPORT` **at most once** for `(last_turn, next_step)`, sleep `100 ms` interruptibly via `::poll` (anti-flood backoff), `continue;`.
+2. **Fast Session Filter:** If `in_msg.session_id_hash != hash_session_id(stage_.session_id)` → deduplicated `OMISSION_REPORT("session_mismatch")` + `100 ms` backoff, `continue;`.
 3. **Sender Signature Verification:** Compute `actual_pos_hash`, `payload_hash`, `M_hop`, and verify `Ed25519_Verify_Strict(pk_prev, M_hop, in_msg.sig_sender)`.
-   - If **FALSE** → emit signed `OMISSION_REPORT("invalid_sig_sender")` (Path 2; never emit a commission proof without a valid sender signature!), `continue;`.
-4. **Stateless Commission Predicates (`V1`–`V7`):** Evaluate Section 6.1 predicates on the verified `in_msg`.
-   - If **ANY violation holds** → emit compact signed `COMMISSION_FRAUD_PROOF` (Path 1), do **NOT** touch KV cache or call `forward_packet`, `continue;`.
-5. **Witness Idempotency Check:** If `via_witness` and `last_sent_msg_` already holds `(in_msg.turn_id, in_msg.step_id)` → do **NOT** re-run `forward_packet`; immediately reply `DELIVER_WITNESS_RESULT(ok=true, already_completed=true, cached_header, cached_sig)`, `continue;`.
-6. **Stale / Duplicate Replay Check:** If `has_started && (turn_id < last_turn || (turn_id == last_turn && step_id < next_step))` → log warning and **silently drop** (zero KV mutation, zero fault report).
-7. **Lexicographical Transition Check:** Verify:
-   - `(!has_started && turn_id == 0 && step_id == 0)` OR
-   - `(has_started && turn_id == last_turn && step_id == next_step)` OR
-   - `(has_started && turn_id > last_turn && step_id == 0)`.
-   - Failure here aborts step cleanly without mutating KV cache.
-8. **Defense-in-Depth Local KV Bounds:**
-   - `pos_ids[0] >= 0` and contiguous `pos_ids[i] == pos_ids[0] + i` for all `i`.
-   - If `step_id == 0`: `pos_ids[0] <= n_past_before` (allows reset `0` and prefix-reuse truncation, blocks forward gaps).
-   - If `step_id >= 1`: `pos_ids[0] == n_past_before` (blocks decode reset/truncation/skip).
-   - Overflow-safe `uint64_t(pos_ids[0]) + uint64_t(n_tokens) <= reasoning_.get_ctx_size()`.
-9. **Execute & Forward:**
-   - Apply KV reset/truncation (`step_id == 0` only), run `reasoning_.forward_packet()`, save Hybrid SSM recurrent checkpoint on `step_id == 0`, advance `(has_started=true, last_turn=turn_id, next_step=step_id+1)`.
-   - Build outgoing `WireActivationMsg` (`ACT_INTERMEDIATE` for non-tail; `ACT_FINAL_HIDDEN` with `n_tokens=1, pos_ids=[], flags=1, dtype=final_dtype, next_layer=stage_.layer_end` for Tail), copying `(turn_id, cert_n_tokens, cert_pos_ids_hash, sig_head)` verbatim from `in_msg`.
-   - Compute `M_hop` for `(self_node_id_, next_target)` and sign `sig_sender = Ed25519_Sign(sk_self, M_hop)`.
-   - Store in 1-slot `last_sent_msg_`, transmit via `comm_->send_packet(...)`, and if `via_witness`, reply `DELIVER_WITNESS_RESULT(ok=true, already_completed=false, out_header, sig_sender)`.
+   - If **FALSE** → deduplicated `OMISSION_REPORT("invalid_sig_sender")` + `100 ms` backoff (Path 2), `continue;`.
+4. **Stateless Commission Predicates (`V1`–`V7`):** Evaluate Section 6.1 predicates.
+   - If **non-empty** → emit compact signed `COMMISSION_FRAUD_PROOF` (Path 1), do **NOT** touch KV cache or call `forward_packet`, `continue;`.
+5. **Witness Idempotency Check:** If `via_witness` and `last_sent_msg_` already matches `(in_msg.turn_id, in_msg.step_id)` → reply `DELIVER_WITNESS_RESULT(ok=true, already_completed=true, cached_header, cached_sig)` without re-executing `forward_packet`, `continue;`.
+6. **Stale / Duplicate Replay Check:** If `has_started && (turn_id < last_turn || (turn_id == last_turn && step_id < next_step))` → silently drop (`IGNORED_STALE`, zero KV mutation, zero fault report).
+7. **Lexicographical Transition & Local KV Bounds:**
+   - Must satisfy `(!has_started && turn_id == 0 && step_id == 0)` OR `(has_started && turn_id == last_turn && step_id == next_step)` OR `(has_started && turn_id > last_turn && step_id == 0)`.
+   - `pos_ids[0] >= 0`, contiguous `pos_ids[i] == pos_ids[0] + i`.
+   - `step_id == 0`: `pos_ids[0] <= n_past_before`; `step_id >= 1`: `pos_ids[0] == n_past_before`.
+   - `uint64_t(pos_ids[0]) + uint64_t(n_tokens) <= reasoning_.get_ctx_size()`.
+8. **Execute & Forward:**
+   - Apply KV reset/truncation (`step_id == 0` only), run `reasoning_.forward_packet()`, save Hybrid SSM checkpoint on `step_id == 0`, advance `(has_started=true, last_turn=turn_id, next_step=step_id+1)`.
+   - Construct outgoing `WireActivationMsg` (echoing `turn_id, cert_n_tokens, cert_pos_ids_hash, sig_head` verbatim), sign `M_hop` (`sig_sender`), store in `last_sent_msg_` **before** `comm_->send_packet(...)`, transmit, and reply `DELIVER_WITNESS_RESULT` if `via_witness`.
 
 ---
 
-## 6. Blame Attribution & Anti-Framing Protocol
+## 6. Blame Attribution, Anti-Framing, and Seamless Recovery
 
 ### 6.1 Path 1 — Stateless Commission Predicates (`V1`–`V7`) & Anti-Framing Counter-Proof
 
-Every predicate below is a pure deterministic function of `(SessionPolicy, signed_M_hop_fields)`:
+**Universal Emission Invariant:** No node (Head or Worker) may ever emit `COMMISSION_FRAUD_PROOF` unless `Ed25519_Verify_Strict(pk_sender, M_hop, sig_sender) == true` **AND** at least one predicate in `V1`–`V7` fails.
 
 | Rule | Applies To | Violation Condition |
 |---|---|---|
@@ -291,112 +284,116 @@ Every predicate below is a pure deterministic function of `(SessionPolicy, signe
 | **V6** | All | `n_tokens > requested_ctx_size` **OR** `cert_n_tokens > requested_ctx_size` |
 | **V7** | Non-Tail | `step_id >= 1` **AND** `n_tokens != 1` |
 
-**Coordinator Adjudication of `COMMISSION_FRAUD_PROOF`:**
-1. Verify `ws_node_id == reporter_id` and `Ed25519_Verify_Strict(pk_reporter, M_report, sig_reporter) == true`. If false → discard (`INVALID_PROOF`).
-2. Verify `Ed25519_Verify_Strict(pk_sender, M_hop, sig_sender) == true`. If false → discard (`INVALID_PROOF`; never evict `sender` without valid `sig_sender`).
+**Coordinator Adjudication:**
+1. Verify `ws_node_id == reporter_id` and `Ed25519_Verify_Strict(pk_reporter, M_report, sig_reporter)`. If false → `INVALID_PROOF`.
+2. Verify `Ed25519_Verify_Strict(pk_sender, M_hop, sig_sender)`. If false → `INVALID_PROOF`.
 3. Evaluate `V1`–`V7`:
-   - **At least one violation holds** → **`QUARANTINE_SENDER(sender_id)`** immediately (0% false positive: an honest sender never signs a packet violating `V1`–`V7`).
-   - **Zero violations hold** → **`QUARANTINE_REPORTER_FRAMING(reporter_id)`** immediately (0% false positive: an honest receiver only signs `COMMISSION_FRAUD_PROOF` when `V1`–`V7` fails, so submitting a fully compliant packet from `sender_id` is a non-repudiable framing proof against `reporter_id`!).
+   - **Non-empty violations** → **`HARD_QUARANTINE(sender_id, reason="commission")`** and trigger Section 6.3 recovery.
+   - **Empty violations:** If `reporter_id == head_id`, log internal warning and return `INVALID_PROOF` (trusted Head is never quarantined). Otherwise (`reporter_id` is a worker) → **`HARD_QUARANTINE(reporter_id, reason="framing")`** and trigger Section 6.3 recovery.
 
-### 6.2 Path 2 — Head-Gated Omission / Witness Challenge & Pairwise Edge Suspicion
+### 6.2 Path 2 — Head-Gated Omission / Witness Challenge, Decay, & Soft Quarantine
 
-Triggered when a worker sends a signed `OMISSION_REPORT` (`malformed_frame`, `transport_error`, `invalid_sig_sender`) **or** Head sends `STEP_STALLED` after `step_watchdog_ms`:
-
-1. **Head Gating & Deduplication:**
-   - Coordinator acquires per-session fault lock and deduplicates by `(session_id, turn_id, step_id, u, v)`.
-   - For worker-originated `OMISSION_REPORT`: Coordinator first queries Head via `QUERY_ACTIVE_STEP(session_id)`. If Head reports `active == false` or `(reported_turn, reported_step) != (active_turn, active_step)`, Coordinator **rejects** the report (zero penalty to accused peer; logs premature/spam report on reporter).
-2. **Locate Stalled Boundary (`PROBE_STEP`):**
-   - For `STEP_STALLED`, Coordinator sends parallel `PROBE_STEP(session_id, turn_id, step_id)` to all workers `W_1 .. W_m`.
-   - Find the earliest directed hop `(u, v)` along `Head -> W_1 -> ... -> W_m -> Head` where `u` claims `RECEIVED_AND_SENT` (or `u == Head`) and `v` claims `WAITING_FOR_PREV` (or fails to respond).
-   - If a worker `w` claims `COMPUTING` past `challenge_deadline_ms` (or fails to reply to `PROBE_STEP` at all) while its upstream `u` already produced a valid witness → `w` is challenged directly at Step 4.
+1. **Race-Safe Head Gating & Deduplication:**
+   - Coordinator serializes fault handling per session and deduplicates by `(session_id, turn_id, step_id, u, v)`.
+   - On worker `OMISSION_REPORT`, Coordinator queries Head via `QUERY_ACTIVE_STEP`. If `!active` or `(reported_turn, reported_step) != (active_turn, active_step)` (which can occur benignly right at step completion boundaries), Coordinator **silently ignores** the report (zero penalty to either accused or reporter, bounded by a per-socket token bucket of `5` ignored reports / `10 s`).
+2. **Stalled Hop Localization (`PROBE_STEP`):**
+   - On `STEP_STALLED` (or active `OMISSION_REPORT`), Coordinator probes workers to locate the earliest directed hop `(u, v)` where `u` claims `RECEIVED_AND_SENT` (or `u == Head`) and `v` claims `WAITING_FOR_PREV` (or fails to answer).
 3. **Sender Witness Challenge (`CHALLENGE_STEP` → `CHALLENGE_RESPONSE`):**
-   - Coordinator sends `CHALLENGE_STEP(session_id, turn_id, step_id)` to `u` with strict deadline `challenge_deadline_ms` (default `5,000 ms`).
-   - `u` uploads its cached `OGPA v2` frame from `last_sent_msg_` (raw bytes base64-encoded if `<= MAX_WS_WITNESS_BYTES = 16 MiB`; header+hashes only if `> 16 MiB`).
-   - Coordinator verifies: `sig_sender` valid under `pk_u`, `V1`–`V7` pass, **and** `(turn_id, step_id, cert_n_tokens, cert_pos_ids_hash, sig_head)` exactly matches Head's active `HeadStepCert` (blocks cross-turn witness replay!).
-   - **If `u` times out or submits an invalid response → `QUARANTINE(u)` immediately.**
+   - `u` must return its cached `OGPA v2` frame for `(turn_id, step_id)` within `challenge_deadline_ms` (`5,000 ms`; full frame base64 if `<= 16 MiB`, compact header+hashes if `> 16 MiB`).
+   - Coordinator verifies `sig_sender` under `pk_u`, `V1`–`V7`, and exact match to Head's active `(turn_id, step_id, cert_n_tokens, cert_pos_ids_hash, sig_head)`.
+   - Failure or timeout → **`HARD_QUARANTINE(u, reason="omission_challenge_failed")`**.
 4. **Receiver Witness Delivery (`DELIVER_WITNESS_STEP` → `DELIVER_WITNESS_RESULT`):**
-   - If `v == Head`: Coordinator delivers `u`'s verified `ACT_FINAL_HIDDEN` frame directly to Head, and applies Step 5 (Trusted-Head edge `(u, Head)`).
-   - If `v` is a worker and `raw_len <= MAX_WS_WITNESS_BYTES`: Coordinator sends `DELIVER_WITNESS_STEP(session_id, turn_id, step_id, frame_b64)` to `v` with deadline `challenge_deadline_ms` (note: `v` handles it idempotently if already completed via P2P!).
-   - **If `v` times out or returns an invalid outgoing signed header (failing `sig_v` or `V1`–`V7`) → `QUARANTINE(v)` immediately.**
-5. **Pair-Ambiguous Resolution (Both `u` and `v` Complied under Witness):**
-   - Increment **directed edge suspicion**: `edge_suspicion[(u, v)] += 1`.
-   - If `edge_suspicion[(u, v)] < MAX_EDGE_CHALLENGES` (default `2`): step has advanced; continue session.
-   - Once `edge_suspicion[(u, v)] >= MAX_EDGE_CHALLENGES`: mark `(u, v)` in `broken_edges` and apply:
-     - **Trusted-Head Boundary Rule:** If `u == head_id` → **`QUARANTINE(v)`**. If `v == head_id` → **`QUARANTINE(u)`**. (Head is trusted, so no ambiguity exists!)
-     - **Pigeonhole Attribution Rule ($m \ge 3$ workers, $f = 1$):** For each endpoint `c in {u, v}`, compute `distinct_broken_neighbors(c)` across `broken_edges`. If `|distinct_broken_neighbors(c)| >= 2` → **`QUARANTINE(c)`**! *(Proof: Under $f = 1$, at most one node is Byzantine; if two distinct honest neighbors fail with `c`, `c` MUST be the unique Byzantine node $W^*$. Honest nodes have `<= 1` broken neighbor — the single edge touching $W^*$.)*
-     - **Edge-Separation Re-Plan:** Otherwise, do **NOT** evict `u` or `v`. Trigger `SESSION_RECOVERY` re-planning the worker permutation so `u` and `v` are **not adjacent in either direction** (e.g., for `{W1, W2, W3}` with broken `(W1, W2)`, re-plan `Head -> W1 -> W3 -> W2 -> Head`).
-     - **2-Worker Limit ($m = 2$):** On a 2-worker ring with broken `(W1, W2)`, first reverse to `Head -> W2 -> W1 -> Head`; if both directions fail while Head edges succeed, honestly report `pair_ambiguous_2worker_limit` rather than falsely evicting an honest worker.
+   - If `raw_len <= 16 MiB`, Coordinator delivers the verified frame to `v` (worker `witness_inbox_` or Head `head_witness_inbox_`) with deadline `challenge_deadline_ms`.
+   - If worker `v` times out or fails to return a valid signed outgoing hop header (`sig_v` + `V1`–`V7`) → **`HARD_QUARANTINE(v, reason="witness_delivery_failed")`**.
+5. **Pair-Ambiguous Resolution, Sliding-Window Decay, & Pigeonhole Soft Quarantine:**
+   - Every step that completes without a witness challenge increments `edge_clean_streak[(u, v)]` on all edges; reaching `EDGE_DECAY_CLEAN_STEPS = 32` resets `edge_suspicion[(u, v)] = 0` (preventing rare transient WAN glitches from accumulating across long sessions).
+   - When both `u` and `v` comply on witness relay, `edge_clean_streak[(u, v)] = 0` and `edge_suspicion[(u, v)] += 1`.
+   - Once `edge_suspicion[(u, v)] >= MAX_EDGE_CHALLENGES` (default `2`), add `(u, v)` to `broken_edges`:
+     - **Trusted-Head Boundary:** If `u == head_id` → **`HARD_QUARANTINE(v)`**; if `v == head_id` → **`HARD_QUARANTINE(u)`**.
+     - **Pigeonhole Soft Quarantine ($m \ge 3$):** If any worker `c in {u, v}` now has `>= 2` distinct non-Head neighbors across `broken_edges` → **`SOFT_QUARANTINE(c, reason="pigeonhole_soft")`** (excluded from the active session, not permanently banned globally).
+     - **Constrained Budget-Checked Edge Separation:** Otherwise, abort session for re-plan (`SESSION_ABORTED` to Head, `UNLOAD_STAGE` to workers) so `plan_pipeline_stages` separates `u` and `v`.
 
-### 6.3 Automated Eviction & Recovery (`SESSION_RECOVERY`)
-1. Broadcast `UNLOAD_STAGE` to all nodes in the old session and emit `NODE_QUARANTINED(node_id, reason, evidence_summary)`.
-2. Re-run `plan_pipeline_stages` excluding `quarantined` nodes and avoiding `broken_edges` (preferring undirected separation of broken pairs).
-3. Assign a **fresh 128-bit `session_id`** (producing a fresh `session_ctx_hash` — preventing any old-session packet replay), execute `PREPARE_TRANSPORT` + `ASSIGN_STAGE`, and send `PIPELINE_READY` to Head.
-4. Head replays its cached prompt tokens from `step_id = 0` on the new healthy ring and measures **Time-to-Recover (TTR)**.
+### 6.3 Race-Free Session Teardown, Budget-Checked Re-Planning, & Seamless Mid-Decode Recovery
+
+1. **Race-Free Teardown:**
+   - Coordinator sends `UNLOAD_STAGE` **only to non-Head workers** (`comm_->abort_active_io()` → `data_thread_.join()` → `comm_->close_all()`), and sends `SESSION_ABORTED(session_id, reason, quarantined_node)` to Head.
+2. **Constrained Budget-Checked `plan_pipeline_stages` (`coordinator/layer_planner.py`):**
+   - Excludes `hard_quarantined ∪ session_soft_quarantined` nodes.
+   - Searches candidate worker permutations starting from descending `(gpu_tier, score)` order:
+     - Pass 1: avoids all `broken_edges` (directed) **and** avoids undirected adjacency of any broken pair `{u, v}`, while running the full layer-count + VRAM/RAM budget check (`stage_est_bytes(i, start, end) <= budget`).
+     - Pass 2 (fallback for $m = 2$ or tight heterogeneous VRAM): avoids directed `broken_edges` while satisfying all stage memory budgets.
+     - If no budget-feasible permutation exists, returns `PIPELINE_ERROR("no_feasible_separating_permutation")` cleanly without OOMing any worker or falsely evicting an honest node.
+3. **Main-Thread Re-Matchmaking & Mid-Decode Seamless Continuation (capped at `max_session_recoveries = 3`):**
+   - Head exits `run_distributed_step` within `<= 200 ms` of `SESSION_ABORTED`, joins `hb_thread`, closes old `comm_`, and sends `RECOVER_SESSION` (carrying the prior `recovery_group_id` so Coordinator preserves `session_soft_quarantined` and `broken_edges`) on the main thread, receiving fresh `PREPARE_TRANSPORT` → `ASSIGN_STAGE` (new 128-bit `session_id` and `session_ctx_hash`) → `PIPELINE_READY`.
+   - Let `committed_tokens = prompt_tokens || emitted_generated_tokens[0..s-1]` ($s = 0$ if fault occurred during prefill; $s \ge 1$ if $s$ tokens were already printed to stdout or sent over HTTP SSE):
+     - Require `committed_tokens.size() < new_effective_ctx` (else fail closed with `recovery_ctx_insufficient`).
+     - Run **one prefill (`turn_id = 0, step_id = 0`)** over all `n_prompt + s` tokens (`pos_ids = [0 .. n_prompt + s - 1]`) on the recovered ring to reconstruct exact KV and Hybrid SSM state, then **resume sampling directly at token $s + 1$** without re-emitting tokens `1..s`.
 
 ---
 
 ## 7. Control-Plane JSON Schemas & Concurrency Contract
 
 ### 7.1 Extended Existing Control Messages
-- **`REGISTER` (Node → Coordinator):** add `"pubkey": "<64 hex>"` (required when node supports OGPA v2).
-- **`PREPARE_TRANSPORT` (`session_config`):** add `"security": { "mode": "none"|"strict", "step_watchdog_ms": 15000, "challenge_deadline_ms": 5000, "max_edge_challenges": 2 }`.
-- **`ASSIGN_STAGE` (Coordinator → Node):** add `"d_model": int`, `"n_layers": int`, `"stages": [{"node_id", "pubkey", "layer_start", "layer_end", "is_head", "is_tail"}, ...]`.
+- **`REGISTER` (Node → Coordinator):** adds `"pubkey": "<64 lowercase hex>"`.
+- **`INFERENCE_REQUEST` / `RECOVER_SESSION` (Head → Coordinator):** optional `"recovery_group_id": "<str>"` preserving `soft_quarantined` and `broken_edges` across re-plans of the same user request.
+- **`PREPARE_TRANSPORT` (`session_config`):** adds `"security": { "mode": "none"|"strict", "step_watchdog_ms": 15000, "challenge_deadline_ms": 5000, "max_edge_challenges": 2, "edge_decay_clean_steps": 32, "max_session_recoveries": 3 }`.
+- **`ASSIGN_STAGE` (Coordinator → Node):** adds `"d_model": int`, `"n_layers": int`, `"stages": [{"node_id", "pubkey", "layer_start", "layer_end", "is_head", "is_tail"}, ...]`, and least-privilege `"peer_directory"` (adjacent peers only).
 
 ### 7.2 New OGPA v2 Control Messages
 | Message | Direction | Key Fields |
 |---|---|---|
-| `FAULT_REPORT` | Node → Coordinator | `session_id`, `reporter_id`, `report_kind` (`"COMMISSION_FRAUD_PROOF"` \| `"OMISSION_REPORT"`), `body` (compact header + hashes + `sig_head` + `sig_sender`, or omission metadata), `sig_reporter` |
+| `FAULT_REPORT` | Node → Coordinator | `session_id`, `reporter_id`, `report_kind` (`"COMMISSION_FRAUD_PROOF"` \| `"OMISSION_REPORT"`), `body`, `sig_reporter` |
 | `QUERY_ACTIVE_STEP` / `_ACK` | Coordinator ↔ Head | `session_id` → `active`, `turn_id`, `step_id`, `cert_n_tokens`, `cert_pos_ids_hash`, `sig_head`, `elapsed_ms` |
 | `STEP_STALLED` | Head → Coordinator | `session_id`, `turn_id`, `step_id`, `cert_n_tokens`, `cert_pos_ids_hash`, `sig_head`, `reason` |
 | `PROBE_STEP` / `_ACK` | Coordinator ↔ Worker | `session_id`, `turn_id`, `step_id` → `status` (`"WAITING_FOR_PREV"` \| `"COMPUTING"` \| `"RECEIVED_AND_SENT"`), optional `out_header` + `sig_sender` |
 | `CHALLENGE_STEP` / `CHALLENGE_RESPONSE` | Coordinator ↔ Node | `session_id`, `turn_id`, `step_id`, `deadline_ms` → `ok`, `mode` (`"full_frame"` \| `"header_only"`), `frame_b64` (if `<= 16 MiB`) or compact header+hashes+sigs |
-| `DELIVER_WITNESS_STEP` / `DELIVER_WITNESS_RESULT` | Coordinator ↔ Worker | `session_id`, `turn_id`, `step_id`, `frame_b64`, `deadline_ms` → `ok`, `already_completed`, `out_header`, `sig_sender` |
-| `NODE_QUARANTINED` | Coordinator → Head / Log | `session_id`, `node_id`, `reason` (`"commission"` \| `"framing"` \| `"omission"` \| `"pigeonhole"`), `violations` |
+| `DELIVER_WITNESS_STEP` / `DELIVER_WITNESS_RESULT` | Coordinator ↔ Node | `session_id`, `turn_id`, `step_id`, `frame_b64`, `deadline_ms` → `ok`, `already_completed`, `out_header`, `sig_sender` |
+| `SESSION_ABORTED` | Coordinator → Head | `session_id`, `recovery_group_id`, `reason`, `quarantined_node`, `quarantine_tier` (`"hard"` \| `"soft"` \| `"none_edge_replan"`) |
+| `NODE_QUARANTINED` | Coordinator → Log / Broadcast | `session_id`, `node_id`, `tier` (`"hard"` \| `"soft"`), `reason`, `violations` |
 
-### 7.3 Threading & Locking Contract (C++)
-- `WsControlClient::send_text` is already guarded by `send_mu_` (`include/distributed/control_client.h:33`), so `worker_data_loop` can send `FAULT_REPORT` safely while the main thread handles `HEARTBEAT` / `PROBE_STEP` / `CHALLENGE_STEP`.
-- Lock ordering invariant (prevents deadlocks): always acquire `engine_mu_` **before** `step_state_mu_` if both are ever held; `handle_probe_step`, `handle_challenge_step`, and `handle_deliver_witness_step` acquire **only** `step_state_mu_` (never blocking on `forward_packet` holding `engine_mu_`!).
-
----
-
-## 8. Verification Summary (Pre-Implementation Proof Matrix)
-
-Executed via standalone verifier (`verify_ogpa_v2.py`) prior to any C++/Python code changes:
-
-| # | Verification Suite / Scenario | Expected Result | Verified |
-|---:|---|---|---|
-| 1 | RFC 8032 Section 7.1 TV1, TV2, TV3 + RFC 7693 BLAKE2b-256 (`""`, `"abc"`) | Bit-exact match; 1-bit flip & `S >= L` rejected | **PASS** |
-| 2 | Live OpenSSL `3.0.13` Ed25519 sign & verify cross-check | Bit-exact signature parity with RFC 8032 | **PASS** |
-| 3 | All 8 Edwards25519 small-order public keys | 8/8 rejected at key validation & verify | **PASS** |
-| 4 | `OGPA v1` (`40 B`) & `OGPA v2` (`208 B`, `+168 B`) round-trip & scaling table | Exact byte match (`1836`, `44940`, `3624`, `+168 B`), reserved flags rejected | **PASS** |
-| 5 | Honest multi-turn `run_head_server` (`turn_id 0 -> 1 -> 2`), prefix reuse, Hybrid SSM | 100% accepted, KV & SSM checkpoints preserved | **PASS** |
-| 6 | `prefill_inflate` (stealth `k=32` & overflow `n+k=600 > 512`) | Blocked pre-KV; immediate commission eviction (`V1`, `V6`) | **PASS** |
-| 7 | `decode_inflate` (`k=8`, `step >= 1`) | Blocked pre-KV; immediate commission eviction (`V1`, `V7`) | **PASS** |
-| 8 | `kv_desync` (`pos_override` = `0`, `8`, `99`) | Blocked pre-KV; immediate commission eviction (`V1`) | **PASS** |
-| 9 | Header tampering (`msg_type`, `dtype`, `flags`, `next_layer`, `d_model`, `payload_bytes`) | Blocked pre-KV; immediate commission eviction (`V2`–`V5`) | **PASS** |
-| 10 | Replay & skip (same-turn stale, cross-session, forged step-skip) | Stale idempotently ignored (0 KV mutation, 0 FP); cross-session/skip blocked | **PASS** |
-| 11 | Tail `ACT_FINAL_HIDDEN` tampering (`n_tokens`, `dtype`, `flags`, `next_layer`, cert echo) | Caught by Head & statelessly verifiable by Coordinator (`V1`–`V5`) | **PASS** |
-| 12 | Framing A: malicious `W2` submits honest `W1` valid packet as `COMMISSION_FRAUD_PROOF` | Rejected; `W2` quarantined (`QUARANTINE_REPORTER_FRAMING`), 0% FP on `W1` | **PASS** |
-| 13 | Framing A2: malicious `W2` mutates `n_tokens` in `W1`'s proof without `sk_W1` | `INVALID_PROOF`; 0% FP on `W1` | **PASS** |
-| 14 | Corrupted wire bytes / bad `sig_sender` | Routed to Path 2 `OMISSION_REPORT` (never blind eviction) | **PASS** |
-| 15 | Slow-link `DELIVER_WITNESS_STEP` race after P2P completion | `IDEMPOTENT_ALREADY_DONE`; 0 double-exec, 0 KV corruption | **PASS** |
-| 16 | Rational sender & rational receiver framing across all roles for `m = 3, 4` workers | 100% attacker quarantined via edge separation + pigeonhole, **0% FP on honest nodes** | **PASS** |
-| 17 | `m = 2` worker boundary & `> 16 MiB` prefill witness cap | Head edges attribute directly; internal 2-worker pair reverses without false eviction; `> 16 MiB` degrades cleanly | **PASS** |
-| 18 | `OGPH v2` TCP impersonation (`W3` spoofing `W1`), nonce replay, cross-turn challenge replay, inactive-step `OMISSION_REPORT` spam, duplicate-step dedup | All blocked cleanly with 0% FP and zero double-counting | **PASS** |
+### 7.3 C++ Locking & Shutdown Ordering Contract
+1. `WsControlClient::send_text` is serialized by `send_mu_`.
+2. **Mutex hierarchy:** never acquire `engine_mu_` while holding `step_state_mu_`. Control handlers (`PROBE_STEP`, `CHALLENGE_STEP`, `DELIVER_WITNESS_STEP`, `QUERY_ACTIVE_STEP`, `SESSION_ABORTED`) touch **only** `step_state_mu_` and atomics (`session_aborted_`).
+3. **Worker shutdown sequence:** `data_stop_ = true` → `if (comm_) comm_->abort_active_io()` (`::shutdown(fd, SHUT_RDWR)`) → `data_thread_.join()` → `comm_->close_all()`.
+4. **Head recovery sequence:** `hb_thread` sets `session_aborted_ = true` → main thread exits `200 ms` `recv_packet` loop → `hb_stop = true; hb_thread.join()` → `comm_->close_all()` → main thread runs `RECOVER_SESSION` matchmaking.
 
 ---
 
-## 9. Deterministic Golden Test Vectors (C++ ↔ Python Cross-Test)
+## 8. Red-Team Verification Matrix (24 Machine-Checked Scenarios)
 
-Implementation Milestone M4 MUST include an automated unit test asserting bit-for-bit equality against these verified vectors:
+Verified via `verify_ogpa_v2.py` prior to writing any C++/Python defense code:
 
+| # | Scenario | Result |
+|---:|---|---|
+| 1–3 | RFC 8032 TV1–TV3, RFC 7693 BLAKE2b-256, live OpenSSL `3.0.13` parity, 8 small-order keys, `S >= L` | **PASS** |
+| 4 | Order-$2L$ torsion signature $R' = [r]B + T_2$ and non-canonical `y = p` (`edff...7f`) rejected | **PASS** |
+| 5 | `OGPA v1` (`40 B`) & `OGPA v2` (`208 B`, `+168 B`) round-trip, reserved flags rejected, scaling table | **PASS** |
+| 6 | Multi-turn `run_head_server` (`turn_id 0 -> 1 -> 2`), Zero-RPC prefix reuse, Hybrid SSM checkpointing | **PASS** |
+| 7–11 | `prefill_inflate` (stealth & `ctx_overflow`), `decode_inflate`, `kv_desync`, header & Tail tampering | **PASS** |
+| 12 | Same-turn stale replay (`IGNORED_STALE`), cross-session replay, forged step-skip | **PASS** |
+| 13 | **Tail replays valid Step 0 `ACT_FINAL_HIDDEN` during Step 1:** dropped as `IGNORED_STALE`; Head is **never** quarantined | **PASS** |
+| 14–15 | Framing A (`W2` submits honest `W1` valid packet → `W2` hard-quarantined) & A2 (`W2` mutates `n_tokens` → `INVALID_PROOF`) | **PASS** |
+| 16–17 | Corrupted bytes / invalid `sig_sender` → Path 2; slow-link `DELIVER_WITNESS_STEP` race → idempotent, 0 KV double-exec | **PASS** |
+| 18 | Rational sender & rational framing receiver across `m = 3, 4` workers (100% attacker caught, 0% honest eviction) | **PASS** |
+| 19 | Sliding-window decay (`32` clean steps resets transient `edge_suspicion` to `0`) & soft vs. hard quarantine tiers | **PASS** |
+| 20 | Mid-decode recovery at Step $s = 5$ prefills `prompt (10) + emitted (5) = 15` tokens and resumes at pos `15` | **PASS** |
+| 21 | Heterogeneous non-uniform layer memory-budget check during edge-separating permutation search (prevents OOM) | **PASS** |
+| 22–24 | `m = 2` boundary, `> 16 MiB` witness cap, `OGPH v2` TCP impersonation/nonce replay, per-step `OMISSION_REPORT` flood dedup | **PASS** |
+
+---
+
+## 9. Deterministic Positive & Negative Golden Vectors (M4 Unit-Test Contract)
+
+Milestone M4's `opengp_ogpa_test` and `coordinator/ogpa_crypto.py` MUST both pass all vectors below bit-for-bit:
+
+### 9.1 Positive Golden Vectors
 - **Seeds (RFC 8032 TV1/TV2/TV3):**
   - `head`: `9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60` → `pk`: `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`
   - `node-01`: `4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb` → `pk`: `3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c`
   - `node-02`: `c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7` → `pk`: `fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025`
 - **Session:** `session_id = "sess-golden-ogpa-v2"`, `model_id = "qwen2-0_5b.gguf"`, `d_model = 896`, `n_layers = 24`, `requested_ctx_size = 512`, `inter_dtype = FP16 (1)`, `final_dtype = FP32 (0)`, stages: `head [0..8)`, `node-01 [8..16)`, `node-02 [16..24) tail`.
 - **Step:** `turn_id = 0`, `step_id = 0`, `pos_ids = [0, 1, 2, 3]`, `payload = 0x00 0x3c` repeated `4 * 896` times (`7,168 B`), `sender = "head"`, `receiver = "node-01"`, `next_layer = 8`, `msg_type = 1`, `dtype = 1`, `flags = 0`.
-- **Expected Outputs:**
+- **Digests & Signatures:**
   - `session_id_hash (FNV-1a)`: `0x875df589ea1ed092`
   - `session_ctx_hash`: `caff12da13299342fd238ae8625caab69d75b59ba59a1e10584a0dfb8a641c5e`
   - `pos_ids_hash([0..3])`: `82432720abe56be8b09a5475f75d2cdd34119f859ea92d8c04beaf7e973b705c`
@@ -406,18 +403,35 @@ Implementation Milestone M4 MUST include an automated unit test asserting bit-fo
   - `M_hop`: `de73528810acf323660489d926ab19e22846cea0cfa1e0324317faf57b4b2472`
   - `sig_sender`: `0dc62b3055c9f10df28c4c3a42a4305a3c999be82c0588db85c653d6bb5ab58544fa618d524a1bb2354698e757cd6090cca5b8827720fb6803ad2dfa22ddd20e`
 
+### 9.2 Mandatory Negative Consensus Vectors (MUST Reject in Both C++ and Python)
+1. **8 Edwards25519 Small-Order Public Keys:**
+   - `0000000000000000000000000000000000000000000000000000000000000000`
+   - `0000000000000000000000000000000000000000000000000000000000000080`
+   - `0100000000000000000000000000000000000000000000000000000000000000`
+   - `26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05`
+   - `26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85`
+   - `c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a`
+   - `c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa`
+   - `ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f`
+2. **Order-$2L$ Torsion-Tweaked Signature (`R' = [123456789]B + T_2`, passes cofactored `[8]`, MUST FAIL cofactorless):**
+   - `pk`: `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`
+   - `msg` (`"torsion-test"`): `746f7273696f6e2d74657374`
+   - `sig`: `d600527f9723f2166ca2c99c90c52e4a21921cbec4edc771bac4fa0d5b3e2c241d79c53aa73134649e4fbf2d05c9c2358cae1439d450b55782a7e93a3292ed0d`
+3. **Non-Canonical Public Key `y = p = 2^255 - 19` (catches `mod p` reduction bugs):**
+   - `pk`: `edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f`
+4. **Non-Canonical Scalar `S = L`:**
+   - `pk`: `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`, `msg = M_step` above
+   - `sig`: `940f74efb062b7961a3e943e95c1fa5db910a4b9d75b5dd8790d2ff2265b5909edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010`
+
 ---
 
 ## 10. Staged Implementation Blueprint (Milestones M4 & M5)
 
-No C++ or Python defense code is written yet; implementation will follow two clean, independently testable milestones on `exp/pipeline-auth-defense`:
-
-- **Milestone M4 (`OGPA v2` Crypto, Framing, & Zero-RTT Pre-Execution Verification):**
-  - Vendor Monocypher 4.x (`vendor/monocypher/{monocypher.c,monocypher.h,monocypher-ed25519.c,monocypher-ed25519.h}`) in `CMakeLists.txt`.
-  - Add isolated `include/distributed/pipeline_auth.h` and `src/distributed/pipeline_auth.cpp` + golden-vector unit test target (`opengp_ogpa_test`).
-  - Add `coordinator/ogpa_crypto.py` (parity-tested against the exact golden vectors).
-  - Add `--security none|strict` and `--step-watchdog-ms <N>` to `config.{h,cpp}` / `main_executor.cpp`, unify `OGPA v1/v2` framing + `RecvStatus` + `OGPH v2` across `communicator.cpp`, `tcp_communicator.cpp`, and `libp2p_communicator.cpp`.
-  - Wire `pubkey` in `REGISTER`, `stages` roster in `ASSIGN_STAGE`, 128-bit `session_id`, and `HeadStepCert` + `sig_sender` + `V1`–`V7` + `(turn_id, step_id)` checks into `executor.cpp` and `coordinator.py`.
-- **Milestone M5 (Anti-Framing Blame, Witness Challenge, & Live Recovery):**
-  - Add `FAULT_REPORT`, `QUERY_ACTIVE_STEP`, `STEP_STALLED`, `PROBE_STEP`, `CHALLENGE_STEP`, `CHALLENGE_RESPONSE`, `DELIVER_WITNESS_STEP`, `DELIVER_WITNESS_RESULT`, `NODE_QUARANTINED`, and automated re-plan + prompt replay recovery in `coordinator.py` and `executor.cpp` (including `run_head_prompt` `hb_thread` control dispatch and `witness_inbox_` / `last_sent_msg_` idempotency).
-  - Add Q4 adversarial evaluation modes (`false_accuse`, `corrupt_sig`, `rational_omission`) to `AttackConfig` so `scripts/run_attack_sweep.py` measures Q1–Q4 end-to-end.
+- **Milestone M4 (`OGPA v2` Crypto, Framing, Non-Blocking TCP/Handshake, & Zero-RTT Pre-Execution Verification):**
+  - Vendor Monocypher 4.x (`vendor/monocypher/{monocypher.c,monocypher.h,monocypher-ed25519.c,monocypher-ed25519.h}`) with strict canonical + cofactorless wrapper in `include/distributed/pipeline_auth.h` & `src/distributed/pipeline_auth.cpp`.
+  - Add `coordinator/ogpa_crypto.py` and C++ `opengp_ogpa_test` asserting all Section 9 positive and negative vectors.
+  - Add `--security none|strict` and `--step-watchdog-ms <N>`; unify `OGPA v1/v2` framing + `RecvStatus` + `POLLOUT` timeout + `abort_active_io()` + non-blocking multi-FD `OGPH v2` handshake across `communicator.cpp`, `tcp_communicator.cpp`, and `libp2p_communicator.cpp`.
+  - Wire `pubkey` in `REGISTER`, least-privilege `peer_directory` + `stages` roster in `ASSIGN_STAGE`, 128-bit `session_id`, and `HeadStepCert` + `sig_sender` + `V1`–`V7` + `(turn_id, step_id)` pre-execution verification into `executor.cpp` and `coordinator.py`.
+- **Milestone M5 (Anti-Framing Blame, Witness Challenge, Budget-Checked Re-Planning, & Seamless Mid-Decode Recovery):**
+  - Implement `FAULT_REPORT`, `QUERY_ACTIVE_STEP`, `STEP_STALLED`, `PROBE_STEP`, `CHALLENGE_STEP`, `CHALLENGE_RESPONSE`, `DELIVER_WITNESS_STEP`, `DELIVER_WITNESS_RESULT`, `SESSION_ABORTED`, `RECOVER_SESSION`, and `NODE_QUARANTINED` (with isolated `hb_thread`, `200 ms` Head slice polling, `witness_inbox_` idempotency, per-step `OMISSION_REPORT` dedup, `32`-step suspicion decay, soft vs. hard quarantine, budget-checked permutation search in `layer_planner.py`, and `prompt + committed_generated_tokens` mid-decode prefill recovery).
+  - Add Q4 adversarial modes (`corrupt_sig`, `false_accuse_commission`, `false_accuse_omission`, `rational_sender`, `rational_receiver`) to `AttackConfig` and `scripts/run_attack_sweep.py`.
