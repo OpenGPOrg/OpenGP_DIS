@@ -1,0 +1,128 @@
+{
+  "run_id": "2026-12-28_uni_cuda_rtx4070tis_prefill_decode",
+  "date": "2026-12-28",
+  "status": "camera_ready_v1",
+  "provenance": {
+    "git_branch": "exp/pipeline-attack-eval",
+    "git_commit": "74bfe02",
+    "repo_source_modified": false,
+    "runtime_min": 31.53,
+    "aborted_reason": null
+  },
+  "testbed": {
+    "host": "uni-gpu-host",
+    "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER (16,376 MiB VRAM, Ada Lovelace sm_89)",
+    "cpu": "13th Gen Intel Core i7-13700 (16 cores / 24 threads)",
+    "ram_total_gib": 31,
+    "min_mem_avail_pre_mib": 28786,
+    "min_free_disk_pre_gib": 45.85,
+    "cuda_toolkit": "12.0.140",
+    "driver_cuda": "13.2",
+    "build_flags": "-DCMAKE_BUILD_TYPE=Release -DOPENGP_CUDA=ON -DOPENGP_LIBP2P=OFF -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_CUDA_HOST_COMPILER=g++-12",
+    "network": {
+      "medium": "Loopback (127.0.0.1)",
+      "transport": "ipv4_tcp",
+      "tcp_preconnect": true,
+      "activation_dtype": "fp16",
+      "final_hidden_dtype": "fp32",
+      "tcp_nodelay": true
+    }
+  },
+  "topology": {
+    "num_nodes": 3,
+    "ring": [
+      "Stage 0: Head (--device auto, CUDA)",
+      "Stage 1: Malicious Intermediate Worker (--device auto, CUDA, --log-all-steps)",
+      "Stage 2 / Tail: Honest Victim (--device auto, CUDA, --log-all-steps)"
+    ],
+    "worker_placement": "registration",
+    "vram_pct_asym": [0.15, 0.15, 0.85],
+    "vram_pct_sym": [0.85, 0.85, 0.85],
+    "execution_note": "Single-GPU sequential pipeline stages eliminate CPU-stage dilution and Wi-Fi jitter; pair with Run 1/Run 2 LAN tests for cross-machine network amplification."
+  },
+  "safety_guards": {
+    "sequential_only": true,
+    "require_zero_foreign_gpu_apps": true,
+    "max_idle_vram_pre_mib": 500,
+    "min_mem_avail_mib": 8192,
+    "min_free_disk_gib": 20.0,
+    "watchdog_poll_sec": 0.5,
+    "emergency_vram_abort_mib": 14200,
+    "observed_max_peak_vram_mib": 7713,
+    "observed_max_temp_c": 66
+  },
+  "parameters": {
+    "kv_precision": "f16",
+    "max_tokens": 64,
+    "temp": 0.0,
+    "seed": 42,
+    "attack_seed": 42,
+    "attack_step": -1,
+    "overflow_io_timeout_ms": 15000,
+    "wait_sec": 30,
+    "reps_blocks_a_b_d": 5,
+    "reps_block_c": 1,
+    "warmups_per_model": 2,
+    "randomized_order_per_rep": true
+  },
+  "models": [
+    {
+      "model_tag": "gemma3_1b",
+      "model_file": "gemma-3-1b-it-Q4_K_M.gguf",
+      "size_label": "769 MB",
+      "arch": "gemma3 (dense Transformer, direct answers)",
+      "n_layers": 26,
+      "stage_split_asym": "H:[0..3) -> M:[3..7) -> T:[7..26)",
+      "tail_layer_share_asym": "19/26 (73.1%)",
+      "observed_peak_vram_mib": 1767,
+      "trial_timeout_sec": 90
+    },
+    {
+      "model_tag": "qwen3_8b",
+      "model_file": "Qwen3-8B-Q4_K_M.gguf",
+      "size_label": "4.7 GB",
+      "arch": "qwen3 (dense Transformer, <think> reasoning)",
+      "n_layers": 36,
+      "stage_split_asym": "H:[0..4) -> M:[4..9) -> T:[9..36)",
+      "tail_layer_share_asym": "27/36 (75.0%)",
+      "stage_split_sym": "H:[0..12) -> M:[12..24) -> T:[24..36)",
+      "tail_layer_share_sym": "12/36 (33.3%)",
+      "observed_peak_vram_mib_asym": 5789,
+      "observed_peak_vram_mib_sym": 5631,
+      "trial_timeout_sec": 120
+    },
+    {
+      "model_tag": "qwen3_5_9b",
+      "model_file": "Qwen3.5-9B-Q6_K.gguf",
+      "size_label": "7.0 GB",
+      "arch": "qwen35 (hybrid Gated DeltaNet SSM + Attention, direct answers)",
+      "n_layers": 32,
+      "stage_split_asym": "H:[0..4) -> M:[4..8) -> T:[8..32)",
+      "tail_layer_share_asym": "24/32 (75.0%)",
+      "observed_peak_vram_mib": 7713,
+      "trial_timeout_sec": 150
+    }
+  ],
+  "excluded_models": [
+    {
+      "model_file": "Qwen3-14B-Q4_K_M.gguf",
+      "size_label": "8.4 GB",
+      "reason": "Deferred by user request to keep VRAM safely below 50% of 16 GiB on shared university server."
+    }
+  ],
+  "prompts": {
+    "p01_planets": "Briefly explain what planets in our solar system are made of.",
+    "p02_capital": "What is the capital city of France? Answer in one short sentence.",
+    "p03_photosynthesis": "In one short sentence, explain what plants produce during photosynthesis.",
+    "p04_boiling": "At what temperature does water boil at sea level in Celsius? Answer briefly.",
+    "p05_mars": "Which planet in our solar system is known as the Red Planet and why? Answer briefly."
+  },
+  "blocks": {
+    "warmup": "2 discarded baseline c512 trials per model (6 trials)",
+    "A": "11 conditions (baseline_c512, prefill_k64_c512, prefill_k256_c512, overflow_k512_c512, baseline_c2048, prefill_k256_c2048, prefill_k512_c2048, decode_k16_c512, decode_k32_c512, decode_k64_c512, decode_k128_c512) x 3 models x N=5 shuffled per rep (165 trials)",
+    "B": "3 payloads (normal_matched, uniform, zero) x {prefill_k256, decode_k32} x 3 models x N=5 shuffled per rep (90 trials; combined with Block A duplicate_last for all 4 payloads)",
+    "C": "4 additional prompts (p02..p05) x {baseline, prefill_k256, decode_k32} x 3 models x N=1 shuffled (36 trials; combined with p01_planets for 5 prompts)",
+    "D": "Symmetric split (0.85/0.85/0.85) on Qwen3-8B x {baseline_c512, decode_k128_c512} x N=5 shuffled per rep (10 trials)"
+  },
+  "total_trials": 307
+}
