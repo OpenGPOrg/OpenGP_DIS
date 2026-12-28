@@ -1,4 +1,5 @@
 #include "distributed/tcp_communicator.h"
+#include "distributed/activation_codec.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -18,9 +19,6 @@ namespace distributed {
 
 namespace {
 
-constexpr uint32_t kFrameMagic   = 0x4150474FU; // "OGPA" little-endian
-constexpr uint8_t  kFrameVersion = 1;
-
 bool parse_host_port(const std::string & endpoint, std::string & host, int & port) {
     size_t colon = endpoint.rfind(':');
     if (colon == std::string::npos || colon == 0 || colon + 1 >= endpoint.size()) return false;
@@ -28,11 +26,6 @@ bool parse_host_port(const std::string & endpoint, std::string & host, int & por
     port = std::atoi(endpoint.substr(colon + 1).c_str());
     return port > 0 && port <= 65535;
 }
-
-void write_u32(uint8_t * dst, uint32_t v) { std::memcpy(dst, &v, 4); }
-void write_u64(uint8_t * dst, uint64_t v) { std::memcpy(dst, &v, 8); }
-uint32_t read_u32(const uint8_t * src) { uint32_t v; std::memcpy(&v, src, 4); return v; }
-uint64_t read_u64(const uint8_t * src) { uint64_t v; std::memcpy(&v, src, 8); return v; }
 
 } // namespace
 
@@ -282,27 +275,13 @@ std::shared_ptr<TcpPeerConnection> Ipv4TcpCommunicator::get_or_connect_peer(cons
     return conn;
 }
 
-bool Ipv4TcpCommunicator::send_packet(const std::string & peer_node_id, const WireActivationMsg & msg) {
+bool Ipv4TcpCommunicator::send_packet(const std::string & peer_node_id, const WireActivationMsg & msg,
+                                      size_t * ack_bytes) {
     const size_t max_bytes = static_cast<size_t>(cfg_.max_message_mb) * 1024ULL * 1024ULL;
-    if (msg.payload.size() > max_bytes) {
-        std::fprintf(stderr, "[-] Ipv4TcpCommunicator: payload %zu bytes exceeds max_message_mb=%d\n",
-                     msg.payload.size(), cfg_.max_message_mb);
-        return false;
-    }
-
-    uint8_t hdr[40];
-    write_u32(hdr + 0,  kFrameMagic);
-    hdr[4] = kFrameVersion;
-    hdr[5] = static_cast<uint8_t>(msg.msg_type);
-    hdr[6] = static_cast<uint8_t>(msg.dtype);
-    hdr[7] = msg.final_norm_applied ? 1 : 0;
-    write_u64(hdr + 8,  msg.session_id);
-    write_u32(hdr + 16, msg.step_id);
-    write_u32(hdr + 20, msg.n_tokens);
-    write_u32(hdr + 24, msg.d_model);
-    write_u32(hdr + 28, msg.next_layer);
-    write_u32(hdr + 32, static_cast<uint32_t>(msg.pos_ids.size()));
-    write_u32(hdr + 36, static_cast<uint32_t>(msg.payload.size()));
+    OutgoingFrame frame;
+    if (!frame.prepare(msg, max_bytes, msg.step_id == 0 && compress_to(peer_node_id))) return false;
+    const auto & body = frame.payload(msg);
+    const size_t body_bytes = msg.pos_ids.size() * sizeof(int32_t) + body.size();
 
     for (int retry = 0; retry < 2; ++retry) {
         auto conn = get_or_connect_peer(peer_node_id);
@@ -310,23 +289,23 @@ bool Ipv4TcpCommunicator::send_packet(const std::string & peer_node_id, const Wi
 
         struct iovec iov[3];
         int iovcnt = 0;
-        iov[iovcnt++] = { hdr, sizeof(hdr) };
+        iov[iovcnt++] = { frame.header.data(), frame.header.size() };
         if (!msg.pos_ids.empty()) {
             iov[iovcnt++] = {
                 const_cast<int32_t *>(msg.pos_ids.data()),
                 msg.pos_ids.size() * sizeof(int32_t)
             };
         }
-        if (!msg.payload.empty()) {
+        if (!body.empty()) {
             iov[iovcnt++] = {
-                const_cast<uint8_t *>(msg.payload.data()),
-                msg.payload.size()
+                const_cast<uint8_t *>(body.data()),
+                body.size()
             };
         }
 
         if (conn->send_iov(iov, iovcnt)) {
-            const uint64_t total_frame =
-                sizeof(hdr) + msg.pos_ids.size() * sizeof(int32_t) + msg.payload.size();
+            if (ack_bytes) *ack_bytes = body_bytes;
+            const uint64_t total_frame = frame.header.size() + body_bytes;
             tx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);
             tx_packets_.fetch_add(1, std::memory_order_relaxed);
             return true;
@@ -421,30 +400,15 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
         return false;
     }
 
-    if (read_u32(hdr + 0) != kFrameMagic || hdr[4] != kFrameVersion) {
-        recv_lk.unlock();
-        drop_peer_conn(expected_peer_id, conn);
-        return false;
-    }
-
-    out_msg.msg_type           = static_cast<WireMsgType>(hdr[5]);
-    out_msg.dtype              = static_cast<WireDtype>(hdr[6]);
-    out_msg.final_norm_applied = (hdr[7] & 1) != 0;
-    out_msg.session_id         = read_u64(hdr + 8);
-    out_msg.step_id            = read_u32(hdr + 16);
-    out_msg.n_tokens           = read_u32(hdr + 20);
-    out_msg.d_model            = read_u32(hdr + 24);
-    out_msg.next_layer         = read_u32(hdr + 28);
-    uint32_t n_pos             = read_u32(hdr + 32);
-    uint32_t payload_bytes     = read_u32(hdr + 36);
-
+    IncomingFrame frame;
     const size_t max_bytes = static_cast<size_t>(cfg_.max_message_mb) * 1024ULL * 1024ULL;
-    if (payload_bytes > max_bytes || n_pos > 1048576) {
+    if (!frame.parse(hdr, max_bytes, hdr[4] == 2 && decompress_from(expected_peer_id), out_msg)) {
         recv_lk.unlock();
         drop_peer_conn(expected_peer_id, conn);
         return false;
     }
-
+    const uint32_t n_pos = frame.positions;
+    const uint32_t payload_bytes = frame.payload_bytes;
     const int body_timeout = (cfg_.io_timeout_ms > 0) ? cfg_.io_timeout_ms : 120000;
     out_msg.pos_ids.resize(n_pos);
     if (n_pos > 0 &&
@@ -464,6 +428,12 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
     }
 
     conn->arm_quickack();
+    recv_lk.unlock();
+    if (!frame.restore(out_msg)) {
+        std::fprintf(stderr, "[-] TCP: invalid compressed activation\n");
+        drop_peer_conn(expected_peer_id, conn);
+        return false;
+    }
     const uint64_t total_frame =
         40ULL + static_cast<uint64_t>(n_pos) * sizeof(int32_t) + static_cast<uint64_t>(payload_bytes);
     rx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);

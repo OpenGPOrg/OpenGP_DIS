@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -84,14 +85,15 @@ WireActivationMsg encode_sampled_token(int32_t  token_id,
 bool decode_sampled_token(const WireActivationMsg & msg,
                           int32_t &                 out_token_id);
 
-// Pure buffer framing helpers shared across datagram/stream transports (OGPA v1)
+// Checkpoints always serialize to OGPA v1. Only negotiated network links accept v2.
 bool serialize_wire_msg(const WireActivationMsg & msg,
                         size_t                    max_payload_bytes,
                         std::vector<uint8_t> &    out_bytes);
 bool deserialize_wire_msg(const uint8_t *     data,
                           size_t              len,
                           size_t              max_payload_bytes,
-                          WireActivationMsg & out_msg);
+                          WireActivationMsg & out_msg,
+                          bool allow_compression = false);
 
 struct CommTrafficStats {
     uint64_t tx_bytes   = 0;
@@ -118,7 +120,12 @@ public:
                                const std::string & next_node_id,
                                const std::string & head_node_id) = 0;
 
-    virtual bool send_packet(const std::string & peer_node_id, const WireActivationMsg & msg) = 0;
+    // Negotiated independently for the two directions, refreshed on replacement.
+    void set_compression_peers(const std::string & sender, const std::string & receiver);
+
+    // ack_bytes excludes the fixed header and transport prefix, as required by AckTimeoutStrategy.
+    virtual bool send_packet(const std::string & peer_node_id, const WireActivationMsg & msg,
+                             size_t * ack_bytes = nullptr) = 0;
 
     virtual bool recv_packet(const std::string & expected_peer_id,
                              WireActivationMsg & out_msg,
@@ -144,6 +151,15 @@ public:
 
     virtual void reset_links() = 0;
     virtual void close_all() = 0;
+
+protected:
+    bool compress_to(const std::string & peer) const;
+    bool decompress_from(const std::string & peer) const;
+
+private:
+    mutable std::mutex codec_mu_;
+    std::string compressed_sender_;
+    std::string compressed_receiver_;
 };
 
 std::unique_ptr<ICommunicator> create_communicator(const CommunicatorConfig & cfg, std::string & err);

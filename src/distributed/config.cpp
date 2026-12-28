@@ -74,6 +74,7 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
     }
 
     if (const JsonValue * n = root.find("node")) {
+        out.node.activation_host_id = read_str(n, "activation_host_id", out.node.activation_host_id);
         out.node.models_dir            = read_str(n, "models_dir", out.node.models_dir);
         out.node.device                = read_str(n, "device", out.node.device);
         out.node.gpu_id                = read_int(n, "gpu_id", out.node.gpu_id);
@@ -86,6 +87,7 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
 
     if (const JsonValue * cm = root.find("communicator")) {
         out.communicator.transport          = read_str(cm, "transport", out.communicator.transport);
+        out.communicator.activation_compression = read_bool(cm, "activation_compression", out.communicator.activation_compression);
         out.communicator.activation_dtype   = read_str(cm, "activation_dtype", out.communicator.activation_dtype);
         out.communicator.final_hidden_dtype = read_str(cm, "final_hidden_dtype", out.communicator.final_hidden_dtype);
         out.communicator.listen_host        = read_str(cm, "listen_host", out.communicator.listen_host);
