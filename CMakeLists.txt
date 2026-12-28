@@ -102,6 +102,7 @@ set(OPENGP_DISTRIBUTED_SOURCES
     src/distributed/node_benchmark.cpp
     src/distributed/system_probe.cpp
     src/distributed/communicator.cpp
+    src/distributed/activation_codec.cpp
     src/distributed/tcp_connection.cpp
     src/distributed/tcp_communicator.cpp
     src/distributed/fault_detector.cpp
@@ -159,6 +160,21 @@ add_library(opengp_distributed_core STATIC ${OPENGP_DISTRIBUTED_SOURCES})
 
 target_link_libraries(opengp_distributed_core PUBLIC opengp_responder_core Threads::Threads)
 
+option(OPENGP_ACTIVATION_COMPRESSION "Enable lossless remote prefill when Zstd and zlib are installed" ON)
+if (OPENGP_ACTIVATION_COMPRESSION)
+    find_path(OPENGP_ZSTD_INCLUDE zstd.h)
+    find_library(OPENGP_ZSTD_LIBRARY NAMES zstd)
+    find_package(ZLIB QUIET)
+    if (OPENGP_ZSTD_INCLUDE AND OPENGP_ZSTD_LIBRARY AND ZLIB_FOUND)
+        target_compile_definitions(opengp_distributed_core PRIVATE OPENGP_HAS_ZSTD=1)
+        target_include_directories(opengp_distributed_core PRIVATE "${OPENGP_ZSTD_INCLUDE}")
+        target_link_libraries(opengp_distributed_core PRIVATE "${OPENGP_ZSTD_LIBRARY}" ZLIB::ZLIB)
+        message(STATUS "OpenGP: lossless activation compression available")
+    else()
+        message(WARNING "OpenGP: missing Zstd or zlib development files, using raw activations")
+    endif()
+endif()
+
 if (OPENGP_LIBP2P_ENABLED)
     add_dependencies(opengp_distributed_core opengp_libp2p_bridge)
     target_compile_definitions(opengp_distributed_core PUBLIC OPENGP_HAS_LIBP2P=1)
@@ -170,4 +186,12 @@ add_executable(opengp_executor src/distributed/main_executor.cpp)
 target_link_libraries(opengp_executor PRIVATE opengp_distributed_core)
 if (OPENGP_LIBP2P_ENABLED)
     set_target_properties(opengp_executor PROPERTIES BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+
+option(OPENGP_BUILD_TESTS "Build OpenGP transport tests" OFF)
+if (OPENGP_BUILD_TESTS)
+    enable_testing()
+    add_executable(activation_codec_test tests/activation_codec_test.cpp)
+    target_link_libraries(activation_codec_test PRIVATE opengp_distributed_core)
+    add_test(NAME activation_codec COMMAND activation_codec_test)
 endif()

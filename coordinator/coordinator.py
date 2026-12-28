@@ -22,6 +22,23 @@ logging.basicConfig(
 log = logging.getLogger("opengp.coordinator")
 
 
+def activation_links(stage: PlannedStage, capabilities: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
+    """Negotiate each forward edge independently, including after a replacement."""
+    local = capabilities.get(stage.node_id, {})
+    host = local.get("activation_host")
+    codec = local.get("activation_codec")
+
+    def compatible(peer_id: str) -> bool:
+        peer = capabilities.get(peer_id, {})
+        other = peer.get("activation_host")
+        return bool(host and other and host != other and codec and codec == peer.get("activation_codec"))
+
+    return {
+        "compressed_sender": stage.prev_node_id if not stage.is_head and compatible(stage.prev_node_id) else "",
+        "compressed_receiver": stage.next_node_id if not stage.is_tail and compatible(stage.next_node_id) else "",
+    }
+
+
 @dataclass
 class ConnectedNode:
     node_id: str
@@ -314,6 +331,9 @@ class CoordinatorServer:
                 raise RuntimeError(f"replacement PREPARE_TRANSPORT failed: {prep.get('error', '')}")
             repl_ep = str(prep.get("endpoint", "")).strip() or repl.endpoint
             repl.endpoint = repl_ep
+            capabilities = meta.setdefault("activation_capabilities", {})
+            capabilities.pop(failed_node_id, None)
+            capabilities[repl.node_id] = prep
 
             # Rewire ring topology around replacement node
             new_stage = PlannedStage(
@@ -351,6 +371,7 @@ class CoordinatorServer:
                     node,
                     {
                         "type": "UPDATE_NEIGHBORS",
+                        **activation_links(st, capabilities),
                         "session_id": session_id,
                         "prev_node_id": st.prev_node_id,
                         "next_node_id": st.next_node_id,
@@ -362,6 +383,7 @@ class CoordinatorServer:
 
             recover_payload: Dict[str, Any] = {
                 "type": "RECOVER_STAGE",
+                **activation_links(new_stage, capabilities),
                 "session_id": session_id,
                 "model_id": meta["model_id"],
                 "layer_start": new_stage.layer_start,
@@ -775,6 +797,8 @@ class CoordinatorServer:
             await self._send_json(head.ws, {"type": "PIPELINE_ERROR", "error": f"PREPARE_TRANSPORT error: {exc}"})
             return
 
+        capabilities = {st.node_id: resp for st, resp in zip(stages, prep_resps)}
+        self._session_meta[session_id]["activation_capabilities"] = capabilities
         for st, resp in zip(stages, prep_resps):
             if not resp.get("ok", False):
                 err = resp.get("error", "transport setup failed")
@@ -821,6 +845,7 @@ class CoordinatorServer:
             node = self._nodes[st.node_id]
             payload = {
                 "type": "ASSIGN_STAGE",
+                **activation_links(st, capabilities),
                 "session_id": session_id,
                 "model_id": model_id,
                 "layer_start": st.layer_start,

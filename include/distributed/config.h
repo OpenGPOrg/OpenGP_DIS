@@ -14,6 +14,7 @@ struct CoordinatorConfig {
 };
 
 struct NodeConfig {
+    std::string activation_host_id; // Optional shared physical host label for containers
     std::string models_dir            = "./models";
     std::string device                = "auto";  // auto | gpu | cpu
     int         gpu_id                = -1;
@@ -37,6 +38,7 @@ struct Libp2pConfig {
 
 struct CommunicatorConfig {
     std::string  transport          = "ipv4_tcp"; // ipv4_tcp | libp2p
+    bool         activation_compression = true; // negotiated lossless network prefill
     std::string  activation_dtype   = "fp16";     // fp16 | fp32
     std::string  final_hidden_dtype = "fp16";     // fp16 | fp32
     std::string  listen_host        = "0.0.0.0";

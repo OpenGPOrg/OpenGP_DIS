@@ -1,5 +1,7 @@
 #include "distributed/executor.h"
+#include "distributed/activation_codec.h"
 #include "server/http_server.h"
+#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
@@ -18,6 +20,13 @@ namespace distributed {
 
 namespace {
 using opengp::server::JsonValue;
+
+void log_compression(const WireActivationMsg & msg, size_t wire_bytes) {
+    const size_t bytes = wire_bytes - msg.pos_ids.size() * sizeof(int32_t);
+    if (bytes < msg.payload.size()) {
+        std::cout << "[Activation] Prefill payload " << msg.payload.size() << " -> " << bytes << " bytes\n";
+    }
+}
 
 std::string format_bytes(uint64_t bytes) {
     std::ostringstream oss;
@@ -431,6 +440,7 @@ JsonValue DistributedExecutor::build_session_config_json() const {
 
     JsonValue cm = JsonValue::object();
     cm.set("transport", JsonValue::from_string(cfg_.communicator.transport));
+    cm.set("activation_compression", JsonValue::from_bool(cfg_.communicator.activation_compression));
     cm.set("activation_dtype", JsonValue::from_string(cfg_.communicator.activation_dtype));
     cm.set("final_hidden_dtype", JsonValue::from_string(cfg_.communicator.final_hidden_dtype));
     cm.set("connect_timeout_ms", JsonValue::from_int(cfg_.communicator.connect_timeout_ms));
@@ -482,6 +492,7 @@ void DistributedExecutor::handle_prepare_transport(const JsonValue & msg) {
 
     // Start from local machine bind settings, then apply Master's session communicator, fault-detection & checkpoint config
     session_comm_cfg_ = cfg_.communicator;
+    session_comm_cfg_.activation_compression = false; // old heads do not advertise codec policy
     session_fd_cfg_   = cfg_.fault_detection;
     session_pc_cfg_   = cfg_.passive_checkpoint;
     if (const JsonValue * sc = msg.find("session_config")) {
@@ -506,6 +517,8 @@ void DistributedExecutor::handle_prepare_transport(const JsonValue & msg) {
         }
         if (const JsonValue * cm = sc->find("communicator")) {
             session_comm_cfg_.transport          = jstr(*cm, "transport", session_comm_cfg_.transport);
+            session_comm_cfg_.activation_compression = cfg_.communicator.activation_compression &&
+                jbool(*cm, "activation_compression", false) && activation_codec_available();
             session_comm_cfg_.activation_dtype   = jstr(*cm, "activation_dtype", session_comm_cfg_.activation_dtype);
             session_comm_cfg_.final_hidden_dtype = jstr(*cm, "final_hidden_dtype", session_comm_cfg_.final_hidden_dtype);
             session_comm_cfg_.connect_timeout_ms = jint(*cm, "connect_timeout_ms", session_comm_cfg_.connect_timeout_ms);
@@ -582,7 +595,28 @@ void DistributedExecutor::handle_prepare_transport(const JsonValue & msg) {
 
     resp.set("ok", JsonValue::from_bool(true));
     resp.set("endpoint", JsonValue::from_string(ep));
+    char hostname[256] = {};
+    std::string host = cfg_.node.activation_host_id;
+    if (host.empty() && gethostname(hostname, sizeof(hostname) - 1) == 0) host = hostname;
+    if (session_comm_cfg_.activation_compression && !host.empty()) {
+        // A session-scoped equality tag lets the coordinator skip co-located processes.
+        const auto tag = hash_session_id(jstr(msg, "session_id") + "/" + host);
+        resp.set("activation_host", JsonValue::from_string(std::to_string(tag)));
+        resp.set("activation_codec", JsonValue::from_string(kActivationCodec));
+    }
     ws_.send_text(resp.dump());
+}
+
+void DistributedExecutor::configure_activation_links(const JsonValue & msg) {
+    std::string sender, receiver;
+    if (session_comm_cfg_.activation_compression && activation_codec_available()) {
+        sender = jstr(msg, "compressed_sender");
+        receiver = jstr(msg, "compressed_receiver");
+    }
+    comm_->set_compression_peers(sender, receiver);
+    if (!receiver.empty()) {
+        std::cout << "[Executor] Remote prefill to " << receiver << " uses " << kActivationCodec << "\n";
+    }
 }
 
 void DistributedExecutor::handle_assign_stage(const JsonValue & msg) {
@@ -639,6 +673,7 @@ void DistributedExecutor::handle_assign_stage(const JsonValue & msg) {
         }
     }
     comm_->update_peer_directory(peer_dir);
+    configure_activation_links(msg);
 
     // Prepare P2P links during the ASSIGN_STAGE -> STAGE_READY window
     if (!comm_->prepare_links(st.prev_node_id, st.next_node_id, st.is_tail ? st.head_node_id : "")) {
@@ -955,6 +990,7 @@ void DistributedExecutor::handle_recover_stage(const JsonValue & msg) {
         }
     }
     comm_->update_peer_directory(peer_dir);
+    configure_activation_links(msg);
     if (!comm_->prepare_links(st.prev_node_id, st.next_node_id, st.is_tail ? st.head_node_id : "")) {
         resp.set("ok", JsonValue::from_bool(false));
         resp.set("error", JsonValue::from_string("Replacement prepare_links failed"));
@@ -1150,6 +1186,7 @@ void DistributedExecutor::handle_update_neighbors(const JsonValue & msg) {
             }
         }
         comm_->update_peer_directory(peer_dir);
+        configure_activation_links(msg);
         comm_->prepare_links(stage_.prev_node_id, stage_.next_node_id, stage_.is_tail ? stage_.head_node_id : "");
     }
     JsonValue resp = JsonValue::object();
@@ -1445,7 +1482,8 @@ void DistributedExecutor::worker_data_loop() {
         } else {
             WireActivationMsg out_msg = encode_activation_packet(
                 pkt_out, in_msg.session_id, in_msg.step_id, inter_dtype);
-            if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
+            size_t wire_bytes = 0;
+            if (!comm_->send_packet(stage_.next_node_id, out_msg, &wire_bytes)) {
                 std::fprintf(stderr, "[-] Worker: failed to send activation to '%s'\n",
                              stage_.next_node_id.c_str());
                 if (fault_detector_.uses_ack()) {
@@ -1459,9 +1497,9 @@ void DistributedExecutor::worker_data_loop() {
                 }
                 continue;
             }
+            if (out_msg.step_id == 0) log_compression(out_msg, wire_bytes);
             checkpoint_buf_.record_step(out_msg);
             if (fault_detector_.uses_ack()) {
-                const size_t wire_bytes = out_msg.payload.size() + out_msg.pos_ids.size() * sizeof(int32_t);
                 fault_detector_.register_outgoing_packet_with_id(
                     stage_.next_node_id, in_msg.step_id, in_msg.step_id, wire_bytes);
                 if (!wait_for_ack_from(stage_.next_node_id, in_msg.step_id)) {
@@ -1568,7 +1606,8 @@ bool DistributedExecutor::execute_distributed_step(const std::vector<float> &   
     WireActivationMsg out_msg = encode_activation_packet(pkt_after_head, sess_hash, step_id, inter_dtype);
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto t_tx0 = (attempt == 0) ? t_enc0 : clk::now();
-        if (!comm_->send_packet(stage_.next_node_id, out_msg)) {
+        size_t wire_bytes = 0;
+        if (!comm_->send_packet(stage_.next_node_id, out_msg, &wire_bytes)) {
             std::fprintf(stderr, "[-] Head: send_packet to '%s' failed\n", stage_.next_node_id.c_str());
             if (fault_detector_.uses_ack()) {
                 FaultEvent ev;
@@ -1586,6 +1625,7 @@ bool DistributedExecutor::execute_distributed_step(const std::vector<float> &   
         }
         auto t_tx1 = clk::now();
         if (timing) timing->encode_send_ms = ms_since(t_tx0, t_tx1);
+        if (step_id == 0) log_compression(out_msg, wire_bytes);
 
         if (attempt == 0) {
             checkpoint_buf_.record_step(out_msg);
@@ -1596,7 +1636,6 @@ bool DistributedExecutor::execute_distributed_step(const std::vector<float> &   
         bool ack_ok    = true;
         auto t_ack0    = clk::now();
         if (fault_detector_.uses_ack()) {
-            const size_t wire_bytes = out_msg.payload.size() + out_msg.pos_ids.size() * sizeof(int32_t);
             fault_detector_.register_outgoing_packet_with_id(
                 stage_.next_node_id, step_id, step_id, wire_bytes);
             WireActivationMsg piggyback;

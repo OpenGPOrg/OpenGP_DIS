@@ -10,6 +10,10 @@
 
 ---
 
+## Distributed activation compression
+
+TCP and libp2p support [lossless cross-host prefill compression](docs/ACTIVATION_COMPRESSION.md) with automatic raw fallback.
+
 ## Supported Architectures
 
 OpenGP reads `general.architecture` and `<arch>.*` hyperparameters directly from GGUF headers (text-only GGUF models):

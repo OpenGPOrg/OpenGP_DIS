@@ -26,7 +26,8 @@ public:
     bool prepare_links(const std::string & prev_node_id,
                        const std::string & next_node_id,
                        const std::string & head_node_id) override;
-    bool send_packet(const std::string & peer_node_id, const WireActivationMsg & msg) override;
+    bool send_packet(const std::string & peer_node_id, const WireActivationMsg & msg,
+                     size_t * ack_bytes = nullptr) override;
     bool recv_packet(const std::string & expected_peer_id,
                      WireActivationMsg & out_msg,
                      int                 timeout_ms) override;

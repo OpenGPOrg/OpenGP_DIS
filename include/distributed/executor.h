@@ -98,6 +98,7 @@ private:
                                 std::string &             out_error);
     void handle_inspect_model(const server::JsonValue & msg);
     void handle_prepare_transport(const server::JsonValue & msg);
+    void configure_activation_links(const server::JsonValue & msg);
     void handle_assign_stage(const server::JsonValue & msg);
     void handle_reset_session(const server::JsonValue & msg);
     void handle_unload_stage(const server::JsonValue & msg);
