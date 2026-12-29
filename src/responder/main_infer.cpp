@@ -1,6 +1,7 @@
 #include "perception/perception_pipeline.h"
 #include "reasoner/reasoner_engine.h"
 #include "responder/responder_engine.h"
+#include "server/think_parser.h"
 
 #include <chrono>
 #include <cstdio>
@@ -8,6 +9,7 @@
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using opengp::perception::PerceptionOutput;
@@ -94,6 +96,13 @@ bool run_generation_turn(PerceptionPipeline &       perception,
     size_t generated_tokens = 0;
     const char * stop_reason = "max_tokens";
 
+    const bool parse_think =
+        opengp::perception::PromptTemplate::supports_thinking(perception.get_config()) && enable_thinking;
+    const bool starts_in_think =
+        opengp::perception::PromptTemplate::prefills_think_tag(perception.get_config(), enable_thinking);
+    opengp::server::CliThinkRenderer think_renderer(
+        std::cout, parse_think, starts_in_think, ::isatty(STDOUT_FILENO) != 0);
+
     // 3. Phase 3: Autoregressive Decode & Live Streaming Output
     for (size_t step = 0; max_tokens == 0 || step < max_tokens; ++step) {
         int32_t next_id = responding.sample_next(h_last, recent_tokens);
@@ -107,7 +116,7 @@ bool run_generation_turn(PerceptionPipeline &       perception,
         }
 
         std::string piece = responding.decode_token(next_id);
-        std::cout << piece << std::flush;
+        think_renderer.push(piece);
 
         recent_tokens.push_back(next_id);
         generated_tokens++;
@@ -135,9 +144,8 @@ bool run_generation_turn(PerceptionPipeline &       perception,
     }
 
     std::string tail = responding.flush();
-    if (!tail.empty()) {
-        std::cout << tail;
-    }
+    think_renderer.push(tail);
+    think_renderer.finish();
     std::cout << std::endl;
 
     auto t_decode_end = std::chrono::high_resolution_clock::now();

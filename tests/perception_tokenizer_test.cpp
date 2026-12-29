@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -430,6 +431,47 @@ static void test_think_parser() {
                                   "", "<think>raw</think>ok");
 }
 
+static void test_cli_think_renderer() {
+    // 1. Qwen3.5 prefilled <think>\n: streams [Start thinking] ... [End thinking] + answer (no raw </think>)
+    {
+        std::ostringstream oss;
+        CliThinkRenderer r(oss, /*enabled=*/true, /*starts_in_think=*/true, /*use_ansi=*/false);
+        const std::string out = "Checking spelling.\n</think>\n\nNo mistakes.";
+        for (size_t i = 0; i < out.size(); ++i) r.push(out.substr(i, 1));
+        r.finish();
+        CHECK(oss.str() == "[Start thinking]\n\nChecking spelling.\n[End thinking]\n\nNo mistakes.");
+    }
+
+    // 2. Qwen3 explicit <think>\n...\n</think>\n\nAnswer
+    {
+        std::ostringstream oss;
+        CliThinkRenderer r(oss, /*enabled=*/true, /*starts_in_think=*/false, /*use_ansi=*/false);
+        r.push("<think>\n");
+        r.push("Step 1");
+        r.push("</think>\n\nFinal.");
+        r.finish();
+        CHECK(oss.str() == "[Start thinking]\n\nStep 1\n[End thinking]\n\nFinal.");
+    }
+
+    // 3. Unclosed reasoning (e.g. max_tokens reached during thinking) closes cleanly
+    {
+        std::ostringstream oss;
+        CliThinkRenderer r(oss, /*enabled=*/true, /*starts_in_think=*/true, /*use_ansi=*/false);
+        r.push("Still thinking");
+        r.finish();
+        CHECK(oss.str() == "[Start thinking]\n\nStill thinking\n[End thinking]");
+    }
+
+    // 4. Disabled (--no-think / non-thinking model) prints raw text untouched
+    {
+        std::ostringstream oss;
+        CliThinkRenderer r(oss, /*enabled=*/false, /*starts_in_think=*/false, /*use_ansi=*/false);
+        r.push("Plain answer.");
+        r.finish();
+        CHECK(oss.str() == "Plain answer.");
+    }
+}
+
 int main() {
     test_dynamic_regex_qwen_issue4();
     test_dynamic_regex_unicode_and_llama3();
@@ -437,6 +479,7 @@ int main() {
     test_bpe_special_tokens_and_roundtrip();
     test_prompt_template_thinking_variants();
     test_think_parser();
+    test_cli_think_renderer();
     std::cout << "All perception tokenizer, template, and ThinkParser tests passed!\n";
     return 0;
 }

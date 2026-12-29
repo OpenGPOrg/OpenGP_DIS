@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <ostream>
 #include <string>
 
 namespace opengp {
@@ -145,6 +146,95 @@ private:
 
     State       state_ = State::PASSTHROUGH;
     std::string buf_;
+};
+
+// Streaming CLI renderer matching llama-cli's [Start thinking] / [End thinking] UX.
+class CliThinkRenderer {
+public:
+    CliThinkRenderer(std::ostream & os,
+                     bool           enabled,
+                     bool           starts_in_think,
+                     bool           use_ansi = false)
+        : os_(os), parser_(enabled, starts_in_think), use_ansi_(use_ansi) {}
+
+    ~CliThinkRenderer() {
+        if (in_reasoning_ && use_ansi_) {
+            os_ << "\033[0m" << std::flush;
+        }
+    }
+
+    void push(const std::string & piece) {
+        if (piece.empty()) return;
+        std::string r_delta, c_delta;
+        parser_.feed(piece, r_delta, c_delta);
+        emit(r_delta, c_delta);
+    }
+
+    void finish() {
+        std::string r_tail, c_tail;
+        parser_.flush(r_tail, c_tail);
+        emit(r_tail, c_tail);
+        if (in_reasoning_) {
+            if (!trailing_newline_) {
+                os_ << "\n";
+            }
+            os_ << "[End thinking]";
+            if (use_ansi_) {
+                os_ << "\033[0m";
+            }
+            os_ << std::flush;
+            in_reasoning_ = false;
+            trailing_newline_ = false;
+        }
+    }
+
+private:
+    void emit(const std::string & r_delta, const std::string & c_delta) {
+        if (!r_delta.empty()) {
+            size_t start = 0;
+            if (!emitted_reasoning_text_) {
+                while (start < r_delta.size() && (r_delta[start] == '\n' || r_delta[start] == '\r')) {
+                    ++start;
+                }
+            }
+            if (start < r_delta.size()) {
+                if (!in_reasoning_) {
+                    in_reasoning_ = true;
+                    if (use_ansi_) {
+                        os_ << "\033[2m";
+                    }
+                    os_ << "[Start thinking]\n\n";
+                    trailing_newline_ = true;
+                }
+                emitted_reasoning_text_ = true;
+                os_.write(r_delta.data() + start, static_cast<std::streamsize>(r_delta.size() - start));
+                os_.flush();
+                trailing_newline_ = (r_delta.back() == '\n');
+            }
+        }
+        if (!c_delta.empty()) {
+            if (in_reasoning_) {
+                if (!trailing_newline_) {
+                    os_ << "\n";
+                }
+                os_ << "[End thinking]\n\n";
+                if (use_ansi_) {
+                    os_ << "\033[0m";
+                }
+                in_reasoning_ = false;
+                trailing_newline_ = true;
+            }
+            os_ << c_delta << std::flush;
+            trailing_newline_ = (c_delta.back() == '\n');
+        }
+    }
+
+    std::ostream & os_;
+    ThinkParser    parser_;
+    bool           use_ansi_               = false;
+    bool           in_reasoning_           = false;
+    bool           emitted_reasoning_text_ = false;
+    bool           trailing_newline_       = true;
 };
 
 } // namespace server

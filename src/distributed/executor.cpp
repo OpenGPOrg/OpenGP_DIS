@@ -1922,6 +1922,13 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
     const char *            stop_reason      = "max_tokens";
     DecodeTimingAccumulator timing_acc;
 
+    const bool parse_think =
+        perception::PromptTemplate::supports_thinking(perception_.get_config()) && popts.enable_thinking;
+    const bool starts_in_think =
+        perception::PromptTemplate::prefills_think_tag(perception_.get_config(), popts.enable_thinking);
+    server::CliThinkRenderer think_renderer(
+        std::cout, parse_think, starts_in_think, ::isatty(STDOUT_FILENO) != 0);
+
     auto t_tg_start = std::chrono::high_resolution_clock::now();
     for (size_t step = 0; popts.max_tokens == 0 || step < popts.max_tokens; ++step) {
         auto ts0 = std::chrono::high_resolution_clock::now();
@@ -1938,9 +1945,7 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
         }
 
         std::string piece = responding_.decode_token(next_id);
-        if (!piece.empty()) {
-            std::cout << piece << std::flush;
-        }
+        think_renderer.push(piece);
         recent_tokens.push_back(next_id);
         ++generated_tokens;
 
@@ -1968,7 +1973,8 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
     }
 
     std::string rem = responding_.flush();
-    if (!rem.empty()) std::cout << rem;
+    think_renderer.push(rem);
+    think_renderer.finish();
     std::cout << "\n-----------------------------------------------------------------\n";
 
     auto t_tg_end = std::chrono::high_resolution_clock::now();
