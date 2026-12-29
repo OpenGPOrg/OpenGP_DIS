@@ -84,8 +84,7 @@ bool PerceptionPipeline::process_formatted(const std::string & formatted_text,
         output.chunks    = { formatted_text };
         output.token_ids = bpe_engine_.tokenize_escaped_bpe(formatted_text, config_.add_space_prefix);
     } else {
-        output.chunks    = regex_chunker_.split(formatted_text);
-        output.token_ids = bpe_engine_.tokenize_chunks(output.chunks);
+        output.token_ids = bpe_engine_.tokenize_bpe(formatted_text, regex_chunker_, &output.chunks);
     }
 
     // If model requires BOS (e.g. Gemma 4 or raw completion / SPM) and it's not present at pos 0, inject it

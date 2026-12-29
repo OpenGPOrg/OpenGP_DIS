@@ -308,28 +308,7 @@ void DynamicRegex::split_plain(const std::string & text, std::vector<std::string
 
 std::vector<std::string> DynamicRegex::split(const std::string & text) const {
     std::vector<std::string> chunks;
-    if (text.empty()) return chunks;
-
-    size_t pos = 0;
-    while (pos < text.size()) {
-        // Detect special tag delimiter '<|'
-        if (text.compare(pos, 2, "<|") == 0) {
-            size_t tag_end = text.find("|>", pos + 2);
-            if (tag_end != std::string::npos) {
-                size_t tag_len = (tag_end + 2) - pos;
-                chunks.push_back(text.substr(pos, tag_len));
-                pos = tag_end + 2;
-                continue;
-            }
-        }
-
-        size_t next_tag = text.find("<|", pos);
-        size_t seg_len = (next_tag == std::string::npos) ? (text.size() - pos) : (next_tag - pos);
-        split_plain(text.substr(pos, seg_len), chunks);
-
-        pos += seg_len;
-    }
-
+    split_plain(text, chunks);
     return chunks;
 }
 
