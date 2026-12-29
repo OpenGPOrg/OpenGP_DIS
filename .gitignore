@@ -33,3 +33,6 @@ config/model_requests.json
 
 #pycache 
 __pycache__/
+
+# Internal engineering notes & experiment docs
+.internal/

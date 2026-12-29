@@ -1,4 +1,5 @@
 #include "distributed/communicator.h"
+#include "distributed/activation_codec.h"
 #include "distributed/tcp_communicator.h"
 #ifdef OPENGP_HAS_LIBP2P
 #include "distributed/libp2p_communicator.h"
@@ -138,75 +139,101 @@ bool decode_final_hidden(const WireActivationMsg & msg,
     return true;
 }
 
-bool serialize_wire_msg(const WireActivationMsg & msg,
-                        size_t                    max_payload_bytes,
-                        std::vector<uint8_t> &    out_bytes) {
-    if (msg.payload.size() > max_payload_bytes || msg.pos_ids.size() > 1048576) {
+WireActivationMsg encode_ack(uint64_t session_id,
+                             uint32_t step_id,
+                             uint32_t next_layer,
+                             uint32_t packet_id) {
+    WireActivationMsg msg;
+    msg.msg_type           = WireMsgType::ACT_ACK;
+    msg.dtype              = WireDtype::FP32;
+    msg.final_norm_applied = false;
+    msg.session_id         = session_id;
+    msg.step_id            = step_id;
+    msg.n_tokens           = 0;
+    msg.d_model            = 0;
+    msg.next_layer         = next_layer;
+    msg.payload.resize(4);
+    msg.payload[0] = static_cast<uint8_t>(packet_id & 0xFFu);
+    msg.payload[1] = static_cast<uint8_t>((packet_id >> 8) & 0xFFu);
+    msg.payload[2] = static_cast<uint8_t>((packet_id >> 16) & 0xFFu);
+    msg.payload[3] = static_cast<uint8_t>((packet_id >> 24) & 0xFFu);
+    return msg;
+}
+
+bool decode_ack(const WireActivationMsg & msg,
+                uint32_t &                out_packet_id) {
+    if (msg.msg_type != WireMsgType::ACT_ACK || msg.payload.size() != 4) {
         return false;
     }
-    const size_t pos_bytes = msg.pos_ids.size() * sizeof(int32_t);
-    out_bytes.resize(40 + pos_bytes + msg.payload.size());
-    uint8_t * h = out_bytes.data();
-
-    const uint32_t magic      = 0x4150474FU;
-    const uint32_t n_pos      = static_cast<uint32_t>(msg.pos_ids.size());
-    const uint32_t pay_bytes  = static_cast<uint32_t>(msg.payload.size());
-    std::memcpy(h + 0, &magic, 4);
-    h[4] = 1;
-    h[5] = static_cast<uint8_t>(msg.msg_type);
-    h[6] = static_cast<uint8_t>(msg.dtype);
-    h[7] = msg.final_norm_applied ? 1 : 0;
-    std::memcpy(h + 8,  &msg.session_id, 8);
-    std::memcpy(h + 16, &msg.step_id,    4);
-    std::memcpy(h + 20, &msg.n_tokens,   4);
-    std::memcpy(h + 24, &msg.d_model,    4);
-    std::memcpy(h + 28, &msg.next_layer, 4);
-    std::memcpy(h + 32, &n_pos,          4);
-    std::memcpy(h + 36, &pay_bytes,      4);
-
-    if (pos_bytes > 0) {
-        std::memcpy(h + 40, msg.pos_ids.data(), pos_bytes);
-    }
-    if (pay_bytes > 0) {
-        std::memcpy(h + 40 + pos_bytes, msg.payload.data(), pay_bytes);
-    }
+    out_packet_id = static_cast<uint32_t>(msg.payload[0])
+                  | (static_cast<uint32_t>(msg.payload[1]) << 8)
+                  | (static_cast<uint32_t>(msg.payload[2]) << 16)
+                  | (static_cast<uint32_t>(msg.payload[3]) << 24);
     return true;
 }
 
-bool deserialize_wire_msg(const uint8_t *     data,
-                          size_t              len,
-                          size_t              max_payload_bytes,
-                          WireActivationMsg & out_msg) {
-    if (!data || len < 40) return false;
-    uint32_t magic = 0;
-    std::memcpy(&magic, data + 0, 4);
-    if (magic != 0x4150474FU || data[4] != 1) return false;
+WireActivationMsg encode_sampled_token(int32_t  token_id,
+                                       uint64_t session_id,
+                                       uint32_t step_id,
+                                       uint32_t next_layer) {
+    WireActivationMsg msg;
+    msg.msg_type           = WireMsgType::ACT_SAMPLED_TOKEN;
+    msg.dtype              = WireDtype::FP32;
+    msg.final_norm_applied = true;
+    msg.session_id         = session_id;
+    msg.step_id            = step_id;
+    msg.n_tokens           = 1;
+    msg.d_model            = 0;
+    msg.next_layer         = next_layer;
+    msg.payload.resize(sizeof(int32_t));
+    std::memcpy(msg.payload.data(), &token_id, sizeof(int32_t));
+    return msg;
+}
 
-    out_msg.msg_type           = static_cast<WireMsgType>(data[5]);
-    out_msg.dtype              = static_cast<WireDtype>(data[6]);
-    out_msg.final_norm_applied = (data[7] & 1) != 0;
-    std::memcpy(&out_msg.session_id, data + 8,  8);
-    std::memcpy(&out_msg.step_id,    data + 16, 4);
-    std::memcpy(&out_msg.n_tokens,   data + 20, 4);
-    std::memcpy(&out_msg.d_model,    data + 24, 4);
-    std::memcpy(&out_msg.next_layer, data + 28, 4);
-    uint32_t n_pos = 0, pay_bytes = 0;
-    std::memcpy(&n_pos,     data + 32, 4);
-    std::memcpy(&pay_bytes, data + 36, 4);
-
-    if (n_pos > 1048576 || pay_bytes > max_payload_bytes) return false;
-    const size_t expected = 40 + static_cast<size_t>(n_pos) * sizeof(int32_t) + pay_bytes;
-    if (len != expected) return false;
-
-    out_msg.pos_ids.resize(n_pos);
-    if (n_pos > 0) {
-        std::memcpy(out_msg.pos_ids.data(), data + 40, n_pos * sizeof(int32_t));
+bool decode_sampled_token(const WireActivationMsg & msg,
+                          int32_t &                 out_token_id) {
+    if (msg.msg_type != WireMsgType::ACT_SAMPLED_TOKEN || msg.payload.size() != sizeof(int32_t)) {
+        return false;
     }
-    out_msg.payload.resize(pay_bytes);
-    if (pay_bytes > 0) {
-        std::memcpy(out_msg.payload.data(), data + 40 + n_pos * sizeof(int32_t), pay_bytes);
-    }
+    std::memcpy(&out_token_id, msg.payload.data(), sizeof(int32_t));
     return true;
+}
+
+bool serialize_wire_msg(const WireActivationMsg & msg,
+                        size_t                    max_payload_bytes,
+                        std::vector<uint8_t> &    out_bytes) {
+    OutgoingFrame frame;
+    if (!frame.prepare(msg, max_payload_bytes, false)) return false;
+    frame.flatten(msg, out_bytes);
+    return true;
+}
+
+bool deserialize_wire_msg(const uint8_t * data, size_t len, size_t max_payload_bytes,
+                          WireActivationMsg & out_msg, bool allow_compression) {
+    IncomingFrame frame;
+    if (!data || len < 40 || !frame.parse(data, max_payload_bytes, allow_compression, out_msg)) return false;
+    const size_t pos_bytes = frame.positions * sizeof(int32_t);
+    if (len < 40 + pos_bytes || len - 40 - pos_bytes != frame.payload_bytes) return false;
+    out_msg.pos_ids.resize(frame.positions);
+    if (pos_bytes) std::memcpy(out_msg.pos_ids.data(), data + 40, pos_bytes);
+    out_msg.payload.assign(data + 40 + pos_bytes, data + len);
+    return frame.restore(out_msg);
+}
+
+void ICommunicator::set_compression_peers(const std::string & sender, const std::string & receiver) {
+    std::lock_guard<std::mutex> lock(codec_mu_);
+    compressed_sender_ = sender;
+    compressed_receiver_ = receiver;
+}
+
+bool ICommunicator::compress_to(const std::string & peer) const {
+    std::lock_guard<std::mutex> lock(codec_mu_);
+    return !peer.empty() && peer == compressed_receiver_;
+}
+
+bool ICommunicator::decompress_from(const std::string & peer) const {
+    std::lock_guard<std::mutex> lock(codec_mu_);
+    return !peer.empty() && peer == compressed_sender_;
 }
 
 std::unique_ptr<ICommunicator> create_communicator(const CommunicatorConfig & cfg, std::string & err) {

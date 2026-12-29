@@ -11,15 +11,18 @@ namespace opengp {
 namespace distributed {
 
 struct HardwareProfile {
-    std::string backend_kind     = "CPU"; // "CUDA", "METAL", "VULKAN", "CPU"
-    std::string device_name      = "CPU";
-    bool        is_gpu           = false;
-    bool        is_igpu          = false;
-    uint64_t    free_vram_bytes  = 0;
-    uint64_t    total_vram_bytes = 0;
-    uint64_t    free_ram_bytes   = 0;
-    uint64_t    total_ram_bytes  = 0;
-    int32_t     cpu_threads      = 1;
+    std::string backend_kind            = "CPU"; // "CUDA", "METAL", "VULKAN", "CPU"
+    std::string device_name             = "CPU";
+    bool        is_gpu                  = false;
+    bool        is_igpu                 = false;
+    uint64_t    free_vram_bytes         = 0;
+    uint64_t    total_vram_bytes        = 0;
+    uint64_t    free_ram_bytes          = 0;
+    uint64_t    total_ram_bytes         = 0;
+    int32_t     cpu_threads             = 1;
+    double      measured_bw_gbps        = 0.0; // Empirical Q4_K decode bandwidth (GB/s), 0 if unavailable
+    double      measured_prefill_gflops = 0.0; // Empirical Q4_K prefill throughput (GFLOP/s), 0 if unavailable
+    double      benchmark_elapsed_ms    = 0.0; // Startup calibration wall time (ms)
 };
 
 struct ModelInspection {

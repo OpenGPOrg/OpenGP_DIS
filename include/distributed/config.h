@@ -14,6 +14,7 @@ struct CoordinatorConfig {
 };
 
 struct NodeConfig {
+    std::string activation_host_id; // Optional shared physical host label for containers
     std::string models_dir            = "./models";
     std::string device                = "auto";  // auto | gpu | cpu
     int         gpu_id                = -1;
@@ -37,8 +38,9 @@ struct Libp2pConfig {
 
 struct CommunicatorConfig {
     std::string  transport          = "ipv4_tcp"; // ipv4_tcp | libp2p
+    bool         activation_compression = true; // negotiated lossless network prefill
     std::string  activation_dtype   = "fp16";     // fp16 | fp32
-    std::string  final_hidden_dtype = "fp32";     // fp32 | fp16
+    std::string  final_hidden_dtype = "fp16";     // fp16 | fp32
     std::string  listen_host        = "0.0.0.0";
     int          listen_port        = 9001;
     std::string  advertise_host     = "127.0.0.1";
@@ -49,10 +51,34 @@ struct CommunicatorConfig {
     Libp2pConfig libp2p;
 };
 
+struct FaultDetectionConfig {
+    std::string mode                             = "composite"; // ack_timeout | coordinator | composite
+    int         ack_timeout_ms                   = 5000;
+    int         coordinator_timeout_ms           = 5000;
+    int         inference_heartbeat_ms           = 1000;
+    int         poll_interval_ms                 = 200;
+    bool        peer_ping_enabled                = true;  // Activity-gated /ipfs/ping/1.0.0 ring health on libp2p
+    int         peer_ping_interval_ms            = 1000;
+    int         peer_ping_timeout_ms             = 5000;
+    int         active_coordinator_keepalive_sec = 30;    // Slow fallback keepalive when peer ping is active
+};
+
+struct PassiveCheckpointConfig {
+    bool        enabled           = false;
+    std::string daemon_url        = "http://127.0.0.1:7070";
+    int         checkpoint_tokens = 32;
+    int         rs_k              = 2;
+    int         rs_m              = 1;
+    int         http_timeout_ms   = 30000;
+    int         recovery_wait_ms  = 60000;
+};
+
 struct ExecutorConfig {
-    CoordinatorConfig  coordinator;
-    NodeConfig         node;
-    CommunicatorConfig communicator;
+    CoordinatorConfig       coordinator;
+    NodeConfig              node;
+    CommunicatorConfig      communicator;
+    FaultDetectionConfig    fault_detection;
+    PassiveCheckpointConfig passive_checkpoint;
 
     static bool load_from_file(const std::string & path, ExecutorConfig & out, std::string & err);
 };

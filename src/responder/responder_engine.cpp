@@ -26,6 +26,34 @@ bool RespondingEngine::initialize(const std::string &                    gguf_fi
     return true;
 }
 
+bool RespondingEngine::initialize_lm_head_only(const std::string &       gguf_filepath,
+                                               const RespondingOptions & options) {
+    is_initialized_ = false;
+    detokenizer_.reset();
+    eot_token_ids_.clear();
+
+    if (!lm_head_.init(gguf_filepath, options.lm_head_device,
+                       options.gpu_device_id, options.n_threads,
+                       options.shared_gpu_backend, options.shared_gpu_label,
+                       options.shared_is_igpu)) {
+        return false;
+    }
+
+    sampler_.configure(options.sampler);
+    logits_buf_.resize(lm_head_.get_vocab_size());
+    is_initialized_ = true;
+    return true;
+}
+
+bool RespondingEngine::initialize_detokenizer_only(const perception::PerceptionPipeline & perception) {
+    lm_head_.cleanup();
+    logits_buf_.clear();
+    detokenizer_.init(perception.get_config(), perception.get_bpe_engine());
+    eot_token_ids_  = perception.get_config().eot_token_ids;
+    is_initialized_ = false; // sample_next() is not valid without LmHead
+    return true;
+}
+
 int32_t RespondingEngine::sample_next(const float *                hidden_vec,
                                       const std::vector<int32_t> & recent_tokens) {
     if (!is_initialized_ || !hidden_vec) return -1;

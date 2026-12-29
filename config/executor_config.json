@@ -16,7 +16,7 @@
   "communicator": {
     "transport": "libp2p",
     "activation_dtype": "fp16",
-    "final_hidden_dtype": "fp32",
+    "final_hidden_dtype": "fp16",
     "listen_host": "0.0.0.0",
     "listen_port": 9001,
     "advertise_host": "",

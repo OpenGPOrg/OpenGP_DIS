@@ -1,6 +1,7 @@
 #include "perception/perception_pipeline.h"
 #include "reasoner/reasoner_engine.h"
 #include "responder/responder_engine.h"
+#include "server/think_parser.h"
 
 #include <chrono>
 #include <cstdio>
@@ -8,6 +9,7 @@
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using opengp::perception::PerceptionOutput;
@@ -33,7 +35,8 @@ void print_usage(const char * prog) {
               << "  --prompt <text>          Single-turn prompt\n"
               << "  --system <text>          Optional system prompt\n"
               << "  --interactive, -i        Interactive terminal chat loop\n"
-              << "  --max-tokens <N>         Max tokens to generate per turn (0 = EOT only, default: 256)\n\n"
+              << "  --max-tokens <N>         Max tokens to generate per turn (0 = EOT only, default: 256)\n"
+              << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n\n"
               << "Execution & Memory:\n"
               << "  --device auto|gpu|cpu    Reasoning device preference (default: auto)\n"
               << "  --lm-head auto|gpu|cpu   LM Head placement (default: auto)\n"
@@ -62,10 +65,11 @@ bool run_generation_turn(PerceptionPipeline &       perception,
                          RespondingEngine &         responding,
                          const std::string &        prompt,
                          const std::string &        system_prompt,
-                         size_t                     max_tokens) {
+                         size_t                     max_tokens,
+                         bool                       enable_thinking) {
     // 1. Phase 1: Perception -> H_0 [n_tokens x d_model]
     PerceptionOutput p_out;
-    if (!perception.process(prompt, p_out, system_prompt)) {
+    if (!perception.process(prompt, p_out, system_prompt, enable_thinking)) {
         std::cerr << "[-] Perception failed\n";
         return false;
     }
@@ -92,6 +96,13 @@ bool run_generation_turn(PerceptionPipeline &       perception,
     size_t generated_tokens = 0;
     const char * stop_reason = "max_tokens";
 
+    const bool parse_think =
+        opengp::perception::PromptTemplate::supports_thinking(perception.get_config()) && enable_thinking;
+    const bool starts_in_think =
+        opengp::perception::PromptTemplate::prefills_think_tag(perception.get_config(), enable_thinking);
+    opengp::server::CliThinkRenderer think_renderer(
+        std::cout, parse_think, starts_in_think, ::isatty(STDOUT_FILENO) != 0);
+
     // 3. Phase 3: Autoregressive Decode & Live Streaming Output
     for (size_t step = 0; max_tokens == 0 || step < max_tokens; ++step) {
         int32_t next_id = responding.sample_next(h_last, recent_tokens);
@@ -105,7 +116,7 @@ bool run_generation_turn(PerceptionPipeline &       perception,
         }
 
         std::string piece = responding.decode_token(next_id);
-        std::cout << piece << std::flush;
+        think_renderer.push(piece);
 
         recent_tokens.push_back(next_id);
         generated_tokens++;
@@ -133,9 +144,8 @@ bool run_generation_turn(PerceptionPipeline &       perception,
     }
 
     std::string tail = responding.flush();
-    if (!tail.empty()) {
-        std::cout << tail;
-    }
+    think_renderer.push(tail);
+    think_renderer.finish();
     std::cout << std::endl;
 
     auto t_decode_end = std::chrono::high_resolution_clock::now();
@@ -177,8 +187,9 @@ int main(int argc, char ** argv) {
     std::string       model_path;
     std::string       prompt;
     std::string       system_prompt;
-    bool              interactive = false;
-    size_t            max_tokens  = 256;
+    bool              interactive     = false;
+    bool              enable_thinking = true;
+    size_t            max_tokens      = 256;
     ReasoningOptions  r_opts;
     RespondingOptions p3_opts;
 
@@ -225,6 +236,7 @@ int main(int argc, char ** argv) {
         else if (arg == "--repeat-penalty") p3_opts.sampler.repeat_penalty = static_cast<float>(std::atof(need_val("--repeat-penalty")));
         else if (arg == "--repeat-last-n")  p3_opts.sampler.repeat_last_n  = static_cast<size_t>(std::atoll(need_val("--repeat-last-n")));
         else if (arg == "--seed")           p3_opts.sampler.seed           = static_cast<uint32_t>(std::stoul(need_val("--seed")));
+        else if (arg == "--no-think")       enable_thinking = false;
         else if (arg == "--help")           { print_usage(argv[0]); return 0; }
         else if (arg == "--device") {
             std::string d = need_val("--device");
@@ -393,7 +405,7 @@ int main(int argc, char ** argv) {
             if (line.empty()) continue;
 
             std::cout << "\n";
-            if (!run_generation_turn(perception, reasoning, responding, line, system_prompt, max_tokens)) {
+            if (!run_generation_turn(perception, reasoning, responding, line, system_prompt, max_tokens, enable_thinking)) {
                 return 1;
             }
             std::cout << "\n";
@@ -404,7 +416,7 @@ int main(int argc, char ** argv) {
         if (perception.get_config().chat_template.empty()) {
             std::cout << prompt << std::flush;
         }
-        if (!run_generation_turn(perception, reasoning, responding, prompt, system_prompt, max_tokens)) {
+        if (!run_generation_turn(perception, reasoning, responding, prompt, system_prompt, max_tokens, enable_thinking)) {
             return 1;
         }
     }

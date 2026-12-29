@@ -74,6 +74,7 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
     }
 
     if (const JsonValue * n = root.find("node")) {
+        out.node.activation_host_id = read_str(n, "activation_host_id", out.node.activation_host_id);
         out.node.models_dir            = read_str(n, "models_dir", out.node.models_dir);
         out.node.device                = read_str(n, "device", out.node.device);
         out.node.gpu_id                = read_int(n, "gpu_id", out.node.gpu_id);
@@ -86,6 +87,7 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
 
     if (const JsonValue * cm = root.find("communicator")) {
         out.communicator.transport          = read_str(cm, "transport", out.communicator.transport);
+        out.communicator.activation_compression = read_bool(cm, "activation_compression", out.communicator.activation_compression);
         out.communicator.activation_dtype   = read_str(cm, "activation_dtype", out.communicator.activation_dtype);
         out.communicator.final_hidden_dtype = read_str(cm, "final_hidden_dtype", out.communicator.final_hidden_dtype);
         out.communicator.listen_host        = read_str(cm, "listen_host", out.communicator.listen_host);
@@ -116,6 +118,28 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
             out.communicator.libp2p.force_dcutr =
                 read_bool(lp, "force_dcutr", out.communicator.libp2p.force_dcutr);
         }
+    }
+
+    if (const JsonValue * fd = root.find("fault_detection")) {
+        out.fault_detection.mode                             = read_str(fd, "mode", out.fault_detection.mode);
+        out.fault_detection.ack_timeout_ms                   = read_int(fd, "ack_timeout_ms", out.fault_detection.ack_timeout_ms);
+        out.fault_detection.coordinator_timeout_ms           = read_int(fd, "coordinator_timeout_ms", out.fault_detection.coordinator_timeout_ms);
+        out.fault_detection.inference_heartbeat_ms           = read_int(fd, "inference_heartbeat_ms", out.fault_detection.inference_heartbeat_ms);
+        out.fault_detection.poll_interval_ms                 = read_int(fd, "poll_interval_ms", out.fault_detection.poll_interval_ms);
+        out.fault_detection.peer_ping_enabled                = read_bool(fd, "peer_ping_enabled", out.fault_detection.peer_ping_enabled);
+        out.fault_detection.peer_ping_interval_ms            = read_int(fd, "peer_ping_interval_ms", out.fault_detection.peer_ping_interval_ms);
+        out.fault_detection.peer_ping_timeout_ms             = read_int(fd, "peer_ping_timeout_ms", out.fault_detection.peer_ping_timeout_ms);
+        out.fault_detection.active_coordinator_keepalive_sec = read_int(fd, "active_coordinator_keepalive_sec", out.fault_detection.active_coordinator_keepalive_sec);
+    }
+
+    if (const JsonValue * pc = root.find("passive_checkpoint")) {
+        out.passive_checkpoint.enabled           = read_bool(pc, "enabled", out.passive_checkpoint.enabled);
+        out.passive_checkpoint.daemon_url        = read_str(pc, "daemon_url", out.passive_checkpoint.daemon_url);
+        out.passive_checkpoint.checkpoint_tokens = read_int(pc, "checkpoint_tokens", out.passive_checkpoint.checkpoint_tokens);
+        out.passive_checkpoint.rs_k              = read_int(pc, "rs_k", out.passive_checkpoint.rs_k);
+        out.passive_checkpoint.rs_m              = read_int(pc, "rs_m", out.passive_checkpoint.rs_m);
+        out.passive_checkpoint.http_timeout_ms   = read_int(pc, "http_timeout_ms", out.passive_checkpoint.http_timeout_ms);
+        out.passive_checkpoint.recovery_wait_ms  = read_int(pc, "recovery_wait_ms", out.passive_checkpoint.recovery_wait_ms);
     }
 
     return true;

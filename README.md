@@ -10,6 +10,51 @@
 
 ---
 
+## Distributed Activation Compression
+
+TCP (`ipv4_tcp`) and `libp2p` support **lossless cross-host prefill activation compression** (`split-zstd-crc32-v1`) with CRC32 verification and automatic raw fallback when payloads do not shrink. See [`docs/ACTIVATION_COMPRESSION.md`](docs/ACTIVATION_COMPRESSION.md) for wire layout, eligibility rules, and protocol details.
+
+### Prerequisites (Both Head and Worker Nodes)
+CMake auto-detects **Zstandard (`libzstd`)** and **zlib** development files. If either is missing on a host, CMake emits `OpenGP: missing Zstd or zlib development files, using raw activations` and compiles a raw-only executor.
+
+- **Ubuntu / Debian:** `sudo apt install -y libzstd-dev zlib1g-dev`
+- **Arch / Manjaro:** `sudo pacman -S zstd zlib`
+- **Fedora / RHEL:** `sudo dnf install -y libzstd-devel zlib-devel`
+- **macOS (Homebrew):** `brew install zstd zlib`
+- **No-`sudo` Linux servers (static install into `~/.local`):**
+  ```bash
+  mkdir -p ~/.local/src ~/.local/lib ~/.local/include && cd ~/.local/src
+  curl -fsSL https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz | tar xz
+  make -C zstd-1.5.6/lib -j"$(nproc)" libzstd.a
+  cp zstd-1.5.6/lib/libzstd.a ~/.local/lib/
+  cp zstd-1.5.6/lib/zstd.h zstd-1.5.6/lib/zstd_errors.h zstd-1.5.6/lib/zdict.h ~/.local/include/
+  # Only if /usr/include/zlib.h is also missing:
+  # curl -fsSL https://zlib.net/zlib-1.3.1.tar.gz | tar xz
+  # (cd zlib-1.3.1 && ./configure --prefix="$HOME/.local" --static && make -j"$(nproc)" install)
+  ```
+
+### Build & Verify Compression Support
+```bash
+# Standard build (auto-detects CUDA/Metal/Vulkan + Zstd/zlib):
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENGP_BUILD_TESTS=ON
+# For no-sudo ~/.local install above, also pass:
+#   -DCMAKE_PREFIX_PATH="$HOME/.local" \
+#   -DOPENGP_ZSTD_INCLUDE="$HOME/.local/include" \
+#   -DOPENGP_ZSTD_LIBRARY="$HOME/.local/lib/libzstd.a"
+
+# Confirm CMake prints: "OpenGP: lossless activation compression available"
+cmake --build build --target opengp_executor activation_codec_test -j"$(nproc)"
+ctest --test-dir build -V                            # expect: "compression available: 1"
+python3 -m unittest discover -s coordinator/tests
+```
+To compile a raw-only binary explicitly, pass `-DOPENGP_ACTIVATION_COMPRESSION=OFF`.
+
+### Running & Toggling at Runtime
+- **Run both the updated Coordinator (`coordinator/coordinator.py`) and updated executors** on all participating hosts. An older coordinator or a raw-only peer leaves the edge uncompressed.
+- **Cross-host negotiation:** Compression activates automatically on forward edges between hosts with different hostnames (use `node.activation_host_id` in config to override for containers or duplicate hostnames).
+- **Verify it is active:** Check the head startup log for `[Executor] Remote prefill to <peer> uses split-zstd-crc32-v1` and per-request logs for `[Activation] Prefill payload <raw> -> <compressed> bytes`.
+- **Disable at runtime:** Pass `--no-activation-compression` on the head (or set `"activation_compression": false` under `"communicator"` in the head JSON config) to fall back to raw transport session-wide without rebuilding.
+
 ## Supported Architectures
 
 OpenGP reads `general.architecture` and `<arch>.*` hyperparameters directly from GGUF headers (text-only GGUF models):
@@ -79,7 +124,7 @@ Place any supported GGUF model (e.g., LLaMA 3, Qwen 3 / 3.5 / 3.6 MoE, Gemma 3 /
 
 ### 3. Run Distributed P2P Inference (`opengp_executor`)
 
-Build the distributed executor:
+Build the distributed executor (install `libzstd` + `zlib` dev packages first to enable [lossless prefill compression](#distributed-activation-compression)):
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release

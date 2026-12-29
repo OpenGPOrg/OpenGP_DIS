@@ -15,8 +15,9 @@
   },
   "communicator": {
     "transport": "libp2p",
+    "activation_compression": true,
     "activation_dtype": "fp16",
-    "final_hidden_dtype": "fp32",
+    "final_hidden_dtype": "fp16",
     "listen_host": "0.0.0.0",
     "listen_port": 9001,
     "advertise_host": "",
@@ -38,5 +39,25 @@
       "strict_direct_udp": true,
       "force_dcutr": false
     }
+  },
+  "fault_detection": {
+    "mode": "composite",
+    "ack_timeout_ms": 5000,
+    "coordinator_timeout_ms": 5000,
+    "inference_heartbeat_ms": 1000,
+    "poll_interval_ms": 200,
+    "peer_ping_enabled": true,
+    "peer_ping_interval_ms": 1000,
+    "peer_ping_timeout_ms": 5000,
+    "active_coordinator_keepalive_sec": 30
+  },
+  "passive_checkpoint": {
+    "enabled": false,
+    "daemon_url": "http://127.0.0.1:7070",
+    "checkpoint_tokens": 32,
+    "rs_k": 2,
+    "rs_m": 1,
+    "http_timeout_ms": 30000,
+    "recovery_wait_ms": 60000
   }
 }

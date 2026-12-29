@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -14,9 +15,16 @@ namespace opengp {
 namespace distributed {
 
 enum class WireMsgType : uint8_t {
-    ACT_INTERMEDIATE = 1, // Layer boundary ActivationPacket -> next peer during prefil it may send multi token packet along with pos
-    ACT_FINAL_HIDDEN = 2  // Tail -> Head [1 x d_model] last-token hidden state it is became a special type since it only sends 1 token size packet without pos
+    ACT_INTERMEDIATE  = 1, // Layer boundary ActivationPacket -> next peer during prefil it may send multi token packet along with pos
+    ACT_FINAL_HIDDEN  = 2, // Tail -> Head [1 x d_model] last-token hidden state it is became a special type since it only sends 1 token size packet without pos
+    ACT_ACK           = 3, // Pre-compute receiver -> sender liveness ACK (4-byte packet_id in payload, 44B total on wire)
+    ACT_TAIL_REPLAY   = 4, // Recovery: upstream prev_node -> replacement node unflushed tail (hydrate KV only, do not forward)
+    ACT_SAMPLED_TOKEN = 5  // Tail -> Head 4-byte sampled int32 token ID (when lm_head + sampler run on Tail)
 };
+
+inline bool is_final_response_msg(WireMsgType t) {
+    return t == WireMsgType::ACT_FINAL_HIDDEN || t == WireMsgType::ACT_SAMPLED_TOKEN;
+}
 
 enum class WireDtype : uint8_t { // it need to be selected via configuraion
     FP32 = 0,
@@ -59,14 +67,33 @@ bool decode_activation_packet(const WireActivationMsg &  msg,
 bool decode_final_hidden(const WireActivationMsg & msg,
                          std::vector<float> &      out_hidden_vec);
 
-// Pure buffer framing helpers shared across datagram/stream transports (OGPA v1)
+// Tiny 44-byte pre-compute acknowledgement (4-byte little-endian packet_id in payload)
+WireActivationMsg encode_ack(uint64_t session_id,
+                             uint32_t step_id,
+                             uint32_t next_layer,
+                             uint32_t packet_id);
+
+bool decode_ack(const WireActivationMsg & msg,
+                uint32_t &                out_packet_id);
+
+// Tiny 44-byte offloaded sampled token response (4-byte little-endian int32 token_id in payload)
+WireActivationMsg encode_sampled_token(int32_t  token_id,
+                                       uint64_t session_id,
+                                       uint32_t step_id,
+                                       uint32_t next_layer);
+
+bool decode_sampled_token(const WireActivationMsg & msg,
+                          int32_t &                 out_token_id);
+
+// Checkpoints always serialize to OGPA v1. Only negotiated network links accept v2.
 bool serialize_wire_msg(const WireActivationMsg & msg,
                         size_t                    max_payload_bytes,
                         std::vector<uint8_t> &    out_bytes);
 bool deserialize_wire_msg(const uint8_t *     data,
                           size_t              len,
                           size_t              max_payload_bytes,
-                          WireActivationMsg & out_msg);
+                          WireActivationMsg & out_msg,
+                          bool allow_compression = false);
 
 struct CommTrafficStats {
     uint64_t tx_bytes   = 0;
@@ -93,7 +120,12 @@ public:
                                const std::string & next_node_id,
                                const std::string & head_node_id) = 0;
 
-    virtual bool send_packet(const std::string & peer_node_id, const WireActivationMsg & msg) = 0;
+    // Negotiated independently for the two directions, refreshed on replacement.
+    void set_compression_peers(const std::string & sender, const std::string & receiver);
+
+    // ack_bytes excludes the fixed header and transport prefix, as required by AckTimeoutStrategy.
+    virtual bool send_packet(const std::string & peer_node_id, const WireActivationMsg & msg,
+                             size_t * ack_bytes = nullptr) = 0;
 
     virtual bool recv_packet(const std::string & expected_peer_id,
                              WireActivationMsg & out_msg,
@@ -102,8 +134,32 @@ public:
     virtual CommTrafficStats get_traffic_stats() const = 0;
     virtual void reset_traffic_stats() = 0;
 
+    // Optional peer-delegated activity-gated health monitor (supported on libp2p via /ipfs/ping/1.0.0).
+    virtual bool supports_peer_monitor() const { return false; }
+    virtual void start_peer_monitor(const std::string & peer_node_id, int interval_ms, int timeout_ms) {
+        (void)peer_node_id; (void)interval_ms; (void)timeout_ms;
+    }
+    virtual void stop_peer_monitor(const std::string & peer_node_id) { (void)peer_node_id; }
+    virtual void stop_all_peer_monitors() {}
+    virtual bool poll_peer_monitor_fault(std::string & out_peer_node_id, std::string & out_reason) {
+        (void)out_peer_node_id; (void)out_reason; return false;
+    }
+    virtual bool reconnect_peer(const std::string & peer_node_id) { (void)peer_node_id; return false; }
+    virtual void get_peer_monitor_stats(uint64_t & out_pings_sent, uint64_t & out_pings_skipped) const {
+        out_pings_sent = 0; out_pings_skipped = 0;
+    }
+
     virtual void reset_links() = 0;
     virtual void close_all() = 0;
+
+protected:
+    bool compress_to(const std::string & peer) const;
+    bool decompress_from(const std::string & peer) const;
+
+private:
+    mutable std::mutex codec_mu_;
+    std::string compressed_sender_;
+    std::string compressed_receiver_;
 };
 
 std::unique_ptr<ICommunicator> create_communicator(const CommunicatorConfig & cfg, std::string & err);
