@@ -1841,7 +1841,7 @@ int DistributedExecutor::run_head_prompt(const ExecutorConfig & cfg, const HeadP
 
     // Phase 1: Tokenize + Embed H_0
     perception::PerceptionOutput p_out;
-    bool ok_perc = perception_.process(popts.prompt, p_out, popts.system_prompt);
+    bool ok_perc = perception_.process(popts.prompt, p_out, popts.system_prompt, popts.enable_thinking);
     if (!ok_perc) {
         hb_stop = true;
         hb_thread.join();

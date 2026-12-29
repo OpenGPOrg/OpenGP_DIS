@@ -38,7 +38,8 @@ public:
     // Prompt -> Templating -> Regex -> BPE -> Token IDs -> Embed Table -> H_0
     bool process(const std::string & user_prompt, 
                  PerceptionOutput & output, 
-                 const std::string & system_prompt = "");
+                 const std::string & system_prompt = "",
+                 bool                enable_thinking = true);
 
     // Multi-turn conversation history variant of process()
     bool process_messages(const std::vector<ChatMessage> & messages,

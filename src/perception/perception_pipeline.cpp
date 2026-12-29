@@ -54,13 +54,14 @@ bool PerceptionPipeline::initialize(const std::string & gguf_filepath) {
 
 bool PerceptionPipeline::process(const std::string & user_prompt, 
                                  PerceptionOutput & output, 
-                                 const std::string & system_prompt) {
+                                 const std::string & system_prompt,
+                                 bool                enable_thinking) {
     if (!is_initialized_) {
         std::fprintf(stderr, "[-] PerceptionPipeline: Pipeline is not initialized!\n");
         return false;
     }
 
-    return process_formatted(PromptTemplate::format(config_, user_prompt, system_prompt), output);
+    return process_formatted(PromptTemplate::format(config_, user_prompt, system_prompt, enable_thinking), output);
 }
 
 bool PerceptionPipeline::process_messages(const std::vector<ChatMessage> & messages,
