@@ -1,6 +1,7 @@
 #include "distributed/executor.h"
 #include "distributed/activation_codec.h"
 #include "server/http_server.h"
+#include "server/think_parser.h"
 #include <unistd.h>
 
 #include <algorithm>
@@ -122,10 +123,12 @@ std::string make_chunk_json(const std::string & id,
                             const std::string & model_id,
                             const std::string & delta_role,
                             const std::string & delta_content,
-                            const std::string & finish_reason) {
+                            const std::string & finish_reason,
+                            const std::string & delta_reasoning = "") {
     JsonValue delta = JsonValue::object();
-    if (!delta_role.empty())    delta.set("role", JsonValue::from_string(delta_role));
-    if (!delta_content.empty()) delta.set("content", JsonValue::from_string(delta_content));
+    if (!delta_role.empty())      delta.set("role", JsonValue::from_string(delta_role));
+    if (!delta_reasoning.empty()) delta.set("reasoning_content", JsonValue::from_string(delta_reasoning));
+    if (!delta_content.empty())   delta.set("content", JsonValue::from_string(delta_content));
 
     JsonValue choice = JsonValue::object();
     choice.set("index", JsonValue::from_int(0));
@@ -150,9 +153,13 @@ std::string make_completion_json(const std::string & id,
                                  const std::string & content,
                                  const std::string & finish_reason,
                                  int64_t             prompt_tokens,
-                                 int64_t             completion_tokens) {
+                                 int64_t             completion_tokens,
+                                 const std::string & reasoning_content = "") {
     JsonValue msg = JsonValue::object();
     msg.set("role", JsonValue::from_string("assistant"));
+    if (!reasoning_content.empty()) {
+        msg.set("reasoning_content", JsonValue::from_string(reasoning_content));
+    }
     msg.set("content", JsonValue::from_string(content));
 
     JsonValue choice = JsonValue::object();
@@ -2427,6 +2434,13 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
         std::vector<int32_t> recent_tokens = p_out.token_ids;
         std::vector<float>   next_emb(d_model);
 
+        const bool parse_think =
+            perception::PromptTemplate::supports_thinking(perception_.get_config()) && enable_thinking;
+        const bool starts_in_think =
+            perception::PromptTemplate::prefills_think_tag(perception_.get_config(), enable_thinking);
+        server::ThinkParser think_parser(parse_think, starts_in_think);
+
+        std::string full_reasoning;
         std::string full_reply;
 
         std::string pending;
@@ -2434,14 +2448,30 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
         size_t      gen_tokens    = 0;
         bool        client_alive  = true;
 
-        auto emit_text = [&](const std::string & text) {
-            if (text.empty()) return;
-            full_reply += text;
-            if (stream && client_alive) {
-                if (!conn.send_sse_data(make_chunk_json(comp_id, created, popts.model_id, "", text, ""))) {
-                    client_alive = false;
+        auto dispatch_parsed = [&](const std::string & r_delta, const std::string & c_delta) {
+            if (!r_delta.empty()) {
+                full_reasoning += r_delta;
+                if (stream && client_alive) {
+                    if (!conn.send_sse_data(make_chunk_json(comp_id, created, popts.model_id, "", "", "", r_delta))) {
+                        client_alive = false;
+                    }
                 }
             }
+            if (!c_delta.empty()) {
+                full_reply += c_delta;
+                if (stream && client_alive) {
+                    if (!conn.send_sse_data(make_chunk_json(comp_id, created, popts.model_id, "", c_delta, ""))) {
+                        client_alive = false;
+                    }
+                }
+            }
+        };
+
+        auto emit_text = [&](const std::string & text) {
+            if (text.empty()) return;
+            std::string r_delta, c_delta;
+            think_parser.feed(text, r_delta, c_delta);
+            dispatch_parsed(r_delta, c_delta);
         };
 
         auto t_dec_start = std::chrono::high_resolution_clock::now();
@@ -2530,6 +2560,9 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             } else {
                 emit_text(tail);
             }
+            std::string r_tail, c_tail;
+            think_parser.flush(r_tail, c_tail);
+            dispatch_parsed(r_tail, c_tail);
         }
 
         auto t_dec_end = std::chrono::high_resolution_clock::now();
@@ -2557,7 +2590,8 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             conn.send_json(200, "OK",
                            make_completion_json(comp_id, created, popts.model_id, full_reply, finish_reason,
                                                 static_cast<int64_t>(p_out.n_tokens),
-                                                static_cast<int64_t>(gen_tokens)));
+                                                static_cast<int64_t>(gen_tokens),
+                                                full_reasoning));
         }
     };
 
