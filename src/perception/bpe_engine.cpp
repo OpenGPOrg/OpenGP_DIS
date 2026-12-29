@@ -1,4 +1,5 @@
 #include "perception/bpe_engine.h"
+#include "perception/dynamic_regex.h"
 #include "gguf.h"
 #include <queue>
 #include <climits>
@@ -69,6 +70,10 @@ bool BpeEngine::load_from_gguf(const struct gguf_context * gctx, const Tokenizer
     id_to_vocab_.clear();
     token_scores_.clear();
     special_tokens_.clear();
+    special_token_map_.clear();
+    for (auto & bucket : special_by_first_byte_) {
+        bucket.clear();
+    }
     merges_map_.clear();
 
     // 1. Load vocabulary entries (+ optional token scores & control-token tags for SPM)
@@ -96,11 +101,21 @@ bool BpeEngine::load_from_gguf(const struct gguf_context * gctx, const Tokenizer
         } else {
             token_scores_[i] = -static_cast<float>(i);
         }
-        // Track CONTROL (3) and USER_DEFINED (4) special strings (len >= 2, excluding <0x..> byte tokens)
-        if (tok_types && static_cast<size_t>(i) < n_types && (tok_types[i] == 3 || tok_types[i] == 4)) {
+        // Track CONTROL (3) and USER_DEFINED (4) special strings (len >= 2, excluding <0x..> byte tokens).
+        // When token_type metadata is absent in legacy GGUFs, fall back to standard delimiter/think tags.
+        bool is_special = false;
+        if (tok_types && static_cast<size_t>(i) < n_types) {
+            is_special = (tok_types[i] == 3 || tok_types[i] == 4);
+        } else if (piece.size() >= 3) {
+            is_special = (piece.compare(0, 2, "<|") == 0 && piece.compare(piece.size() - 2, 2, "|>") == 0) ||
+                         piece == "<s>" || piece == "</s>" ||
+                         piece == "<think>" || piece == "</think>";
+        }
+        if (is_special) {
             const bool is_hex_byte = (piece.size() == 6 && piece.compare(0, 3, "<0x") == 0 && piece[5] == '>');
             if (piece.size() >= 2 && !is_hex_byte) {
                 special_tokens_.emplace_back(piece, i);
+                special_token_map_.emplace(piece, i);
             }
         }
     }
@@ -108,6 +123,9 @@ bool BpeEngine::load_from_gguf(const struct gguf_context * gctx, const Tokenizer
     // Match longer special tokens first (e.g. "<|end_of_text|>" before "<|")
     std::sort(special_tokens_.begin(), special_tokens_.end(),
               [](const auto & a, const auto & b) { return a.first.size() > b.first.size(); });
+    for (const auto & sp : special_tokens_) {
+        special_by_first_byte_[static_cast<uint8_t>(sp.first[0])].push_back(sp);
+    }
 
     // 2. Load merge rules
     int64_t merges_key = gguf_find_key(gctx, "tokenizer.ggml.merges");
@@ -126,7 +144,7 @@ bool BpeEngine::load_from_gguf(const struct gguf_context * gctx, const Tokenizer
 
                 if (it1 != vocab_map_.end() && it2 != vocab_map_.end() && it_merged != vocab_map_.end()) {
                     uint64_t key = ((uint64_t)(uint32_t)it1->second << 32) | (uint32_t)it2->second;
-                    merges_map_[key] = { i, it_merged->second };
+                    merges_map_.emplace(key, MergeResult{ i, it_merged->second });
                 }
             }
         }
@@ -255,15 +273,11 @@ void BpeEngine::bpe_merge_ids(const std::vector<int32_t> & initial_ids, std::vec
 }
 
 void BpeEngine::bpe_tournament(const std::string & chunk, std::vector<int32_t> & out_ids) const {
-    // Check if the chunk as a whole is already in vocab (e.g. control tokens, special headers)
-    auto it_direct = vocab_map_.find(chunk);
-    if (it_direct != vocab_map_.end()) {
-        out_ids.push_back(it_direct->second);
-        return;
-    }
-
     // Step A: Convert chunk bytes to initial base Unicode pieces and Token IDs
+    // (Special tokens are partitioned prior to pre-tokenization so literal GPT-2 sentinel
+    // characters like 'Ġ' or 'Ċ' in user text cannot collide with vocab entries.)
     std::vector<int32_t> initial_ids;
+    initial_ids.reserve(chunk.size());
     for (unsigned char c : chunk) {
         auto it_u = byte_to_unicode_.find(c);
         std::string u_str = (it_u != byte_to_unicode_.end()) ? it_u->second : std::string(1, (char)c);
@@ -284,11 +298,70 @@ void BpeEngine::bpe_tournament(const std::string & chunk, std::vector<int32_t> &
     bpe_merge_ids(initial_ids, out_ids);
 }
 
+std::vector<int32_t> BpeEngine::tokenize_bpe(const std::string &        text,
+                                             const DynamicRegex &       chunker,
+                                             std::vector<std::string> * out_chunks) const {
+    std::vector<int32_t> all_ids;
+    if (out_chunks) out_chunks->clear();
+    if (text.empty()) return all_ids;
+
+    std::vector<std::string> span_chunks;
+    auto flush_plain = [&](size_t start, size_t len) {
+        if (len == 0) return;
+        span_chunks.clear();
+        chunker.split_plain(text.substr(start, len), span_chunks);
+        for (const auto & chunk : span_chunks) {
+            if (chunk.empty()) continue;
+            if (out_chunks) out_chunks->push_back(chunk);
+            bpe_tournament(chunk, all_ids);
+        }
+    };
+
+    size_t pos = 0;
+    size_t seg_start = 0;
+    while (pos < text.size()) {
+        int32_t matched_id  = -1;
+        size_t  matched_len = 0;
+        const auto & bucket = special_by_first_byte_[static_cast<uint8_t>(text[pos])];
+        for (const auto & sp : bucket) {
+            if (pos + sp.first.size() <= text.size() &&
+                text.compare(pos, sp.first.size(), sp.first) == 0) {
+                matched_id  = sp.second;
+                matched_len = sp.first.size();
+                break;
+            }
+        }
+        if (matched_id >= 0) {
+            if (pos > seg_start) {
+                flush_plain(seg_start, pos - seg_start);
+            }
+            if (out_chunks) {
+                out_chunks->emplace_back(text.data() + pos, matched_len);
+            }
+            all_ids.push_back(matched_id);
+            pos += matched_len;
+            seg_start = pos;
+        } else {
+            ++pos;
+        }
+    }
+    if (seg_start < text.size()) {
+        flush_plain(seg_start, text.size() - seg_start);
+    }
+
+    return all_ids;
+}
+
 std::vector<int32_t> BpeEngine::tokenize_chunks(const std::vector<std::string> & chunks) const {
     std::vector<int32_t> all_ids;
     for (const auto & chunk : chunks) {
         if (chunk.empty()) continue;
-        bpe_tournament(chunk, all_ids);
+        auto it_sp = special_token_map_.find(chunk);
+        if (it_sp != special_token_map_.end()) {
+            all_ids.push_back(it_sp->second);
+        } else {
+            bpe_tournament(chunk, all_ids);
+        }
     }
     return all_ids;
 }
@@ -449,7 +522,8 @@ std::vector<int32_t> BpeEngine::tokenize_spm(const std::string & text, bool add_
     while (pos < text.size()) {
         int32_t matched_id = -1;
         size_t  matched_len = 0;
-        for (const auto & sp : special_tokens_) {
+        const auto & bucket = special_by_first_byte_[static_cast<uint8_t>(text[pos])];
+        for (const auto & sp : bucket) {
             if (pos + sp.first.size() <= text.size() &&
                 text.compare(pos, sp.first.size(), sp.first) == 0) {
                 matched_id  = sp.second;
@@ -554,7 +628,8 @@ std::vector<int32_t> BpeEngine::tokenize_escaped_bpe(const std::string & text, b
     while (pos < text.size()) {
         int32_t matched_id  = -1;
         size_t  matched_len = 0;
-        for (const auto & sp : special_tokens_) {
+        const auto & bucket = special_by_first_byte_[static_cast<uint8_t>(text[pos])];
+        for (const auto & sp : bucket) {
             if (pos + sp.first.size() <= text.size() &&
                 text.compare(pos, sp.first.size(), sp.first) == 0) {
                 matched_id  = sp.second;
