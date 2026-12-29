@@ -63,7 +63,8 @@ bool TokenizerConfig::parse_from_gguf(const struct gguf_context * gctx) {
 
     // 6. Tokenizer type resolution
     if (n_merges > 0 || model_architecture == "gpt2" || model_architecture == "gemma4" ||
-        pre_tokenizer == "llama3" || pre_tokenizer == "qwen2") {
+        pre_tokenizer == "llama3" || pre_tokenizer == "llama-bpe" ||
+        pre_tokenizer == "qwen2" || pre_tokenizer == "qwen35") {
         tokenizer_type = TokenizerType::BPE;
     } else {
         tokenizer_type = TokenizerType::SPM_UNIGRAM;
