@@ -170,7 +170,7 @@ if (OPENGP_LIBP2P_ENABLED)
             "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libp2p_bridge/cmd/relay/main.go"
         COMMENT "Building opengp_libp2p_relay (Circuit Relay v2 server)"
     )
-    add_custom_target(opengp_libp2p_relay ALL DEPENDS "${LIBP2P_RELAY_BIN}")
+    add_custom_target(opengp_libp2p_relay_bin ALL DEPENDS "${LIBP2P_RELAY_BIN}")
 
     list(APPEND OPENGP_DISTRIBUTED_SOURCES src/distributed/libp2p_communicator.cpp)
 endif()
