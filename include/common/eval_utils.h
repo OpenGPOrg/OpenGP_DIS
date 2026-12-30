@@ -34,12 +34,14 @@ std::string sha256_bytes(const uint8_t * data, size_t len);
 std::string sha256_string(const std::string & s);
 std::string sha256_file(const std::string & path);
 
-// Canonical cross-engine vocabulary fingerprint (matches llama_eval_exporter exactly):
-//   SHA256("opengp-vocab-v1\0" || u32le(n_vocab) || i32le(bos_id) || i32le(eos_id) ||
+// Canonical cross-engine vocabulary fingerprint (matches llama_eval_exporter exactly).
+// Hashes ONLY the ordered token table so engine-defaulted bos_id/eos_id (e.g. llama.cpp
+// defaulting missing bos_token_id to 11 on BPE models) cannot cause false mismatches:
+//   SHA256("opengp-vocab-v2\0" || u32le(n_vocab) ||
 //          for id in 0..n_vocab-1: u32le(len(piece[id])) || bytes(piece[id]))
 std::string compute_vocab_sha256(const std::vector<std::string> & id_to_piece,
-                                 int32_t                          bos_id,
-                                 int32_t                          eos_id);
+                                 int32_t                          bos_id = -1,
+                                 int32_t                          eos_id = -1);
 
 // -----------------------------------------------------------------------------
 // Minimal zero-dependency NumPy .npz (ZIP_STORED + NPY v1.0) writer

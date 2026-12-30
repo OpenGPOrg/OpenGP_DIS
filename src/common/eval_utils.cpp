@@ -230,12 +230,12 @@ std::string sha256_file(const std::string & path) {
 std::string compute_vocab_sha256(const std::vector<std::string> & id_to_piece,
                                  int32_t                          bos_id,
                                  int32_t                          eos_id) {
+    (void)bos_id;
+    (void)eos_id;
     Sha256 h;
-    const char tag[] = "opengp-vocab-v1";
+    const char tag[] = "opengp-vocab-v2";
     h.update(tag, sizeof(tag)); // includes trailing '\0'
     h.update_u32_le(static_cast<uint32_t>(id_to_piece.size()));
-    h.update_i32_le(bos_id);
-    h.update_i32_le(eos_id);
     for (const std::string & piece : id_to_piece) {
         h.update_u32_le(static_cast<uint32_t>(piece.size()));
         if (!piece.empty()) {
