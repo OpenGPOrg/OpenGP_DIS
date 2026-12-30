@@ -1,6 +1,8 @@
+#include "common/eval_utils.h"
 #include "perception/perception_pipeline.h"
 #include "reasoner/reasoner_engine.h"
 #include "responder/responder_engine.h"
+#include "server/eval_manifest.h"
 #include "server/http_server.h"
 #include "server/mini_json.h"
 #include "server/think_parser.h"
@@ -11,6 +13,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <iomanip>
 #include <iostream>
@@ -176,7 +179,9 @@ void print_usage(const char * prog) {
               << "  --port <N>               Listen port (default: 8080)\n"
               << "  --model-name <id>        Model ID advertised in /v1/models (default: filename)\n"
               << "  --max-tokens <N>         Default max completion tokens (default: 512)\n"
-              << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n\n"
+              << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n"
+              << "  --no-prefix-cache        Disable KV prefix reuse across requests (cold evaluation)\n"
+              << "  --trace-dir <dir>        Output directory for /eval/forced_tokens NPZ traces\n\n"
               << "Execution & Memory:\n"
               << "  --device auto|gpu|cpu    Reasoning device preference (default: auto)\n"
               << "  --lm-head auto|gpu|cpu   LM Head placement (default: auto)\n"
@@ -205,6 +210,9 @@ int main(int argc, char ** argv) {
     int               port        = 8080;
     size_t            default_max             = 512;
     bool              default_enable_thinking = true;
+    bool              prefix_cache_enabled    = true;
+    std::string       trace_dir;
+    std::string       kv_prec_str             = "f16";
     ReasoningOptions  r_opts;
     r_opts.ctx_size               = 4096;
     RespondingOptions p3_opts;
@@ -243,6 +251,8 @@ int main(int argc, char ** argv) {
         else if (arg == "--repeat-last-n")  p3_opts.sampler.repeat_last_n  = static_cast<size_t>(std::atoll(need_val("--repeat-last-n")));
         else if (arg == "--seed")           p3_opts.sampler.seed           = static_cast<uint32_t>(std::stoul(need_val("--seed")));
         else if (arg == "--no-think")       default_enable_thinking = false;
+        else if (arg == "--no-prefix-cache") prefix_cache_enabled = false;
+        else if (arg == "--trace-dir")      trace_dir = need_val("--trace-dir");
         else if (arg == "--help" || arg == "-h") { print_usage(argv[0]); return 0; }
         else if (arg == "--device") {
             std::string d = need_val("--device");
@@ -258,6 +268,7 @@ int main(int argc, char ** argv) {
             else { std::fprintf(stderr, "Unknown --lm-head '%s'\n", d.c_str()); return 1; }
         } else if (arg == "--kv-precision") {
             std::string p = need_val("--kv-precision");
+            kv_prec_str = p;
             if      (p == "f16")  r_opts.kv_precision = KVPrecision::F16;
             else if (p == "f32")  r_opts.kv_precision = KVPrecision::F32;
             else if (p == "q8_0") r_opts.kv_precision = KVPrecision::Q8_0;
@@ -331,9 +342,38 @@ int main(int argc, char ** argv) {
     std::vector<int32_t> cached_tokens;
     uint64_t             req_seq = 0;
 
+    // Precompute cryptographic runtime manifest hashes once at startup
+    opengp::server::RuntimeManifestData manifest_data;
+    manifest_data.mode                 = "single_node";
+    manifest_data.model_id             = model_name;
+    manifest_data.model_path           = model_path;
+    manifest_data.gguf_sha256          = opengp::eval::sha256_file(model_path);
+    manifest_data.vocab_sha256         = opengp::eval::compute_vocab_sha256(
+        perception.get_bpe_engine().vocab_tokens(),
+        perception.get_config().bos_token_id,
+        perception.get_config().eos_token_id);
+    manifest_data.chat_template_sha256 = opengp::eval::sha256_string(perception.get_config().chat_template);
+    manifest_data.arch                 = reasoning.get_config().arch;
+    manifest_data.n_layers             = reasoning.get_config().n_layers;
+    manifest_data.d_model              = reasoning.get_config().d_model;
+    manifest_data.vocab_size           = static_cast<uint32_t>(responding.get_lm_head().get_vocab_size());
+    manifest_data.backend_name         = reasoning.get_backend_name();
+    manifest_data.is_gpu               = reasoning.is_gpu_active();
+    manifest_data.is_igpu              = reasoning.is_igpu_active();
+    manifest_data.ctx_size             = reasoning.get_ctx_size();
+    manifest_data.kv_precision         = kv_prec_str;
+    manifest_data.flash_attn           = reasoning.is_flash_attn_active();
+    manifest_data.swiglu_fused         = reasoning.is_swiglu_fused_active();
+    manifest_data.set_rows             = reasoning.is_set_rows_active();
+    manifest_data.lm_head_device       = responding.get_lm_head().get_backend_name();
+    manifest_data.prefix_cache_enabled = prefix_cache_enabled;
+
     HttpServer server(host, port);
     std::cout << "[Server] Listening at http://" << host << ":" << port << "/v1\n";
     std::cout << "  - GET  /health\n";
+    std::cout << "  - GET  /eval/manifest\n";
+    std::cout << "  - POST /eval/reset\n";
+    std::cout << "  - POST /eval/forced_tokens\n";
     std::cout << "  - GET  /v1/models\n";
     std::cout << "  - POST /v1/chat/completions\n";
     std::cout << "=================================================================\n" << std::flush;
@@ -350,7 +390,204 @@ int main(int argc, char ** argv) {
             h.set("model", JsonValue::from_string(model_name));
             h.set("ctx_size", JsonValue::from_int(static_cast<int64_t>(reasoning.get_ctx_size())));
             h.set("backend", JsonValue::from_string(reasoning.get_backend_name()));
+            h.set("prefix_cache_enabled", JsonValue::from_bool(prefix_cache_enabled));
+#ifdef OPENGP_GIT_COMMIT
+            h.set("engine_commit", JsonValue::from_string(OPENGP_GIT_COMMIT));
+#endif
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+            h.set("diagnostics_enabled", JsonValue::from_bool(true));
+#else
+            h.set("diagnostics_enabled", JsonValue::from_bool(false));
+#endif
             conn.send_json(200, "OK", h.dump());
+            return;
+        }
+
+        if (req.method == "GET" && req.path == "/eval/manifest") {
+            conn.send_json(200, "OK", opengp::server::build_runtime_manifest_json(manifest_data).dump());
+            return;
+        }
+
+        if (req.method == "POST" && req.path == "/eval/reset") {
+            reasoning.reset_kv_cache();
+            responding.reset();
+            cached_tokens.clear();
+            JsonValue r = JsonValue::object();
+            r.set("status", JsonValue::from_string("reset"));
+            r.set("kv_n_past", JsonValue::from_int(static_cast<int64_t>(reasoning.get_kv_cache().get_n_past())));
+            conn.send_json(200, "OK", r.dump());
+            return;
+        }
+
+        if (req.method == "POST" && req.path == "/eval/forced_tokens") {
+            JsonValue body;
+            std::string parse_err;
+            if (!JsonValue::parse(req.body, body, parse_err) || !body.is_object()) {
+                conn.send_json(400, "Bad Request", make_error_json("Invalid JSON body: " + parse_err));
+                return;
+            }
+            const auto * ids_v = body.find("ids");
+            const auto * pos_v = body.find("positions");
+            if (!ids_v || !ids_v->is_array() || ids_v->as_array().size() < 2 ||
+                !pos_v || !pos_v->is_array() || pos_v->as_array().empty()) {
+                conn.send_json(400, "Bad Request", make_error_json("Require non-empty 'ids' (>=2) and 'positions'"));
+                return;
+            }
+            std::vector<int32_t> ids;
+            ids.reserve(ids_v->as_array().size());
+            for (const auto & x : ids_v->as_array()) ids.push_back(static_cast<int32_t>(x.as_int()));
+            std::vector<int32_t> positions;
+            positions.reserve(pos_v->as_array().size());
+            for (const auto & x : pos_v->as_array()) positions.push_back(static_cast<int32_t>(x.as_int()));
+
+            if (ids.size() > reasoning.get_kv_cache().get_capacity()) {
+                conn.send_json(400, "Bad Request", make_error_json("Sequence exceeds context capacity"));
+                return;
+            }
+            if (const auto * vh = body.find("vocab_sha256"); vh && vh->is_string() && !vh->as_string().empty()) {
+                if (vh->as_string() != manifest_data.vocab_sha256) {
+                    conn.send_json(400, "Bad Request", make_error_json("vocab_sha256 mismatch"));
+                    return;
+                }
+            }
+
+            std::string suite_name = "forced";
+            std::string case_id    = "case";
+            if (const auto * s = body.find("suite"); s && s->is_string()) suite_name = s->as_string();
+            if (const auto * c = body.find("case_id"); c && c->is_string()) case_id = c->as_string();
+            std::string out_root = trace_dir;
+            if (const auto * td = body.find("trace_dir"); td && td->is_string() && !td->as_string().empty()) {
+                out_root = td->as_string();
+            }
+
+            std::vector<std::string> req_tensors;
+            if (const auto * tv = body.find("tensors"); tv && tv->is_array()) {
+                for (const auto & t : tv->as_array()) {
+                    if (t.is_string()) req_tensors.push_back(t.as_string());
+                }
+            }
+            auto wants_tensor = [&](const std::string & name) {
+                return std::find(req_tensors.begin(), req_tensors.end(), name) != req_tensors.end();
+            };
+
+            reasoning.reset_kv_cache();
+            responding.reset();
+            cached_tokens.clear();
+
+            std::vector<float> H_0;
+            if (!perception.embed_tokens(ids, H_0)) {
+                conn.send_json(500, "Internal Server Error", make_error_json("embed_tokens failed", "server_error"));
+                return;
+            }
+            std::vector<int32_t> pos_ids(ids.size());
+            for (size_t i = 0; i < ids.size(); ++i) pos_ids[i] = static_cast<int32_t>(i);
+
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+            opengp::reasoner::DiagnosticCaptureRequest dreq;
+            opengp::reasoner::DiagnosticCaptureResult  dres;
+            for (const auto & t : req_tensors) {
+                if (t.rfind("block_", 0) == 0) {
+                    dreq.global_layers.push_back(std::atoi(t.c_str() + 6));
+                } else if (t == "final_norm") {
+                    dreq.capture_final_norm = true;
+                }
+            }
+            for (int32_t p : positions) dreq.batch_positions.push_back(static_cast<size_t>(p));
+            dreq.enabled = !dreq.global_layers.empty() || dreq.capture_final_norm;
+            if (dreq.enabled) reasoning.set_diagnostic_capture(&dreq, &dres);
+#endif
+            ReasoningOutput r_out;
+            bool ok = reasoning.forward(H_0.data(), pos_ids.data(), ids.size(), r_out);
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+            reasoning.set_diagnostic_capture(nullptr, nullptr);
+#endif
+            if (!ok) {
+                conn.send_json(500, "Internal Server Error", make_error_json("Reasoning forward failed", "server_error"));
+                return;
+            }
+
+            const size_t d_model    = r_out.d_model;
+            const size_t vocab_size = responding.get_lm_head().get_vocab_size();
+            const size_t n_pos      = positions.size();
+            const bool save_logits  = wants_tensor("logits");
+            std::vector<double> target_logprobs(n_pos, 0.0);
+            std::vector<float>  all_logits;
+            if (save_logits) all_logits.resize(n_pos * vocab_size);
+            std::vector<float>  row_logits;
+            double total_nll = 0.0;
+
+            for (size_t idx = 0; idx < n_pos; ++idx) {
+                const int32_t p = positions[idx];
+                if (p < 0 || static_cast<size_t>(p + 1) >= ids.size()) {
+                    conn.send_json(400, "Bad Request", make_error_json("Position out of range"));
+                    return;
+                }
+                const float * h_ptr = r_out.H_L.data() + static_cast<size_t>(p) * d_model;
+                if (!responding.project_logits(h_ptr, row_logits)) {
+                    conn.send_json(500, "Internal Server Error", make_error_json("project_logits failed", "server_error"));
+                    return;
+                }
+                const double lp = opengp::eval::compute_target_logprob_f64(row_logits.data(), vocab_size, ids[p + 1]);
+                target_logprobs[idx] = lp;
+                total_nll -= lp;
+                if (save_logits) {
+                    std::memcpy(all_logits.data() + idx * vocab_size, row_logits.data(), vocab_size * sizeof(float));
+                }
+            }
+
+            std::string saved_path;
+            if (!out_root.empty()) {
+                opengp::eval::NpzWriter npz;
+                npz.add_i32("ids", ids.data(), { ids.size() });
+                npz.add_i32("positions", positions.data(), { n_pos });
+                npz.add_utf32_scalar("vocab_sha256", manifest_data.vocab_sha256);
+                npz.add_f64("target_logprobs", target_logprobs.data(), { n_pos });
+                if (wants_tensor("embedding")) {
+                    std::vector<float> emb(n_pos * d_model);
+                    for (size_t idx = 0; idx < n_pos; ++idx) {
+                        std::memcpy(emb.data() + idx * d_model,
+                                    H_0.data() + static_cast<size_t>(positions[idx]) * d_model,
+                                    d_model * sizeof(float));
+                    }
+                    npz.add_f32("embedding", emb.data(), { n_pos, d_model });
+                }
+                if (wants_tensor("final_norm")) {
+                    std::vector<float> fn(n_pos * d_model);
+                    for (size_t idx = 0; idx < n_pos; ++idx) {
+                        std::memcpy(fn.data() + idx * d_model,
+                                    r_out.H_L.data() + static_cast<size_t>(positions[idx]) * d_model,
+                                    d_model * sizeof(float));
+                    }
+                    npz.add_f32("final_norm", fn.data(), { n_pos, d_model });
+                }
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+                for (const auto & kv : dres.layer_outputs) {
+                    if (kv.second.size() == n_pos * d_model) {
+                        npz.add_f32("block_" + std::to_string(kv.first), kv.second.data(), { n_pos, d_model });
+                    }
+                }
+#endif
+                if (save_logits) {
+                    npz.add_f32("logits", all_logits.data(), { n_pos, vocab_size });
+                }
+                saved_path = out_root + "/" + suite_name + "/" + case_id + ".npz";
+                if (!npz.save(saved_path)) {
+                    conn.send_json(500, "Internal Server Error", make_error_json("Failed to write NPZ", "server_error"));
+                    return;
+                }
+            }
+
+            JsonValue resp = JsonValue::object();
+            resp.set("ok", JsonValue::from_bool(true));
+            resp.set("case_id", JsonValue::from_string(case_id));
+            resp.set("n_positions", JsonValue::from_int(static_cast<int64_t>(n_pos)));
+            resp.set("nll", JsonValue::from_double(total_nll));
+            resp.set("vocab_sha256", JsonValue::from_string(manifest_data.vocab_sha256));
+            if (!saved_path.empty()) resp.set("trace_path", JsonValue::from_string(saved_path));
+            JsonValue lps = JsonValue::array();
+            for (double lp : target_logprobs) lps.push_back(JsonValue::from_double(lp));
+            resp.set("target_logprobs", std::move(lps));
+            conn.send_json(200, "OK", resp.dump());
             return;
         }
 
@@ -449,23 +686,25 @@ int main(int argc, char ** argv) {
             return;
         }
 
-        // KV-cache prefix reuse across turns (Hybrid SSM restores pre-generation checkpoint)
+        // KV-cache prefix reuse across turns (disabled when --no-prefix-cache is set)
         size_t n_reuse = 0;
-        const size_t kv_past = reasoning.get_kv_cache().get_n_past();
-        const size_t limit   = std::min({ cached_tokens.size(), p_out.token_ids.size(), kv_past });
-        while (n_reuse < limit && cached_tokens[n_reuse] == p_out.token_ids[n_reuse]) {
-            ++n_reuse;
-        }
-        if (n_reuse == p_out.n_tokens && n_reuse > 0) {
-            --n_reuse; // Forward at least 1 token to produce h_last
-        }
-        if (reasoning.get_config().is_hybrid_ssm() && n_reuse < kv_past) {
-            if (reasoning.has_recurrent_checkpoint() &&
-                reasoning.recurrent_checkpoint_pos() > 0 &&
-                n_reuse >= reasoning.recurrent_checkpoint_pos()) {
-                n_reuse = reasoning.recurrent_checkpoint_pos();
-            } else {
-                n_reuse = 0;
+        if (prefix_cache_enabled) {
+            const size_t kv_past = reasoning.get_kv_cache().get_n_past();
+            const size_t limit   = std::min({ cached_tokens.size(), p_out.token_ids.size(), kv_past });
+            while (n_reuse < limit && cached_tokens[n_reuse] == p_out.token_ids[n_reuse]) {
+                ++n_reuse;
+            }
+            if (n_reuse == p_out.n_tokens && n_reuse > 0) {
+                --n_reuse; // Forward at least 1 token to produce h_last
+            }
+            if (reasoning.get_config().is_hybrid_ssm() && n_reuse < kv_past) {
+                if (reasoning.has_recurrent_checkpoint() &&
+                    reasoning.recurrent_checkpoint_pos() > 0 &&
+                    n_reuse >= reasoning.recurrent_checkpoint_pos()) {
+                    n_reuse = reasoning.recurrent_checkpoint_pos();
+                } else {
+                    n_reuse = 0;
+                }
             }
         }
 

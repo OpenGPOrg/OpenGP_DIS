@@ -1,7 +1,9 @@
+#include "common/eval_utils.h"
 #include "distributed/executor.h"
 #include "distributed/activation_codec.h"
 #include "server/http_server.h"
 #include "server/think_parser.h"
+#include <cstring>
 #include <unistd.h>
 
 #include <algorithm>
@@ -570,6 +572,13 @@ void DistributedExecutor::handle_prepare_transport(const JsonValue & msg) {
         ws_.send_text(resp.dump());
         return;
     }
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+    if (cfg_.eval.trace_wire && !cfg_.eval.trace_dir.empty()) {
+        if (wire_tap_.init(cfg_.eval.trace_dir + "/wire", self_node_id_)) {
+            comm_->set_wire_tap(&wire_tap_);
+        }
+    }
+#endif
     if (!comm_->pre_register_init(session_comm_cfg_)) {
         comm_.reset();
         resp.set("ok", JsonValue::from_bool(false));
@@ -947,6 +956,24 @@ bool DistributedExecutor::handle_control_message(const JsonValue & msg,
         handle_resume_session(msg);
     } else if (mtype == "PIPELINE_READY") {
         out_effective_ctx  = static_cast<size_t>(jint(msg, "effective_ctx_size", 512));
+        pipeline_planner_  = jstr(msg, "planner", "");
+        pipeline_stages_.clear();
+        if (const JsonValue * st_arr = msg.find("stages"); st_arr && st_arr->is_array()) {
+            for (const JsonValue & s : st_arr->as_array()) {
+                if (!s.is_object()) continue;
+                server::StageManifestEntry entry;
+                entry.node_id         = jstr(s, "node_id");
+                entry.layer_start     = jint(s, "layer_start");
+                entry.layer_end       = jint(s, "layer_end");
+                entry.is_tail         = jbool(s, "is_tail");
+                entry.lm_head_on_tail = jbool(s, "lm_head_on_tail");
+                entry.backend         = jstr(s, "backend");
+                entry.n_resident      = jint(s, "n_resident");
+                entry.n_streamed      = jint(s, "n_streamed");
+                entry.actual_ctx_size = jint(s, "actual_ctx_size", static_cast<int>(out_effective_ctx));
+                pipeline_stages_.push_back(std::move(entry));
+            }
+        }
         out_pipeline_ready = true;
     } else if (mtype == "PIPELINE_ERROR") {
         out_error = jstr(msg, "error", "Unknown coordinator pipeline error");
@@ -1423,6 +1450,18 @@ void DistributedExecutor::worker_data_loop() {
         reasoner::ActivationPacket pkt_out;
         bool    tail_sampled_ok = false;
         int32_t tail_sampled_id = -1;
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+        reasoner::DiagnosticCaptureRequest w_dreq;
+        reasoner::DiagnosticCaptureResult  w_dres;
+        const bool worker_record_trace =
+            cfg_.eval.enabled && !cfg_.eval.trace_dir.empty() &&
+            (cfg_.eval.trace_activations || !cfg_.eval.trace_layers.empty());
+        if (worker_record_trace) {
+            w_dreq.enabled            = true;
+            w_dreq.global_layers      = cfg_.eval.trace_layers;
+            w_dreq.capture_final_norm = stage_.is_tail && cfg_.eval.trace_activations;
+        }
+#endif
         {
             std::lock_guard<std::mutex> lk(engine_mu_);
             if (!stage_loaded_ || in_msg.session_id != hash_session_id(stage_.session_id)) {
@@ -1439,7 +1478,18 @@ void DistributedExecutor::worker_data_loop() {
                     tail_recent_tokens_.clear();
                 }
             }
-            if (!reasoning_.forward_packet(pkt_in, pkt_out)) {
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+            if (worker_record_trace) {
+                reasoning_.set_diagnostic_capture(&w_dreq, &w_dres);
+            }
+#endif
+            bool fwd_ok = reasoning_.forward_packet(pkt_in, pkt_out);
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+            if (worker_record_trace) {
+                reasoning_.set_diagnostic_capture(nullptr, nullptr);
+            }
+#endif
+            if (!fwd_ok) {
                 std::fprintf(stderr, "[-] Worker: ReasoningEngine::forward_packet failed\n");
                 break;
             }
@@ -1456,6 +1506,28 @@ void DistributedExecutor::worker_data_loop() {
                 }
             }
         }
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+        if (worker_record_trace) {
+            eval::NpzWriter npz;
+            npz.add_i32("pos_ids", pkt_in.pos_ids.data(), { pkt_in.pos_ids.size() });
+            if (cfg_.eval.trace_activations) {
+                npz.add_f32("boundary_in_L" + std::to_string(stage_.layer_start),
+                            pkt_in.hidden_states.data(), { pkt_in.n_tokens, pkt_in.d_model });
+                npz.add_f32(stage_.is_tail ? "final_norm" : ("boundary_out_L" + std::to_string(stage_.layer_end)),
+                            pkt_out.hidden_states.data(), { pkt_out.n_tokens, pkt_out.d_model });
+            }
+            for (const auto & kv : w_dres.layer_outputs) {
+                if (kv.second.size() == pkt_out.n_tokens * pkt_out.d_model) {
+                    npz.add_f32("block_" + std::to_string(kv.first),
+                                kv.second.data(), { pkt_out.n_tokens, pkt_out.d_model });
+                }
+            }
+            const std::string shard_path =
+                cfg_.eval.trace_dir + "/stages/" + self_node_id_ +
+                "/step_" + std::to_string(worker_eval_seq_++) + ".npz";
+            npz.save(shard_path);
+        }
+#endif
 
         if (session_faulted_.load()) {
             continue; // Session paused during compute — do not forward stale step into paused replacement
@@ -1476,13 +1548,21 @@ void DistributedExecutor::worker_data_loop() {
             }
         } else if (stage_.is_tail) {
             const size_t d_model = pkt_out.d_model;
-            const float * last_ptr = pkt_out.hidden_states.data() + (pkt_out.n_tokens - 1) * d_model;
-            std::vector<float> last_vec(last_ptr, last_ptr + d_model);
-            WireActivationMsg out_msg = encode_final_hidden(
-                last_vec, in_msg.session_id, in_msg.step_id,
-                static_cast<uint32_t>(pkt_out.next_layer), final_dtype);
+            WireActivationMsg out_msg;
+            if (cfg_.eval.enabled && pkt_out.n_tokens > 1) {
+                out_msg = encode_eval_final_batch(
+                    pkt_out.hidden_states, pkt_out.pos_ids, pkt_out.n_tokens, d_model,
+                    in_msg.session_id, in_msg.step_id,
+                    static_cast<uint32_t>(pkt_out.next_layer), final_dtype);
+            } else {
+                const float * last_ptr = pkt_out.hidden_states.data() + (pkt_out.n_tokens - 1) * d_model;
+                std::vector<float> last_vec(last_ptr, last_ptr + d_model);
+                out_msg = encode_final_hidden(
+                    last_vec, in_msg.session_id, in_msg.step_id,
+                    static_cast<uint32_t>(pkt_out.next_layer), final_dtype);
+            }
             if (!comm_->send_packet(stage_.head_node_id, out_msg)) {
-                std::fprintf(stderr, "[-] Tail: failed to send H_L[-1] to head '%s'\n",
+                std::fprintf(stderr, "[-] Tail: failed to send H_L to head '%s'\n",
                              stage_.head_node_id.c_str());
                 continue;
             }
@@ -1578,6 +1658,10 @@ bool DistributedExecutor::execute_distributed_step(const std::vector<float> &   
 
     out_result.has_sampled_token = false;
     out_result.sampled_token     = -1;
+    out_result.all_hidden.clear();
+    out_result.head_boundary_out.clear();
+    out_result.n_tokens          = 0;
+    out_result.d_model           = 0;
 
     reasoner::ActivationPacket pkt0;
     pkt0.hidden_states      = h_in;
@@ -1599,7 +1683,15 @@ bool DistributedExecutor::execute_distributed_step(const std::vector<float> &   
         const size_t  dm = pkt_after_head.d_model;
         const float * lp = pkt_after_head.hidden_states.data() + (pkt_after_head.n_tokens - 1) * dm;
         out_result.last_hidden.assign(lp, lp + dm);
+        if (cfg_.eval.enabled) {
+            out_result.all_hidden = pkt_after_head.hidden_states;
+            out_result.n_tokens   = pkt_after_head.n_tokens;
+            out_result.d_model    = dm;
+        }
         return true;
+    }
+    if (cfg_.eval.enabled && cfg_.eval.trace_activations) {
+        out_result.head_boundary_out = pkt_after_head.hidden_states;
     }
 
     if (session_faulted_.load()) {
@@ -1722,8 +1814,21 @@ bool DistributedExecutor::execute_distributed_step(const std::vector<float> &   
         if (final_msg.msg_type == WireMsgType::ACT_SAMPLED_TOKEN) {
             ok = decode_sampled_token(final_msg, out_result.sampled_token);
             out_result.has_sampled_token = ok;
+        } else if (final_msg.msg_type == WireMsgType::ACT_EVAL_FINAL_BATCH) {
+            std::vector<int32_t> ret_pos;
+            ok = decode_eval_final_batch(final_msg, out_result.all_hidden, ret_pos,
+                                         out_result.n_tokens, out_result.d_model);
+            if (ok && out_result.n_tokens > 0 && out_result.d_model > 0) {
+                const float * lp = out_result.all_hidden.data() + (out_result.n_tokens - 1) * out_result.d_model;
+                out_result.last_hidden.assign(lp, lp + out_result.d_model);
+            }
         } else {
             ok = decode_final_hidden(final_msg, out_result.last_hidden);
+            if (ok) {
+                out_result.all_hidden = out_result.last_hidden;
+                out_result.n_tokens   = 1;
+                out_result.d_model    = out_result.last_hidden.size();
+            }
         }
         auto t_dec1 = clk::now();
         if (timing) timing->decode_wire_ms = ms_since(t_dec0, t_dec1);
@@ -2206,14 +2311,70 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
     const uint64_t  sess_hash   = hash_session_id(stage_.session_id);
     const WireDtype inter_dtype = parse_wire_dtype(session_comm_cfg_.activation_dtype);
 
+    // Precompute cryptographic runtime manifest for automatic evaluation verification
+    server::RuntimeManifestData manifest_data;
+    manifest_data.mode                 = "distributed";
+    manifest_data.model_id             = popts.model_id;
+    manifest_data.model_path           = stage_.model_path;
+    manifest_data.gguf_sha256          = eval::sha256_file(stage_.model_path);
+    manifest_data.vocab_sha256         = eval::compute_vocab_sha256(
+        perception_.get_bpe_engine().vocab_tokens(),
+        perception_.get_config().bos_token_id,
+        perception_.get_config().eos_token_id);
+    manifest_data.chat_template_sha256 = eval::sha256_string(perception_.get_config().chat_template);
+    manifest_data.arch                 = reasoning_.get_config().arch;
+    manifest_data.n_layers             = reasoning_.get_config().n_layers;
+    manifest_data.d_model              = reasoning_.get_config().d_model;
+    manifest_data.vocab_size           = static_cast<uint32_t>(
+        stage_.lm_head_on_tail ? perception_.get_config().vocab_size
+                               : responding_.get_lm_head().get_vocab_size());
+    manifest_data.backend_name         = reasoning_.get_backend_name();
+    manifest_data.is_gpu               = reasoning_.is_gpu_active();
+    manifest_data.is_igpu              = reasoning_.is_igpu_active();
+    manifest_data.ctx_size             = effective_ctx;
+    manifest_data.kv_precision         = stage_.kv_precision;
+    manifest_data.flash_attn           = reasoning_.is_flash_attn_active();
+    manifest_data.swiglu_fused         = reasoning_.is_swiglu_fused_active();
+    manifest_data.set_rows             = reasoning_.is_set_rows_active();
+    manifest_data.lm_head_device       = stage_.lm_head_on_tail
+        ? "tail"
+        : responding_.get_lm_head().get_backend_name();
+    manifest_data.prefix_cache_enabled = cfg_.eval.prefix_cache_enabled;
+    manifest_data.session_id           = stage_.session_id;
+    manifest_data.planner              = pipeline_planner_;
+    manifest_data.transport            = session_comm_cfg_.transport;
+    manifest_data.wire_dtype           = session_comm_cfg_.activation_dtype;
+    manifest_data.final_dtype          = session_comm_cfg_.final_hidden_dtype;
+    manifest_data.codec                = (session_comm_cfg_.activation_compression && activation_codec_available())
+        ? "split_zstd"
+        : "raw";
+    manifest_data.lm_head_on_tail      = stage_.lm_head_on_tail;
+    manifest_data.stages               = pipeline_stages_;
+    if (manifest_data.stages.empty()) {
+        server::StageManifestEntry self_st;
+        self_st.node_id         = self_node_id_;
+        self_st.layer_start     = stage_.layer_start;
+        self_st.layer_end       = stage_.layer_end;
+        self_st.is_tail         = stage_.is_tail;
+        self_st.lm_head_on_tail = stage_.lm_head_on_tail;
+        self_st.backend         = reasoning_.get_backend_name();
+        self_st.actual_ctx_size = static_cast<int>(effective_ctx);
+        manifest_data.stages.push_back(std::move(self_st));
+    }
+
     opengp::server::HttpServer http_srv(popts.http_host, popts.http_port);
     std::cout << "=================================================================\n"
               << "[Distributed Server] Session=" << stage_.session_id
               << " | Model=" << popts.model_id
               << " | Effective ctx=" << effective_ctx
-              << " | Wire=" << cfg_.communicator.activation_dtype << "\n"
+              << " | Wire=" << cfg_.communicator.activation_dtype
+              << " | Final=" << cfg_.communicator.final_hidden_dtype
+              << " | Codec=" << manifest_data.codec << "\n"
               << "[Server] Listening at http://" << popts.http_host << ":" << popts.http_port << "/v1\n"
               << "  - GET  /health\n"
+              << "  - GET  /eval/manifest\n"
+              << "  - POST /eval/reset\n"
+              << "  - POST /eval/forced_tokens\n"
               << "  - GET  /v1/models\n"
               << "  - POST /v1/chat/completions\n"
               << "=================================================================\n" << std::flush;
@@ -2234,7 +2395,283 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             h.set("model", JsonValue::from_string(popts.model_id));
             h.set("session_id", JsonValue::from_string(stage_.session_id));
             h.set("effective_ctx", JsonValue::from_int(static_cast<int64_t>(effective_ctx)));
+            h.set("prefix_cache_enabled", JsonValue::from_bool(cfg_.eval.prefix_cache_enabled));
+#ifdef OPENGP_GIT_COMMIT
+            h.set("engine_commit", JsonValue::from_string(OPENGP_GIT_COMMIT));
+#endif
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+            h.set("diagnostics_enabled", JsonValue::from_bool(true));
+#else
+            h.set("diagnostics_enabled", JsonValue::from_bool(false));
+#endif
             conn.send_json(200, "OK", h.dump());
+            return;
+        }
+
+        if (hreq.method == "GET" && hreq.path == "/eval/manifest") {
+            conn.send_json(200, "OK", server::build_runtime_manifest_json(manifest_data).dump());
+            return;
+        }
+
+        if (hreq.method == "POST" && hreq.path == "/eval/reset") {
+            bool ok = reset_all_stages();
+            reasoning_.reset_kv_cache();
+            responding_.reset();
+            cached_tokens.clear();
+            JsonValue r = JsonValue::object();
+            r.set("status", JsonValue::from_string(ok ? "reset" : "reset_partial"));
+            r.set("ok", JsonValue::from_bool(ok));
+            r.set("kv_n_past", JsonValue::from_int(static_cast<int64_t>(reasoning_.get_kv_cache().get_n_past())));
+            conn.send_json(ok ? 200 : 500, ok ? "OK" : "Internal Server Error", r.dump());
+            return;
+        }
+
+        if (hreq.method == "POST" && hreq.path == "/eval/forced_tokens") {
+            if (!cfg_.eval.enabled) {
+                conn.send_json(400, "Bad Request",
+                               make_error_json("Restart executor with --eval-mode to use /eval/forced_tokens"));
+                return;
+            }
+            if (stage_.lm_head_on_tail) {
+                conn.send_json(400, "Bad Request",
+                               make_error_json("/eval/forced_tokens currently requires --tail-lm-head off (lm_head on head)"));
+                return;
+            }
+            JsonValue body;
+            std::string parse_err;
+            if (!JsonValue::parse(hreq.body, body, parse_err) || !body.is_object()) {
+                conn.send_json(400, "Bad Request", make_error_json("Invalid JSON body: " + parse_err));
+                return;
+            }
+            const auto * ids_v = body.find("ids");
+            const auto * pos_v = body.find("positions");
+            if (!ids_v || !ids_v->is_array() || ids_v->as_array().size() < 2 ||
+                !pos_v || !pos_v->is_array() || pos_v->as_array().empty()) {
+                conn.send_json(400, "Bad Request", make_error_json("Require non-empty 'ids' (>=2) and 'positions'"));
+                return;
+            }
+            std::vector<int32_t> ids;
+            ids.reserve(ids_v->as_array().size());
+            for (const auto & x : ids_v->as_array()) ids.push_back(static_cast<int32_t>(x.as_int()));
+            std::vector<int32_t> positions;
+            positions.reserve(pos_v->as_array().size());
+            for (const auto & x : pos_v->as_array()) positions.push_back(static_cast<int32_t>(x.as_int()));
+
+            if (ids.size() > effective_ctx) {
+                conn.send_json(400, "Bad Request", make_error_json("Sequence exceeds effective_ctx"));
+                return;
+            }
+            if (const auto * vh = body.find("vocab_sha256"); vh && vh->is_string() && !vh->as_string().empty()) {
+                if (vh->as_string() != manifest_data.vocab_sha256) {
+                    conn.send_json(400, "Bad Request", make_error_json("vocab_sha256 mismatch"));
+                    return;
+                }
+            }
+
+            std::string suite_name = jstr(body, "suite", "forced");
+            std::string case_id    = jstr(body, "case_id", "case");
+            std::string out_root   = jstr(body, "trace_dir", cfg_.eval.trace_dir);
+            std::string exec_mode  = jstr(body, "execution_mode", "prefill_batch");
+            size_t      prefill_n  = static_cast<size_t>(jint(body, "prefill_len", static_cast<int>(ids.size())));
+            if (prefill_n == 0 || prefill_n > ids.size()) prefill_n = ids.size();
+
+            std::vector<std::string> req_tensors;
+            if (const auto * tv = body.find("tensors"); tv && tv->is_array()) {
+                for (const auto & t : tv->as_array()) {
+                    if (t.is_string()) req_tensors.push_back(t.as_string());
+                }
+            }
+            auto wants_tensor = [&](const std::string & name) {
+                return std::find(req_tensors.begin(), req_tensors.end(), name) != req_tensors.end();
+            };
+
+            // Cold reset across all pipeline stages
+            reasoning_.reset_kv_cache();
+            responding_.reset();
+            cached_tokens.clear();
+            if (comm_) comm_->reset_traffic_stats();
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+            wire_tap_.set_active_case(case_id);
+            wire_tap_.reset_counters();
+#endif
+
+            std::vector<float> H_0;
+            if (!perception_.embed_tokens(ids, H_0)) {
+                conn.send_json(500, "Internal Server Error", make_error_json("embed_tokens failed", "server_error"));
+                return;
+            }
+            const size_t d_model = static_cast<size_t>(reasoning_.get_config().d_model);
+            std::vector<float> all_final_hidden(ids.size() * d_model, 0.0f);
+            std::vector<float> all_head_boundary;
+            if (cfg_.eval.trace_activations) all_head_boundary.resize(ids.size() * d_model, 0.0f);
+
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+            reasoner::DiagnosticCaptureRequest h_dreq;
+            reasoner::DiagnosticCaptureResult  h_dres;
+            for (const auto & t : req_tensors) {
+                if (t.rfind("block_", 0) == 0) h_dreq.global_layers.push_back(std::atoi(t.c_str() + 6));
+            }
+            for (int l : cfg_.eval.trace_layers) {
+                if (std::find(h_dreq.global_layers.begin(), h_dreq.global_layers.end(), l) == h_dreq.global_layers.end()) {
+                    h_dreq.global_layers.push_back(l);
+                }
+            }
+            for (int32_t p : positions) h_dreq.batch_positions.push_back(static_cast<size_t>(p));
+            h_dreq.enabled = !h_dreq.global_layers.empty();
+            if (h_dreq.enabled) reasoning_.set_diagnostic_capture(&h_dreq, &h_dres);
+#endif
+
+            bool step_ok = true;
+            const size_t max_chunk = 512;
+            uint32_t step_counter = 0;
+
+            auto run_chunk = [&](size_t offset, size_t len, uint32_t step_id) -> bool {
+                std::vector<float> ch_H(
+                    H_0.begin() + static_cast<std::ptrdiff_t>(offset * d_model),
+                    H_0.begin() + static_cast<std::ptrdiff_t>((offset + len) * d_model));
+                std::vector<int32_t> ch_pos(len);
+                for (size_t i = 0; i < len; ++i) ch_pos[i] = static_cast<int32_t>(offset + i);
+                DistributedStepResult sres;
+                if (!execute_distributed_step(ch_H, ch_pos, len, step_id, sess_hash, inter_dtype, sres)) {
+                    return false;
+                }
+                if (sres.all_hidden.size() != len * d_model) {
+                    return false;
+                }
+                std::memcpy(all_final_hidden.data() + offset * d_model,
+                            sres.all_hidden.data(), len * d_model * sizeof(float));
+                if (!all_head_boundary.empty() && sres.head_boundary_out.size() == len * d_model) {
+                    std::memcpy(all_head_boundary.data() + offset * d_model,
+                                sres.head_boundary_out.data(), len * d_model * sizeof(float));
+                }
+                return true;
+            };
+
+            if (exec_mode == "prefill_then_decode" && prefill_n < ids.size()) {
+                for (size_t off = 0; off < prefill_n && step_ok; off += max_chunk) {
+                    const size_t len = std::min(max_chunk, prefill_n - off);
+                    step_ok = run_chunk(off, len, step_counter++);
+                }
+                for (size_t p = prefill_n; p < ids.size() && step_ok; ++p) {
+                    step_ok = run_chunk(p, 1, step_counter++);
+                }
+            } else {
+                for (size_t off = 0; off < ids.size() && step_ok; off += max_chunk) {
+                    const size_t len = std::min(max_chunk, ids.size() - off);
+                    // Keep step_id=0 on chunk 0 so prefill lossless compression triggers!
+                    step_ok = run_chunk(off, len, step_counter++);
+                }
+            }
+
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+            reasoning_.set_diagnostic_capture(nullptr, nullptr);
+#endif
+            if (!step_ok) {
+                conn.send_json(500, "Internal Server Error",
+                               make_error_json("Distributed forced_tokens step failed", "server_error"));
+                return;
+            }
+
+            const size_t vocab_size = responding_.get_lm_head().get_vocab_size();
+            const size_t n_pos      = positions.size();
+            const bool save_logits  = wants_tensor("logits") || cfg_.eval.trace_logits;
+            std::vector<double> target_logprobs(n_pos, 0.0);
+            std::vector<float>  all_logits;
+            if (save_logits) all_logits.resize(n_pos * vocab_size);
+            std::vector<float>  row_logits;
+            double total_nll = 0.0;
+
+            for (size_t idx = 0; idx < n_pos; ++idx) {
+                const int32_t p = positions[idx];
+                if (p < 0 || static_cast<size_t>(p + 1) >= ids.size()) {
+                    conn.send_json(400, "Bad Request", make_error_json("Position out of range"));
+                    return;
+                }
+                const float * h_ptr = all_final_hidden.data() + static_cast<size_t>(p) * d_model;
+                if (!responding_.project_logits(h_ptr, row_logits)) {
+                    conn.send_json(500, "Internal Server Error", make_error_json("project_logits failed", "server_error"));
+                    return;
+                }
+                const double lp = eval::compute_target_logprob_f64(row_logits.data(), vocab_size, ids[p + 1]);
+                target_logprobs[idx] = lp;
+                total_nll -= lp;
+                if (save_logits) {
+                    std::memcpy(all_logits.data() + idx * vocab_size, row_logits.data(), vocab_size * sizeof(float));
+                }
+            }
+
+            std::string saved_path;
+            if (!out_root.empty()) {
+                eval::NpzWriter npz;
+                npz.add_i32("ids", ids.data(), { ids.size() });
+                npz.add_i32("positions", positions.data(), { n_pos });
+                npz.add_utf32_scalar("vocab_sha256", manifest_data.vocab_sha256);
+                npz.add_f64("target_logprobs", target_logprobs.data(), { n_pos });
+                if (wants_tensor("embedding") || cfg_.eval.trace_activations) {
+                    std::vector<float> emb(n_pos * d_model);
+                    for (size_t idx = 0; idx < n_pos; ++idx) {
+                        std::memcpy(emb.data() + idx * d_model,
+                                    H_0.data() + static_cast<size_t>(positions[idx]) * d_model,
+                                    d_model * sizeof(float));
+                    }
+                    npz.add_f32("embedding", emb.data(), { n_pos, d_model });
+                }
+                if (wants_tensor("final_norm") || cfg_.eval.trace_activations) {
+                    std::vector<float> fn(n_pos * d_model);
+                    for (size_t idx = 0; idx < n_pos; ++idx) {
+                        std::memcpy(fn.data() + idx * d_model,
+                                    all_final_hidden.data() + static_cast<size_t>(positions[idx]) * d_model,
+                                    d_model * sizeof(float));
+                    }
+                    npz.add_f32("final_norm", fn.data(), { n_pos, d_model });
+                }
+                if (!all_head_boundary.empty()) {
+                    std::vector<float> bnd(n_pos * d_model);
+                    for (size_t idx = 0; idx < n_pos; ++idx) {
+                        std::memcpy(bnd.data() + idx * d_model,
+                                    all_head_boundary.data() + static_cast<size_t>(positions[idx]) * d_model,
+                                    d_model * sizeof(float));
+                    }
+                    npz.add_f32("boundary_out_L" + std::to_string(stage_.layer_end),
+                                bnd.data(), { n_pos, d_model });
+                }
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+                for (const auto & kv : h_dres.layer_outputs) {
+                    if (kv.second.size() == n_pos * d_model) {
+                        npz.add_f32("block_" + std::to_string(kv.first), kv.second.data(), { n_pos, d_model });
+                    }
+                }
+#endif
+                if (save_logits) {
+                    npz.add_f32("logits", all_logits.data(), { n_pos, vocab_size });
+                }
+                saved_path = out_root + "/" + suite_name + "/" + case_id + ".npz";
+                if (!npz.save(saved_path)) {
+                    conn.send_json(500, "Internal Server Error", make_error_json("Failed to save NPZ", "server_error"));
+                    return;
+                }
+            }
+
+            CommTrafficStats tstats = comm_ ? comm_->get_traffic_stats() : CommTrafficStats{};
+            JsonValue resp = JsonValue::object();
+            resp.set("ok", JsonValue::from_bool(true));
+            resp.set("case_id", JsonValue::from_string(case_id));
+            resp.set("n_positions", JsonValue::from_int(static_cast<int64_t>(n_pos)));
+            resp.set("nll", JsonValue::from_double(total_nll));
+            resp.set("vocab_sha256", JsonValue::from_string(manifest_data.vocab_sha256));
+            resp.set("tx_bytes", JsonValue::from_int(static_cast<int64_t>(tstats.tx_bytes)));
+            resp.set("rx_bytes", JsonValue::from_int(static_cast<int64_t>(tstats.rx_bytes)));
+            resp.set("tx_packets", JsonValue::from_int(static_cast<int64_t>(tstats.tx_packets)));
+            resp.set("rx_packets", JsonValue::from_int(static_cast<int64_t>(tstats.rx_packets)));
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+            resp.set("wire_tapped_sends", JsonValue::from_int(static_cast<int64_t>(wire_tap_.send_count())));
+            resp.set("wire_compressed_sends", JsonValue::from_int(static_cast<int64_t>(wire_tap_.compressed_send_count())));
+#endif
+            if (!saved_path.empty()) resp.set("trace_path", JsonValue::from_string(saved_path));
+            JsonValue lps = JsonValue::array();
+            for (double lp : target_logprobs) lps.push_back(JsonValue::from_double(lp));
+            resp.set("target_logprobs", std::move(lps));
+            conn.send_json(200, "OK", resp.dump());
             return;
         }
 
@@ -2336,22 +2773,24 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
             return;
         }
 
-        // Distributed KV Cache Prefix Reuse (Zero-RPC via pos_ids[0])
+        // Distributed KV Cache Prefix Reuse (disabled when --no-prefix-cache is set)
         size_t prefix_len = 0;
-        const size_t max_reusable = (p_out.n_tokens > 1) ? (p_out.n_tokens - 1) : 0;
-        while (prefix_len < max_reusable && prefix_len < cached_tokens.size() &&
-               cached_tokens[prefix_len] == p_out.token_ids[prefix_len]) {
-            ++prefix_len;
-        }
-        if (reasoning_.get_config().is_hybrid_ssm()) {
-            const size_t n_past = reasoning_.get_kv_cache().get_n_past();
-            if (prefix_len < n_past) {
-                if (reasoning_.has_recurrent_checkpoint() &&
-                    reasoning_.recurrent_checkpoint_pos() > 0 &&
-                    prefix_len >= reasoning_.recurrent_checkpoint_pos()) {
-                    prefix_len = reasoning_.recurrent_checkpoint_pos();
-                } else {
-                    prefix_len = 0;
+        if (cfg_.eval.prefix_cache_enabled) {
+            const size_t max_reusable = (p_out.n_tokens > 1) ? (p_out.n_tokens - 1) : 0;
+            while (prefix_len < max_reusable && prefix_len < cached_tokens.size() &&
+                   cached_tokens[prefix_len] == p_out.token_ids[prefix_len]) {
+                ++prefix_len;
+            }
+            if (reasoning_.get_config().is_hybrid_ssm()) {
+                const size_t n_past = reasoning_.get_kv_cache().get_n_past();
+                if (prefix_len < n_past) {
+                    if (reasoning_.has_recurrent_checkpoint() &&
+                        reasoning_.recurrent_checkpoint_pos() > 0 &&
+                        prefix_len >= reasoning_.recurrent_checkpoint_pos()) {
+                        prefix_len = reasoning_.recurrent_checkpoint_pos();
+                    } else {
+                        prefix_len = 0;
+                    }
                 }
             }
         }

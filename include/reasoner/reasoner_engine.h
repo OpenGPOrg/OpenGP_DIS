@@ -11,6 +11,9 @@
 #include "reasoner/weight_store.h"
 #include "reasoner/kv_cache.h"
 #include "reasoner/recurrent_cache.h"
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+#include "reasoner/diagnostics.h"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -119,6 +122,13 @@ public:
     int                get_active_threads() const { return active_threads_; }
     size_t             get_ctx_size() const { return active_ctx_size_; }
     size_t             get_scratch_bytes() const { return peak_scratch_bytes_; }
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+    void set_diagnostic_capture(const DiagnosticCaptureRequest * req,
+                                DiagnosticCaptureResult *        res) {
+        diag_req_ = req;
+        diag_res_ = res;
+    }
+#endif
 
 private:
     void cleanup();
@@ -190,6 +200,10 @@ private:
     size_t              active_prefill_chunk_size_ = 512;
     size_t              peak_scratch_bytes_        = 0;
     bool                is_initialized_            = false;
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+    const DiagnosticCaptureRequest * diag_req_     = nullptr;
+    DiagnosticCaptureResult *        diag_res_     = nullptr;
+#endif
 };
 
 } // namespace reasoner

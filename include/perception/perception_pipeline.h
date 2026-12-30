@@ -49,6 +49,18 @@ public:
     // Single-token embedding helper for Phase 3 Autoregressive Decode loop
     bool embed_token(int32_t token_id, float * out_vec) const;
 
+    // Multi-token embedding helper (applies exact architecture scaling, e.g. Gemma sqrt(d_model))
+    bool embed_tokens(const std::vector<int32_t> & token_ids, std::vector<float> & out_H_0) const;
+
+    // Format chat messages using model's native PromptTemplate (for tokenization parity checks)
+    std::string format_messages(const std::vector<ChatMessage> & messages,
+                                bool                             enable_thinking = true) const;
+
+    // Tokenize raw or pre-formatted text without applying a chat template
+    bool tokenize_raw(const std::string &    text,
+                      std::vector<int32_t> & out_ids,
+                      bool                   add_bos = true) const;
+
     const TokenizerConfig & get_config() const { return config_; }
     const BpeEngine &       get_bpe_engine() const { return bpe_engine_; }
     const EmbedTable &      get_embed_table() const { return embed_table_; }

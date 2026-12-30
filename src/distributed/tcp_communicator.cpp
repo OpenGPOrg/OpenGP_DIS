@@ -1,5 +1,6 @@
 #include "distributed/tcp_communicator.h"
 #include "distributed/activation_codec.h"
+#include "distributed/eval_tracer.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -308,6 +309,15 @@ bool Ipv4TcpCommunicator::send_packet(const std::string & peer_node_id, const Wi
             const uint64_t total_frame = frame.header.size() + body_bytes;
             tx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);
             tx_packets_.fetch_add(1, std::memory_order_relaxed);
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+            if (wire_tap_ && wire_tap_->is_enabled()) {
+                wire_tap_->record_send(
+                    peer_node_id, msg.step_id, msg.next_layer,
+                    static_cast<uint8_t>(msg.msg_type), static_cast<uint8_t>(msg.dtype),
+                    msg.payload.data(), msg.payload.size(), body.size(),
+                    frame.compressed.empty() ? "raw" : "split_zstd");
+            }
+#endif
             return true;
         }
 
@@ -434,6 +444,15 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
         drop_peer_conn(expected_peer_id, conn);
         return false;
     }
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+    if (wire_tap_ && wire_tap_->is_enabled()) {
+        wire_tap_->record_recv(
+            expected_peer_id, out_msg.step_id, out_msg.next_layer,
+            static_cast<uint8_t>(out_msg.msg_type), static_cast<uint8_t>(out_msg.dtype),
+            out_msg.payload.data(), out_msg.payload.size(), payload_bytes,
+            (hdr[4] == 2) ? "split_zstd" : "raw", true);
+    }
+#endif
     const uint64_t total_frame =
         40ULL + static_cast<uint64_t>(n_pos) * sizeof(int32_t) + static_cast<uint64_t>(payload_bytes);
     rx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);

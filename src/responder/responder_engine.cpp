@@ -71,6 +71,31 @@ int32_t RespondingEngine::sample_next(const float *                hidden_vec,
     return sampler_.sample(logits_buf_, recent_tokens);
 }
 
+bool RespondingEngine::project_logits(const float * hidden_vec, std::vector<float> & out_logits) {
+    if (!is_initialized_ || !hidden_vec) return false;
+    return lm_head_.project(hidden_vec, out_logits);
+}
+
+bool RespondingEngine::verify_argmax_parity(const float *        hidden_vec,
+                                            int32_t &            out_project_argmax,
+                                            int32_t &            out_device_argmax,
+                                            std::vector<float> * out_logits) {
+    out_project_argmax = -1;
+    out_device_argmax  = -1;
+    if (!is_initialized_ || !hidden_vec) return false;
+    std::vector<float> local_logits;
+    std::vector<float> & buf = out_logits ? *out_logits : local_logits;
+    if (!lm_head_.project(hidden_vec, buf) || buf.empty()) return false;
+    auto it = std::max_element(buf.begin(), buf.end());
+    out_project_argmax = static_cast<int32_t>(std::distance(buf.begin(), it));
+    if (lm_head_.supports_argmax()) {
+        out_device_argmax = lm_head_.project_argmax(hidden_vec);
+        return out_device_argmax == out_project_argmax;
+    }
+    out_device_argmax = out_project_argmax;
+    return true;
+}
+
 bool RespondingEngine::is_stop_token(int32_t token_id) const {
     return std::find(eot_token_ids_.begin(), eot_token_ids_.end(), token_id) != eot_token_ids_.end();
 }

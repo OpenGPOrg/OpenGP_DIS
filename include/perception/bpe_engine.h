@@ -40,6 +40,7 @@ public:
     // Direct string lookup
     int32_t token_to_id(const std::string & token) const;
     std::string id_to_token(int32_t id) const;
+    const std::vector<std::string> & vocab_tokens() const { return id_to_vocab_; }
 
     const std::unordered_map<uint8_t, std::string> & byte_to_unicode() const { return byte_to_unicode_; }
     const std::unordered_map<std::string, uint8_t> & unicode_to_byte() const { return unicode_to_byte_; }

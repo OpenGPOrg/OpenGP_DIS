@@ -139,6 +139,69 @@ bool decode_final_hidden(const WireActivationMsg & msg,
     return true;
 }
 
+WireActivationMsg encode_eval_final_batch(const std::vector<float> &   hidden_states,
+                                          const std::vector<int32_t> & pos_ids,
+                                          size_t                       n_tokens,
+                                          size_t                       d_model,
+                                          uint64_t                     session_id,
+                                          uint32_t                     step_id,
+                                          uint32_t                     next_layer,
+                                          WireDtype                    dtype) {
+    WireActivationMsg msg;
+    msg.msg_type           = WireMsgType::ACT_EVAL_FINAL_BATCH;
+    msg.dtype              = dtype;
+    msg.final_norm_applied = true;
+    msg.session_id         = session_id;
+    msg.step_id            = step_id;
+    msg.n_tokens           = static_cast<uint32_t>(n_tokens);
+    msg.d_model            = static_cast<uint32_t>(d_model);
+    msg.next_layer         = next_layer;
+    msg.pos_ids            = pos_ids;
+
+    const size_t n_elems = n_tokens * d_model;
+    if (dtype == WireDtype::FP16) {
+        msg.payload.resize(n_elems * sizeof(ggml_fp16_t));
+        if (n_elems > 0) {
+            ggml_fp32_to_fp16_row(hidden_states.data(),
+                                  reinterpret_cast<ggml_fp16_t *>(msg.payload.data()),
+                                  static_cast<int64_t>(n_elems));
+        }
+    } else {
+        msg.payload.resize(n_elems * sizeof(float));
+        if (n_elems > 0) {
+            std::memcpy(msg.payload.data(), hidden_states.data(), msg.payload.size());
+        }
+    }
+    return msg;
+}
+
+bool decode_eval_final_batch(const WireActivationMsg & msg,
+                             std::vector<float> &      out_hidden_states,
+                             std::vector<int32_t> &    out_pos_ids,
+                             size_t &                  out_n_tokens,
+                             size_t &                  out_d_model) {
+    const size_t n_elems = static_cast<size_t>(msg.n_tokens) * static_cast<size_t>(msg.d_model);
+    const size_t elem_sz = (msg.dtype == WireDtype::FP16) ? sizeof(ggml_fp16_t) : sizeof(float);
+    if (msg.msg_type != WireMsgType::ACT_EVAL_FINAL_BATCH ||
+        msg.n_tokens == 0 || msg.payload.size() != n_elems * elem_sz) {
+        return false;
+    }
+    out_n_tokens = msg.n_tokens;
+    out_d_model  = msg.d_model;
+    out_pos_ids  = msg.pos_ids;
+    out_hidden_states.resize(n_elems);
+    if (n_elems > 0) {
+        if (msg.dtype == WireDtype::FP16) {
+            ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(msg.payload.data()),
+                                  out_hidden_states.data(),
+                                  static_cast<int64_t>(n_elems));
+        } else {
+            std::memcpy(out_hidden_states.data(), msg.payload.data(), msg.payload.size());
+        }
+    }
+    return true;
+}
+
 WireActivationMsg encode_ack(uint64_t session_id,
                              uint32_t step_id,
                              uint32_t next_layer,

@@ -47,7 +47,15 @@ void print_usage(const char * prog) {
               << "Server Options (--role server):\n"
               << "  --host <ip>              HTTP bind IP (default: 0.0.0.0)\n"
               << "  --port <N>               HTTP listen port (default: 8080)\n"
-              << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n";
+              << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n"
+              << "  --no-prefix-cache        Disable KV prefix reuse across requests (cold evaluation)\n\n"
+              << "Evaluation & Diagnostics (opt-in):\n"
+              << "  --eval-mode              Enable batch final-hidden return & eval trace endpoints\n"
+              << "  --trace-dir <dir>        Directory for NPZ traces and wire dumps\n"
+              << "  --trace-layers <csv>     Comma-separated global layer indices to capture\n"
+              << "  --trace-logits           Save full-vocabulary FP32 logits in NPZ traces\n"
+              << "  --trace-activations      Save embeddings, boundary activations, and final_norm\n"
+              << "  --trace-wire             Record pre/post-compression wire bytes for audit-wire\n";
 }
 } // namespace
 
@@ -105,6 +113,23 @@ int main(int argc, char ** argv) {
         else if (arg == "--host")           { popts.http_host = need("--host"); }
         else if (arg == "--port")           { popts.http_port = std::atoi(need("--port").c_str()); }
         else if (arg == "--no-think")       { popts.enable_thinking = false; }
+        else if (arg == "--no-prefix-cache") { cfg.eval.prefix_cache_enabled = false; }
+        else if (arg == "--eval-mode")      { cfg.eval.enabled = true; }
+        else if (arg == "--trace-dir")      { cfg.eval.trace_dir = need("--trace-dir"); }
+        else if (arg == "--trace-logits")   { cfg.eval.trace_logits = true; }
+        else if (arg == "--trace-activations") { cfg.eval.trace_activations = true; }
+        else if (arg == "--trace-wire")     { cfg.eval.trace_wire = true; }
+        else if (arg == "--trace-layers") {
+            std::string csv = need("--trace-layers");
+            size_t pos = 0;
+            while (pos < csv.size()) {
+                size_t comma = csv.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+                if (!tok.empty()) cfg.eval.trace_layers.push_back(std::atoi(tok.c_str()));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
         else {
             std::cerr << "[-] Unknown argument: " << arg << "\n";
             return 1;

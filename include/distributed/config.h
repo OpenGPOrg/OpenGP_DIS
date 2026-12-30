@@ -73,12 +73,23 @@ struct PassiveCheckpointConfig {
     int         recovery_wait_ms  = 60000;
 };
 
+struct EvalConfig {
+    bool             enabled              = false;
+    bool             prefix_cache_enabled = true;
+    std::string      trace_dir;
+    std::vector<int> trace_layers;
+    bool             trace_logits         = false;
+    bool             trace_activations    = false;
+    bool             trace_wire           = false;
+};
+
 struct ExecutorConfig {
     CoordinatorConfig       coordinator;
     NodeConfig              node;
     CommunicatorConfig      communicator;
     FaultDetectionConfig    fault_detection;
     PassiveCheckpointConfig passive_checkpoint;
+    EvalConfig              eval;
 
     static bool load_from_file(const std::string & path, ExecutorConfig & out, std::string & err);
 };

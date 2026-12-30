@@ -3,6 +3,7 @@
 #include "distributed/communicator.h"
 #include "distributed/config.h"
 #include "distributed/control_client.h"
+#include "distributed/eval_tracer.h"
 #include "distributed/fault_detector.h"
 #include "distributed/passive_checkpoint.h"
 #include "distributed/system_probe.h"
@@ -10,6 +11,7 @@
 #include "perception/perception_pipeline.h"
 #include "reasoner/reasoner_engine.h"
 #include "responder/responder_engine.h"
+#include "server/eval_manifest.h"
 #include "server/mini_json.h"
 
 #include <atomic>
@@ -63,6 +65,10 @@ struct DistributedStepResult {
     bool               has_sampled_token = false;
     int32_t            sampled_token     = -1;
     std::vector<float> last_hidden;
+    std::vector<float> all_hidden;      // Populated in eval mode for multi-token steps [n_tokens * d_model]
+    size_t             n_tokens          = 0;
+    size_t             d_model           = 0;
+    std::vector<float> head_boundary_out; // Optional Head boundary output before wire encoding
 };
 
 class DistributedExecutor {
@@ -134,6 +140,10 @@ private:
     std::mutex                     ws_send_mu_;
     WsControlClient                ws_;
     std::unique_ptr<ICommunicator> comm_;
+    WireAuditTap                   wire_tap_;
+    std::string                    pipeline_planner_;
+    std::vector<server::StageManifestEntry> pipeline_stages_;
+    uint64_t                       worker_eval_seq_ = 0;
 
     std::mutex                     engine_mu_;
     StageAssignment                stage_;

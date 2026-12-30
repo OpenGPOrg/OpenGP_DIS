@@ -5,6 +5,24 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Optional evaluation diagnostics (zero runtime overhead when OFF)
+option(OPENGP_ENABLE_DIAGNOSTICS "Enable opt-in numerical and wire evaluation diagnostics" OFF)
+execute_process(
+    COMMAND git rev-parse --short=12 HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE OPENGP_GIT_COMMIT
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+if(NOT OPENGP_GIT_COMMIT)
+    set(OPENGP_GIT_COMMIT "unknown")
+endif()
+add_compile_definitions(OPENGP_GIT_COMMIT="${OPENGP_GIT_COMMIT}")
+if(OPENGP_ENABLE_DIAGNOSTICS)
+    add_compile_definitions(OPENGP_ENABLE_DIAGNOSTICS=1)
+    message(STATUS "OpenGP: Evaluation diagnostics ENABLED (OPENGP_ENABLE_DIAGNOSTICS=ON)")
+endif()
+
 # -----------------------------------------------------------------------------
 # 1. Self-Contained Vendor: GGML & GGUF (In-Tree)
 # -----------------------------------------------------------------------------
@@ -20,6 +38,7 @@ include_directories(
 # 2. Modular Perception Engine Core Library
 # -----------------------------------------------------------------------------
 add_library(opengp_perception_core STATIC
+    src/common/eval_utils.cpp
     src/perception/tokenizer_config.cpp
     src/perception/prompt_template.cpp
     src/perception/dynamic_regex.cpp
@@ -103,6 +122,7 @@ set(OPENGP_DISTRIBUTED_SOURCES
     src/distributed/system_probe.cpp
     src/distributed/communicator.cpp
     src/distributed/activation_codec.cpp
+    src/distributed/eval_tracer.cpp
     src/distributed/tcp_connection.cpp
     src/distributed/tcp_communicator.cpp
     src/distributed/fault_detector.cpp

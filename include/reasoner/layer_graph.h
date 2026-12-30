@@ -6,6 +6,7 @@
 #include "reasoner/kv_cache.h"
 #include "reasoner/recurrent_cache.h"
 
+#include <utility>
 #include <vector>
 
 namespace opengp {
@@ -19,6 +20,10 @@ struct LayerGraphIO {
     struct ggml_tensor * kq_mask_swa = nullptr; // [n_kv_read, n_tokens] (F32 or F16, sliding-window causal mask)
     struct ggml_tensor * H_out       = nullptr; // [d_model, n_tokens] (F32)
     struct ggml_cgraph * graph       = nullptr;
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+    // Optional post-layer residual output tensors (global_layer_idx, tensor) marked ggml_set_output()
+    std::vector<std::pair<int, struct ggml_tensor *>> captured_layers;
+#endif
 };
 
 // Safe node/tensor arena sizing for dense, hybrid SSM, and sparse MoE computation graphs
@@ -49,6 +54,9 @@ struct FusedGraphOptions {
     bool apply_final_norm    = false; // Fuse output_norm RMSNorm at the tail of the graph
     int  pad_kv_stride       = 0;     // Pad FlashAttention KV read length to multiple (e.g. 256 for CUDA fast path)
     int  global_layer_offset = 0;     // layer_range.start for per-layer SWA/head_dim lookup on sliced stages
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+    std::vector<int> capture_global_layers; // Optional global layer indices to expose via ggml_set_output()
+#endif
 };
 
 // Build final RMSNorm graph (output_norm.weight) applied to residual stream H_{L}

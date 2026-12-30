@@ -719,6 +719,15 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
     fopts.apply_final_norm    = apply_final_norm;
     fopts.pad_kv_stride       = active_pad_kv_stride();
     fopts.global_layer_offset = layer_range_.start;
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+    if (diag_req_ && diag_req_->enabled && diag_res_) {
+        for (int gl : diag_req_->global_layers) {
+            if (gl >= layer_range_.start && gl < layer_range_.start + n_fused) {
+                fopts.capture_global_layers.push_back(gl);
+            }
+        }
+    }
+#endif
 
     int desired_n_kv_read = static_cast<int>(n_total);
     if (fopts.use_flash_attn && fopts.pad_kv_stride > 0) {
@@ -730,7 +739,12 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
     }
 
     // Reuse cached 1-token decode graph when topology & KV read length are invariant (CUDA Graphs / Vulkan)
-    const bool can_cache_decode = (n_tokens == 1 && fopts.use_set_rows && fopts.pad_kv_stride > 0);
+    bool can_cache_decode = (n_tokens == 1 && fopts.use_set_rows && fopts.pad_kv_stride > 0);
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+    if (!fopts.capture_global_layers.empty()) {
+        can_cache_decode = false;
+    }
+#endif
 
     struct ggml_context * temp_gctx = nullptr;
     LayerGraphIO *        io_ptr    = nullptr;
@@ -887,6 +901,34 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
 
         ggml_backend_tensor_get_async(backend_, io.H_out, H_out, 0, n_tokens * d_model * sizeof(float));
         ggml_backend_synchronize(backend_);
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+        if (diag_req_ && diag_req_->enabled && diag_res_ && !io.captured_layers.empty()) {
+            std::vector<size_t> matched_idx;
+            for (size_t i = 0; i < n_tokens; ++i) {
+                if (diag_req_->batch_positions.empty()) {
+                    matched_idx.push_back(i);
+                } else {
+                    const size_t abs_p = static_cast<size_t>(pos_ids[i]);
+                    if (std::find(diag_req_->batch_positions.begin(),
+                                  diag_req_->batch_positions.end(), abs_p) != diag_req_->batch_positions.end()) {
+                        matched_idx.push_back(i);
+                    }
+                }
+            }
+            if (!matched_idx.empty()) {
+                std::vector<float> tmp_layer(n_tokens * d_model);
+                diag_res_->d_model = d_model;
+                for (const auto & kv : io.captured_layers) {
+                    ggml_backend_tensor_get(kv.second, tmp_layer.data(), 0, n_tokens * d_model * sizeof(float));
+                    auto & dst = diag_res_->layer_outputs[kv.first];
+                    for (size_t idx : matched_idx) {
+                        const float * row = tmp_layer.data() + idx * d_model;
+                        dst.insert(dst.end(), row, row + d_model);
+                    }
+                }
+            }
+        }
+#endif
     } catch (const std::exception & e) {
         std::fprintf(stderr, "[-] ReasoningEngine: Fused graph exception: %s\n", e.what());
         if (temp_gctx) ggml_free(temp_gctx);
@@ -982,6 +1024,24 @@ bool ReasoningEngine::forward_batch(const float *     H_0,
                                             output.H_L.data(), peak_scratch_bytes_)) {
             return false;
         }
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+        if (diag_req_ && diag_req_->enabled && diag_res_) {
+            diag_res_->d_model = d_model;
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const bool take = diag_req_->batch_positions.empty() ||
+                    std::find(diag_req_->batch_positions.begin(),
+                              diag_req_->batch_positions.end(),
+                              static_cast<size_t>(pos_ids[i])) != diag_req_->batch_positions.end();
+                if (take) {
+                    diag_res_->n_captured++;
+                    if (need_final_norm && diag_req_->capture_final_norm) {
+                        const float * row = output.H_L.data() + i * d_model;
+                        diag_res_->final_norm.insert(diag_res_->final_norm.end(), row, row + d_model);
+                    }
+                }
+            }
+        }
+#endif
 
         kv_cache_.advance(n_tokens);
 
@@ -1005,6 +1065,24 @@ bool ReasoningEngine::forward_batch(const float *     H_0,
                                       nullptr, n_tokens, n_past, output.H_L.data())) {
             return false;
         }
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+        if (diag_req_ && diag_req_->enabled && diag_res_) {
+            diag_res_->d_model = d_model;
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const bool take = diag_req_->batch_positions.empty() ||
+                    std::find(diag_req_->batch_positions.begin(),
+                              diag_req_->batch_positions.end(),
+                              static_cast<size_t>(pos_ids[i])) != diag_req_->batch_positions.end();
+                if (take) {
+                    diag_res_->n_captured++;
+                    if (need_final_norm && diag_req_->capture_final_norm) {
+                        const float * row = output.H_L.data() + i * d_model;
+                        diag_res_->final_norm.insert(diag_res_->final_norm.end(), row, row + d_model);
+                    }
+                }
+            }
+        }
+#endif
 
         kv_cache_.advance(n_tokens);
 
@@ -1072,6 +1150,25 @@ bool ReasoningEngine::forward_batch(const float *     H_0,
             return false;
         }
         output.layer_l2_norms[local_l] = compute_l2_norm(H_next->data() + last_token_off, d_model);
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+        if (diag_req_ && diag_req_->enabled && diag_res_) {
+            const int global_l = layer_range_.start + local_l;
+            if (diag_req_->wants_layer(global_l)) {
+                diag_res_->d_model = d_model;
+                auto & dst = diag_res_->layer_outputs[global_l];
+                for (size_t i = 0; i < n_tokens; ++i) {
+                    const bool take = diag_req_->batch_positions.empty() ||
+                        std::find(diag_req_->batch_positions.begin(),
+                                  diag_req_->batch_positions.end(),
+                                  static_cast<size_t>(pos_ids[i])) != diag_req_->batch_positions.end();
+                    if (take) {
+                        const float * row = H_next->data() + i * d_model;
+                        dst.insert(dst.end(), row, row + d_model);
+                    }
+                }
+            }
+        }
+#endif
         std::swap(H_curr, H_next);
     }
 
@@ -1110,6 +1207,25 @@ bool ReasoningEngine::forward_batch(const float *     H_0,
     } else {
         output.H_L = std::move(*H_curr);
     }
+
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+    if (diag_req_ && diag_req_->enabled && diag_res_) {
+        diag_res_->d_model = d_model;
+        for (size_t i = 0; i < n_tokens; ++i) {
+            const bool take = diag_req_->batch_positions.empty() ||
+                std::find(diag_req_->batch_positions.begin(),
+                          diag_req_->batch_positions.end(),
+                          static_cast<size_t>(pos_ids[i])) != diag_req_->batch_positions.end();
+            if (take) {
+                diag_res_->n_captured++;
+                if (need_final_norm && diag_req_->capture_final_norm) {
+                    const float * row = output.H_L.data() + i * d_model;
+                    diag_res_->final_norm.insert(diag_res_->final_norm.end(), row, row + d_model);
+                }
+            }
+        }
+    }
+#endif
 
     kv_cache_.advance(n_tokens);
 

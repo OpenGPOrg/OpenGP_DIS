@@ -129,5 +129,43 @@ bool PerceptionPipeline::embed_token(int32_t token_id, float * out_vec) const {
     return embed_table_.gather_and_dequant({ token_id }, out_vec, scale);
 }
 
+bool PerceptionPipeline::embed_tokens(const std::vector<int32_t> & token_ids,
+                                      std::vector<float> &         out_H_0) const {
+    if (!is_initialized_ || token_ids.empty()) return false;
+    const size_t d_model = embed_table_.get_d_model();
+    out_H_0.resize(token_ids.size() * d_model);
+    float scale = 1.0f;
+    if (config_.general_architecture.find("gemma") != std::string::npos ||
+        config_.model_architecture.find("gemma") != std::string::npos) {
+        scale = std::sqrt(static_cast<float>(d_model));
+    }
+    return embed_table_.gather_and_dequant(token_ids, out_H_0.data(), scale);
+}
+
+std::string PerceptionPipeline::format_messages(const std::vector<ChatMessage> & messages,
+                                                bool                             enable_thinking) const {
+    return PromptTemplate::format_messages(config_, messages, enable_thinking);
+}
+
+bool PerceptionPipeline::tokenize_raw(const std::string &    text,
+                                      std::vector<int32_t> & out_ids,
+                                      bool                   add_bos) const {
+    if (!is_initialized_) return false;
+    if (config_.tokenizer_type == TokenizerType::SPM_UNIGRAM) {
+        out_ids = bpe_engine_.tokenize_spm(text, config_.add_space_prefix);
+    } else if (config_.escape_whitespaces) {
+        out_ids = bpe_engine_.tokenize_escaped_bpe(text, config_.add_space_prefix);
+    } else {
+        out_ids = bpe_engine_.tokenize_bpe(text, regex_chunker_, nullptr);
+    }
+    if (add_bos && config_.bos_token_id >= 0 &&
+        (out_ids.empty() || out_ids[0] != config_.bos_token_id)) {
+        if (config_.add_bos_token || config_.chat_template.empty()) {
+            out_ids.insert(out_ids.begin(), config_.bos_token_id);
+        }
+    }
+    return true;
+}
+
 } // namespace perception
 } // namespace opengp

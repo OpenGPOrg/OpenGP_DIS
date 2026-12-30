@@ -15,15 +15,18 @@ namespace opengp {
 namespace distributed {
 
 enum class WireMsgType : uint8_t {
-    ACT_INTERMEDIATE  = 1, // Layer boundary ActivationPacket -> next peer during prefil it may send multi token packet along with pos
-    ACT_FINAL_HIDDEN  = 2, // Tail -> Head [1 x d_model] last-token hidden state it is became a special type since it only sends 1 token size packet without pos
-    ACT_ACK           = 3, // Pre-compute receiver -> sender liveness ACK (4-byte packet_id in payload, 44B total on wire)
-    ACT_TAIL_REPLAY   = 4, // Recovery: upstream prev_node -> replacement node unflushed tail (hydrate KV only, do not forward)
-    ACT_SAMPLED_TOKEN = 5  // Tail -> Head 4-byte sampled int32 token ID (when lm_head + sampler run on Tail)
+    ACT_INTERMEDIATE     = 1, // Layer boundary ActivationPacket -> next peer during prefil it may send multi token packet along with pos
+    ACT_FINAL_HIDDEN     = 2, // Tail -> Head [1 x d_model] last-token hidden state it is became a special type since it only sends 1 token size packet without pos
+    ACT_ACK              = 3, // Pre-compute receiver -> sender liveness ACK (4-byte packet_id in payload, 44B total on wire)
+    ACT_TAIL_REPLAY      = 4, // Recovery: upstream prev_node -> replacement node unflushed tail (hydrate KV only, do not forward)
+    ACT_SAMPLED_TOKEN    = 5, // Tail -> Head 4-byte sampled int32 token ID (when lm_head + sampler run on Tail)
+    ACT_EVAL_FINAL_BATCH = 6  // Eval-only: Tail -> Head [n_tokens x d_model] final hidden states in final_dtype
 };
 
 inline bool is_final_response_msg(WireMsgType t) {
-    return t == WireMsgType::ACT_FINAL_HIDDEN || t == WireMsgType::ACT_SAMPLED_TOKEN;
+    return t == WireMsgType::ACT_FINAL_HIDDEN ||
+           t == WireMsgType::ACT_SAMPLED_TOKEN ||
+           t == WireMsgType::ACT_EVAL_FINAL_BATCH;
 }
 
 enum class WireDtype : uint8_t { // it need to be selected via configuraion
@@ -67,6 +70,21 @@ bool decode_activation_packet(const WireActivationMsg &  msg,
 bool decode_final_hidden(const WireActivationMsg & msg,
                          std::vector<float> &      out_hidden_vec);
 
+WireActivationMsg encode_eval_final_batch(const std::vector<float> &   hidden_states,
+                                          const std::vector<int32_t> & pos_ids,
+                                          size_t                       n_tokens,
+                                          size_t                       d_model,
+                                          uint64_t                     session_id,
+                                          uint32_t                     step_id,
+                                          uint32_t                     next_layer,
+                                          WireDtype                    dtype);
+
+bool decode_eval_final_batch(const WireActivationMsg & msg,
+                             std::vector<float> &      out_hidden_states,
+                             std::vector<int32_t> &    out_pos_ids,
+                             size_t &                  out_n_tokens,
+                             size_t &                  out_d_model);
+
 // Tiny 44-byte pre-compute acknowledgement (4-byte little-endian packet_id in payload)
 WireActivationMsg encode_ack(uint64_t session_id,
                              uint32_t step_id,
@@ -102,10 +120,15 @@ struct CommTrafficStats {
     uint64_t rx_packets = 0;
 };
 
+class WireAuditTap;
+
 // Abstract node_id-addressed peer communicator (IPv4 TCP | libp2p)
 class ICommunicator {
 public:
     virtual ~ICommunicator() = default;
+
+    void set_wire_tap(WireAuditTap * tap) { wire_tap_ = tap; }
+    WireAuditTap * get_wire_tap() const { return wire_tap_; }
 
     // Optional early host initialization before Coordinator REGISTER (so advertised_endpoint() is known).
     virtual bool pre_register_init(const CommunicatorConfig & cfg) { (void)cfg; return true; }
@@ -155,6 +178,7 @@ public:
 protected:
     bool compress_to(const std::string & peer) const;
     bool decompress_from(const std::string & peer) const;
+    WireAuditTap * wire_tap_ = nullptr;
 
 private:
     mutable std::mutex codec_mu_;

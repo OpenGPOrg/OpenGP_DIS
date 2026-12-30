@@ -1,5 +1,6 @@
 #include "distributed/libp2p_communicator.h"
 #include "distributed/activation_codec.h"
+#include "distributed/eval_tracer.h"
 #include "libopengp_libp2p.h" // for distinctiveness indicate each usage of each methods exported by vender (bridge-libp2p) by an indicator  like "go-libp2p-bridge"
 
 #include <cstdio>
@@ -168,6 +169,16 @@ bool Libp2pCommunicator::send_packet(const std::string & peer_node_id, const Wir
     if (ack_bytes) *ack_bytes = framed.size() - frame.header.size();
     tx_bytes_.fetch_add(framed.size(), std::memory_order_relaxed);
     tx_packets_.fetch_add(1, std::memory_order_relaxed);
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+    if (wire_tap_ && wire_tap_->is_enabled()) {
+        const auto & body = frame.payload(msg);
+        wire_tap_->record_send(
+            peer_node_id, msg.step_id, msg.next_layer,
+            static_cast<uint8_t>(msg.msg_type), static_cast<uint8_t>(msg.dtype),
+            msg.payload.data(), msg.payload.size(), body.size(),
+            frame.compressed.empty() ? "raw" : "split_zstd");
+    }
+#endif
     return true;
 }
 
@@ -200,13 +211,25 @@ bool Libp2pCommunicator::recv_packet(const std::string & expected_peer_id,
         return false; // 1 = clean timeout, -1 = error
     }
 
+    const bool was_compressed = (raw_len >= 40 && raw_buf[4] == 2);
+    uint32_t wire_pay_bytes = 0;
+    if (raw_len >= 40) std::memcpy(&wire_pay_bytes, raw_buf + 36, 4);
     bool ok = deserialize_wire_msg(raw_buf, static_cast<size_t>(raw_len), max_bytes, out_msg,
-                                   raw_len >= 40 && raw_buf[4] == 2 && decompress_from(expected_peer_id));
+                                   was_compressed && decompress_from(expected_peer_id));
     if (!ok) std::fprintf(stderr, "[-] libp2p: invalid activation frame\n");
     if (raw_buf) std::free(raw_buf);
     if (ok) {
         rx_bytes_.fetch_add(static_cast<uint64_t>(raw_len), std::memory_order_relaxed);
         rx_packets_.fetch_add(1, std::memory_order_relaxed);
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+        if (wire_tap_ && wire_tap_->is_enabled()) {
+            wire_tap_->record_recv(
+                expected_peer_id, out_msg.step_id, out_msg.next_layer,
+                static_cast<uint8_t>(out_msg.msg_type), static_cast<uint8_t>(out_msg.dtype),
+                out_msg.payload.data(), out_msg.payload.size(), wire_pay_bytes,
+                was_compressed ? "split_zstd" : "raw", true);
+        }
+#endif
     }
     return ok;
 }

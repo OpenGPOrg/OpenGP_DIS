@@ -41,6 +41,15 @@ public:
     // Project hidden_vec [d_model] to logits, apply Sampler, and return chosen Token ID
     int32_t sample_next(const float * hidden_vec, const std::vector<int32_t> & recent_tokens);
 
+    // Production LM-head full-vocabulary FP32 logit projection (same backend/weights as inference)
+    bool project_logits(const float * hidden_vec, std::vector<float> & out_logits);
+
+    // Diagnostic parity check: verifies argmax(project_logits) == lm_head_.project_argmax()
+    bool verify_argmax_parity(const float * hidden_vec,
+                              int32_t &     out_project_argmax,
+                              int32_t &     out_device_argmax,
+                              std::vector<float> * out_logits = nullptr);
+
     // Dynamic EOT check against TokenizerConfig::eot_token_ids (model-agnostic)
     bool is_stop_token(int32_t token_id) const;
 

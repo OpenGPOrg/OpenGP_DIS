@@ -1044,6 +1044,19 @@ LayerGraphIO build_fused_layers_graph(struct ggml_context *                     
         // Expand per layer to keep topological ordering strict across state writes
         H_cur = build_ffn_residual(ctx, io.graph, cfg, w, H_mid, n_tokens, opts.use_swiglu);
         ggml_build_forward_expand(io.graph, H_cur);
+#ifdef OPENGP_ENABLE_DIAGNOSTICS
+        if (!opts.capture_global_layers.empty()) {
+            for (int req_l : opts.capture_global_layers) {
+                if (req_l == global_l) {
+                    struct ggml_tensor * tap = ggml_dup(ctx, H_cur);
+                    ggml_set_output(tap);
+                    ggml_build_forward_expand(io.graph, tap);
+                    io.captured_layers.push_back({ global_l, tap });
+                    break;
+                }
+            }
+        }
+#endif
     }
 
     if (opts.apply_final_norm && output_norm) {
