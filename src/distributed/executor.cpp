@@ -933,6 +933,13 @@ bool DistributedExecutor::handle_control_message(const JsonValue & msg,
         bool ok = false;
         if (comm_ && !target.empty()) {
             ok = comm_->reconnect_peer(target);
+            // Coordinator only sends RECONNECT_PEER when the peer is alive via WS and failover is
+            // being avoided. Clear session_faulted_ (unless awaiting stage-replacement tail replay)
+            // so transient relay/P2P glitches recover instead of wedging subsequent steps.
+            if (ok && !awaiting_tail_replay_.load() && session_faulted_.load()) {
+                fault_detector_.reset_session(stage_.session_id);
+                session_faulted_.store(false);
+            }
             if (ok && session_fd_cfg_.peer_ping_enabled && comm_->supports_peer_monitor() &&
                 !session_faulted_.load()) {
                 comm_->start_peer_monitor(target, session_fd_cfg_.peer_ping_interval_ms,

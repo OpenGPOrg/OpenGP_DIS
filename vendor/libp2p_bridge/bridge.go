@@ -104,10 +104,39 @@ func (n *nodeInstance) getInbox(pid peer.ID) chan []byte {
 	return ch
 }
 
+type activityReader struct {
+	r         io.Reader
+	n         *nodeInstance
+	remotePID peer.ID
+	lastTouch time.Time
+}
+
+func (a *activityReader) Read(p []byte) (int, error) {
+	k, err := a.r.Read(p)
+	if k > 0 {
+		now := time.Now()
+		// Throttle lock updates during large relayed prefills while still proving the peer
+		// is actively streaming bytes so peer_ping_timeout cannot false-fire mid-frame.
+		if a.lastTouch.IsZero() || now.Sub(a.lastTouch) >= 250*time.Millisecond {
+			a.lastTouch = now
+			a.n.mu.Lock()
+			if a.n.lastActivity != nil {
+				a.n.lastActivity[a.remotePID] = now
+			}
+			a.n.mu.Unlock()
+		}
+	}
+	return k, err
+}
+
 func (n *nodeInstance) handleStream(s network.Stream) {
 	remotePID := s.Conn().RemotePeer()
 	ch := n.getInbox(remotePID)
-	reader := bufio.NewReaderSize(s, 64*1024)
+	reader := &activityReader{
+		r:         bufio.NewReaderSize(s, 64*1024),
+		n:         n,
+		remotePID: remotePID,
+	}
 	var lenBuf [4]byte
 
 	defer s.Close()
