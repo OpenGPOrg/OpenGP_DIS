@@ -76,7 +76,17 @@ std::string Libp2pCommunicator::advertised_endpoint() const {
 
 bool Libp2pCommunicator::init(const CommunicatorConfig & cfg, const std::string & self_node_id) {
     self_node_id_ = self_node_id;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        frame_limits_                   = FrameLimits{};
+        frame_limits_.max_payload_bytes = static_cast<size_t>(cfg.max_message_mb) * 1024ULL * 1024ULL;
+    }
     return ensure_host_started(cfg);
+}
+
+void Libp2pCommunicator::set_frame_limits(const FrameLimits & limits) {
+    std::lock_guard<std::mutex> lk(mu_);
+    frame_limits_ = limits;
 }
 
 void Libp2pCommunicator::update_peer_directory(const std::unordered_map<std::string, std::string> & id_to_endpoint) {
@@ -166,22 +176,31 @@ bool Libp2pCommunicator::send_packet(const std::string & peer_node_id, const Wir
 }
 
 bool Libp2pCommunicator::recv_packet(const std::string & expected_peer_id,
-                                       WireActivationMsg & out_msg,
-                                       int                 timeout_ms) {
-    if (handle_ < 0) return false;
+                                     WireActivationMsg & out_msg,
+                                     int                 timeout_ms,
+                                     RecvStatus *        out_status) {
+    auto set_st = [&](RecvStatus st) {
+        if (out_status) *out_status = st;
+    };
+    if (handle_ < 0) {
+        set_st(RecvStatus::TRANSPORT_ERROR);
+        return false;
+    }
 
     std::string remote_pid;
+    FrameLimits limits;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = node_to_peer_id_.find(expected_peer_id);
         if (it == node_to_peer_id_.end()) {
+            set_st(RecvStatus::TRANSPORT_ERROR);
             return false;
         }
         remote_pid = it->second;
+        limits     = frame_limits_;
     }
 
-    const size_t max_bytes = static_cast<size_t>(cfg_.max_message_mb) * 1024ULL * 1024ULL + (8ULL * 1024ULL * 1024ULL);
-    const int eff_timeout  = (timeout_ms >= 0) ? timeout_ms : cfg_.io_timeout_ms;
+    const int eff_timeout = (timeout_ms >= 0) ? timeout_ms : cfg_.io_timeout_ms;
 
     uint8_t * raw_buf = nullptr;
     int       raw_len = 0;
@@ -191,14 +210,18 @@ bool Libp2pCommunicator::recv_packet(const std::string & expected_peer_id,
                                 &raw_len,
                                 eff_timeout);
     if (rc != 0) {
-        return false; // 1 = clean timeout, -1 = error
+        set_st(rc == 1 ? RecvStatus::TIMEOUT : RecvStatus::TRANSPORT_ERROR);
+        return false;
     }
 
-    bool ok = deserialize_wire_msg(raw_buf, static_cast<size_t>(raw_len), max_bytes, out_msg);
+    bool ok = deserialize_wire_msg(raw_buf, static_cast<size_t>(raw_len), limits, out_msg);
     if (raw_buf) std::free(raw_buf);
     if (ok) {
         rx_bytes_.fetch_add(static_cast<uint64_t>(raw_len), std::memory_order_relaxed);
         rx_packets_.fetch_add(1, std::memory_order_relaxed);
+        set_st(RecvStatus::OK);
+    } else {
+        set_st(RecvStatus::MALFORMED_FRAME);
     }
     return ok;
 }

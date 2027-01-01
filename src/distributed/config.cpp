@@ -138,6 +138,18 @@ bool ExecutorConfig::load_from_file(const std::string & path, ExecutorConfig & o
         out.attack.seed         = read_u32(atk, "seed", out.attack.seed);
     }
 
+    if (const JsonValue * sec = root.find("security")) {
+        out.security.mode                   = read_str(sec, "mode", out.security.mode);
+        out.security.sig_alg                = read_str(sec, "sig_alg", out.security.sig_alg);
+        out.security.prefill_watchdog_ms    = std::max(500, read_int(sec, "prefill_watchdog_ms", out.security.prefill_watchdog_ms));
+        out.security.decode_watchdog_ms     = std::max(500, read_int(sec, "decode_watchdog_ms", out.security.decode_watchdog_ms));
+        out.security.challenge_deadline_ms  = std::max(500, read_int(sec, "challenge_deadline_ms", out.security.challenge_deadline_ms));
+        out.security.max_ws_witness_bytes   = std::max(65536, read_int(sec, "max_ws_witness_bytes", out.security.max_ws_witness_bytes));
+        out.security.max_edge_challenges    = std::max(1, read_int(sec, "max_edge_challenges", out.security.max_edge_challenges));
+        out.security.edge_decay_clean_steps = std::max(1, read_int(sec, "edge_decay_clean_steps", out.security.edge_decay_clean_steps));
+        out.security.max_session_recoveries = std::max(0, read_int(sec, "max_session_recoveries", out.security.max_session_recoveries));
+    }
+
     return true;
 }
 

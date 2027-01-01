@@ -3,6 +3,7 @@
 #include "distributed/communicator.h"
 #include "distributed/config.h"
 #include "distributed/control_client.h"
+#include "distributed/pipeline_auth.h"
 #include "distributed/system_probe.h"
 #include "perception/perception_pipeline.h"
 #include "reasoner/reasoner_engine.h"
@@ -90,9 +91,18 @@ private:
     void start_worker_data_thread();
     void stop_worker_data_thread();
     void worker_data_loop();
+    bool head_execute_distributed_step(const std::vector<float> &   h_in,
+                                       const std::vector<int32_t> & pos_ids,
+                                       size_t                       n_tok,
+                                       uint32_t                     turn_id,
+                                       uint32_t                     step_id,
+                                       std::vector<float> &         out_last_hidden);
 
     ExecutorConfig                     cfg_;
     CommunicatorConfig                 session_comm_cfg_;
+    SecurityConfig                     session_sec_cfg_;
+    SessionSecurityContext             sec_ctx_;
+    NodeKeyRing                        key_ring_;
     HardwareProfile                    hw_;
     std::map<std::string, std::string> models_map_;
     std::string                        self_node_id_;
@@ -101,6 +111,12 @@ private:
     std::unique_ptr<ICommunicator> comm_;
 
     std::mutex                     engine_mu_;
+    std::mutex                     step_state_mu_;
+    bool                           worker_has_started_       = false;
+    uint32_t                       worker_last_turn_         = 0;
+    uint32_t                       worker_next_step_         = 0;
+    uint32_t                       worker_min_accepted_turn_ = 0;
+
     StageAssignment                stage_;
     bool                           stage_loaded_ = false;
     reasoner::ReasoningEngine      reasoning_;

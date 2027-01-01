@@ -100,6 +100,7 @@ set(OPENGP_DISTRIBUTED_SOURCES
     src/server/http_server.cpp
     src/distributed/config.cpp
     src/distributed/system_probe.cpp
+    src/distributed/pipeline_auth.cpp
     src/distributed/communicator.cpp
     src/distributed/tcp_communicator.cpp
     src/distributed/control_client.cpp
@@ -150,9 +151,10 @@ if (OPENGP_LIBP2P_ENABLED)
 endif()
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
 add_library(opengp_distributed_core STATIC ${OPENGP_DISTRIBUTED_SOURCES})
 
-target_link_libraries(opengp_distributed_core PUBLIC opengp_responder_core Threads::Threads)
+target_link_libraries(opengp_distributed_core PUBLIC opengp_responder_core OpenSSL::Crypto Threads::Threads)
 
 if (OPENGP_LIBP2P_ENABLED)
     add_dependencies(opengp_distributed_core opengp_libp2p_bridge)
@@ -165,4 +167,10 @@ add_executable(opengp_executor src/distributed/main_executor.cpp)
 target_link_libraries(opengp_executor PRIVATE opengp_distributed_core)
 if (OPENGP_LIBP2P_ENABLED)
     set_target_properties(opengp_executor PROPERTIES BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+
+add_executable(opengp_ogpa_test src/distributed/test_ogpa_v2.cpp)
+target_link_libraries(opengp_ogpa_test PRIVATE opengp_distributed_core)
+if (OPENGP_LIBP2P_ENABLED)
+    set_target_properties(opengp_ogpa_test PROPERTIES BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}")
 endif()

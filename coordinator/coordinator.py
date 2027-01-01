@@ -8,11 +8,12 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import websockets
 
 from layer_planner import NodeCandidate, PlannedStage, plan_pipeline_stages
+from ogpa_crypto import parse_sig_alg, sig_alg_name, validate_public_key
 
 logging.basicConfig(
     level=logging.INFO,
@@ -30,6 +31,7 @@ class ConnectedNode:
     hardware: Dict[str, Any]
     available_models: List[str]
     contribution_pct: float
+    pubkeys: Dict[str, str] = field(default_factory=dict)  # alg_name -> lowercase hex
     state: str = "IDLE"
     last_seen: float = field(default_factory=time.monotonic)
     session_id: str = ""
@@ -54,14 +56,28 @@ class ConnectedNode:
         )
 
 
+@dataclass
+class ActiveSession:
+    session_id: str
+    head_node_id: str
+    model_id: str
+    d_model: int
+    n_layers: int
+    requested_ctx_size: int
+    security_mode: str
+    sig_alg: str
+    stages: List[PlannedStage]
+    aborted: bool = False
+
+
 class CoordinatorServer:
     def __init__(self, stale_timeout_sec: float = 20.0, heartbeat_interval_sec: float = 5.0) -> None:
         self.stale_timeout_sec = stale_timeout_sec
         self.heartbeat_interval_sec = heartbeat_interval_sec
         self._seq = 0
         self._nodes: Dict[str, ConnectedNode] = {}
-        self._pending: Dict[str, asyncio.Future] = {}
-        self._sessions: Dict[str, List[PlannedStage]] = {}
+        self._pending: Dict[str, Tuple[str, asyncio.Future]] = {}
+        self._sessions: Dict[str, ActiveSession] = {}
 
     def _next_node_id(self) -> str:
         self._seq += 1
@@ -75,12 +91,18 @@ class CoordinatorServer:
         req["request_id"] = req_id
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
-        self._pending[req_id] = fut
+        self._pending[req_id] = (node.node_id, fut)
         try:
             await self._send_json(node.ws, req)
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
             self._pending.pop(req_id, None)
+
+    def _fail_pending_for_node(self, node_id: str, reason: str) -> None:
+        for req_id, (owner_id, fut) in list(self._pending.items()):
+            if owner_id == node_id and not fut.done():
+                fut.set_exception(ConnectionError(reason))
+                self._pending.pop(req_id, None)
 
     def _prune_stale_nodes(self) -> None:
         now = time.monotonic()
@@ -88,6 +110,7 @@ class CoordinatorServer:
         for nid in stale:
             log.warning("Removing stale node %s (no heartbeat > %.1fs)", nid, self.stale_timeout_sec)
             self._nodes.pop(nid, None)
+            self._fail_pending_for_node(nid, f"Node {nid} became stale")
 
     async def handle_ws(self, ws: Any, path: str = "/") -> None:
         node_id: Optional[str] = None
@@ -99,24 +122,53 @@ class CoordinatorServer:
                     log.warning("Invalid JSON from %s", node_id or "unknown")
                     continue
 
+                if not isinstance(msg, dict):
+                    continue
+
                 req_id = msg.get("request_id")
                 if req_id and req_id in self._pending:
-                    fut = self._pending.get(req_id)
-                    if fut and not fut.done():
+                    owner_id, fut = self._pending[req_id]
+                    if node_id is None or node_id != owner_id:
+                        log.warning(
+                            "Ignoring spoofed RPC response req_id=%s from ws=%s (expected %s)",
+                            req_id,
+                            node_id,
+                            owner_id,
+                        )
+                        continue
+                    if not fut.done():
                         fut.set_result(msg)
                     continue
 
                 mtype = msg.get("type", "")
                 if mtype == "REGISTER":
+                    if node_id is not None:
+                        log.warning("Ignoring duplicate REGISTER on already-bound ws=%s", node_id)
+                        await self._send_json(
+                            ws,
+                            {"type": "REGISTER_ERROR", "error": "Connection is already registered"},
+                        )
+                        continue
                     node_id = await self._on_register(ws, msg)
                 elif mtype == "HEARTBEAT":
-                    await self._on_heartbeat(msg)
+                    if node_id is None:
+                        continue
+                    await self._on_heartbeat(node_id, msg)
                 elif mtype == "INFERENCE_REQUEST":
-                    asyncio.create_task(self._on_inference_request(msg))
+                    if node_id is None:
+                        await self._send_json(
+                            ws, {"type": "PIPELINE_ERROR", "error": "Must REGISTER before INFERENCE_REQUEST"}
+                        )
+                        continue
+                    asyncio.create_task(self._on_inference_request(node_id, msg))
                 elif mtype == "RESET_SESSION":
-                    asyncio.create_task(self._on_session_broadcast(msg, "RESET_SESSION"))
+                    if node_id is None:
+                        continue
+                    asyncio.create_task(self._on_session_broadcast(node_id, msg, "RESET_SESSION"))
                 elif mtype == "UNLOAD_STAGE":
-                    asyncio.create_task(self._on_session_broadcast(msg, "UNLOAD_STAGE"))
+                    if node_id is None:
+                        continue
+                    asyncio.create_task(self._on_session_broadcast(node_id, msg, "UNLOAD_STAGE"))
                 elif mtype == "LIST_NODES":
                     self._prune_stale_nodes()
                     await self._send_json(
@@ -132,6 +184,7 @@ class CoordinatorServer:
                                     "free_vram_mb": round(n.hardware.get("free_vram_bytes", 0) / 1048576.0, 1),
                                     "models": n.available_models,
                                     "state": n.state,
+                                    "sig_algs": sorted(n.pubkeys.keys()),
                                 }
                                 for n in self._nodes.values()
                             ],
@@ -145,9 +198,69 @@ class CoordinatorServer:
             if node_id and self._nodes.get(node_id) and self._nodes[node_id].ws is ws:
                 log.info("Node disconnected: %s", node_id)
                 self._nodes.pop(node_id, None)
+                self._fail_pending_for_node(node_id, f"Node {node_id} disconnected")
 
-    async def _on_register(self, ws: Any, msg: Dict[str, Any]) -> str:
-        node_id = msg.get("node_id") or self._next_node_id()
+    def _parse_and_validate_pubkeys(self, msg: Dict[str, Any]) -> Tuple[bool, Dict[str, str], str]:
+        parsed: Dict[str, str] = {}
+
+        raw_map = msg.get("pubkeys")
+        if raw_map is not None:
+            if not isinstance(raw_map, dict):
+                return False, {}, "'pubkeys' must be an object mapping alg -> hex"
+            for alg_k, pk_hex in raw_map.items():
+                if not isinstance(pk_hex, str):
+                    return False, {}, f"Public key for {alg_k!r} must be hex string"
+                try:
+                    alg_id = parse_sig_alg(alg_k)
+                    cname = sig_alg_name(alg_id)
+                    pk_bytes = bytes.fromhex(pk_hex)
+                except ValueError as exc:
+                    return False, {}, f"Invalid key entry for {alg_k!r}: {exc}"
+                if not validate_public_key(alg_id, pk_bytes):
+                    return False, {}, f"Public key failed canonical/curve validation for {cname}"
+                parsed[cname] = pk_bytes.hex()
+
+        single_pk = msg.get("pubkey")
+        if single_pk is not None and single_pk != "":
+            if not isinstance(single_pk, str):
+                return False, {}, "'pubkey' must be a hex string"
+            alg_raw = msg.get("sig_alg", "ed448")
+            try:
+                alg_id = parse_sig_alg(alg_raw)
+                cname = sig_alg_name(alg_id)
+                pk_bytes = bytes.fromhex(single_pk)
+            except ValueError as exc:
+                return False, {}, f"Invalid sig_alg/pubkey: {exc}"
+            if not validate_public_key(alg_id, pk_bytes):
+                return False, {}, f"Public key failed canonical/curve validation for {cname}"
+            if cname in parsed and parsed[cname] != pk_bytes.hex():
+                return False, {}, f"Conflicting pubkey entries for {cname}"
+            parsed[cname] = pk_bytes.hex()
+
+        return True, parsed, ""
+
+    async def _on_register(self, ws: Any, msg: Dict[str, Any]) -> Optional[str]:
+        requested_id = str(msg.get("node_id", "")).strip()
+        if requested_id:
+            if requested_id in self._nodes:
+                log.warning("Rejected REGISTER attempting to overwrite active node_id='%s'", requested_id)
+                await self._send_json(
+                    ws,
+                    {"type": "REGISTER_ERROR", "error": f"node_id '{requested_id}' is already active"},
+                )
+                return None
+            node_id = requested_id
+        else:
+            node_id = self._next_node_id()
+            while node_id in self._nodes:
+                node_id = self._next_node_id()
+
+        ok_pk, pubkeys, pk_err = self._parse_and_validate_pubkeys(msg)
+        if not ok_pk:
+            log.warning("Rejected REGISTER for %s: %s", node_id, pk_err)
+            await self._send_json(ws, {"type": "REGISTER_ERROR", "error": pk_err})
+            return None
+
         endpoint = str(msg.get("listen_endpoint", ""))
         hw = dict(msg.get("hardware", {}))
         models = list(msg.get("available_models", []))
@@ -160,13 +273,14 @@ class CoordinatorServer:
             hardware=hw,
             available_models=models,
             contribution_pct=pct,
+            pubkeys=pubkeys,
         )
         self._nodes[node_id] = node
 
         vram_mb = hw.get("free_vram_bytes", 0) / (1024.0 * 1024.0)
         ram_mb = hw.get("free_ram_bytes", 0) / (1024.0 * 1024.0)
         log.info(
-            "Registered %s (%s | %s | free_vram=%.1f MB | free_ram=%.1f MB | endpoint=%s | models=%s)",
+            "Registered %s (%s | %s | free_vram=%.1f MB | free_ram=%.1f MB | endpoint=%s | models=%s | sig_algs=%s)",
             node_id,
             hw.get("backend_kind", "CPU"),
             hw.get("device_name", ""),
@@ -174,6 +288,7 @@ class CoordinatorServer:
             ram_mb,
             endpoint,
             models,
+            sorted(pubkeys.keys()),
         )
 
         await self._send_json(
@@ -186,9 +301,12 @@ class CoordinatorServer:
         )
         return node_id
 
-    async def _on_heartbeat(self, msg: Dict[str, Any]) -> None:
-        nid = msg.get("node_id", "")
-        node = self._nodes.get(nid)
+    async def _on_heartbeat(self, ws_node_id: str, msg: Dict[str, Any]) -> None:
+        claimed_id = str(msg.get("node_id", "")).strip()
+        if claimed_id and claimed_id != ws_node_id:
+            log.warning("Ignoring spoofed HEARTBEAT claiming node_id='%s' from ws='%s'", claimed_id, ws_node_id)
+            return
+        node = self._nodes.get(ws_node_id)
         if not node:
             return
         node.last_seen = time.monotonic()
@@ -196,11 +314,20 @@ class CoordinatorServer:
         node.session_id = str(msg.get("session_id", node.session_id))
         node.vram_used_bytes = int(msg.get("vram_used_bytes", node.vram_used_bytes))
 
-    async def _on_inference_request(self, msg: Dict[str, Any]) -> None:
-        head_id = str(msg.get("node_id", ""))
+    async def _on_inference_request(self, ws_node_id: str, msg: Dict[str, Any]) -> None:
+        claimed_head = str(msg.get("node_id", "")).strip()
+        if claimed_head and claimed_head != ws_node_id:
+            log.warning(
+                "Ignoring spoofed INFERENCE_REQUEST claiming head='%s' from ws='%s'",
+                claimed_head,
+                ws_node_id,
+            )
+            return
+
+        head_id = ws_node_id
         model_id = str(msg.get("model_id", ""))
         req_ctx = int(msg.get("requested_ctx_size", 512))
-        session_cfg = msg.get("session_config") or {}
+        session_cfg = dict(msg.get("session_config") or {})
         kv_prec = str(session_cfg.get("kv_precision") or msg.get("kv_precision", "f16"))
         min_nodes = int(msg.get("min_nodes", 1))
         wait_timeout = float(msg.get("wait_timeout_sec", 30.0))
@@ -209,14 +336,38 @@ class CoordinatorServer:
         if not head:
             return
 
+        sec_cfg = dict(session_cfg.get("security") or {})
+        sec_mode = str(sec_cfg.get("mode", "none")).strip().lower()
+        if sec_mode not in ("none", "strict"):
+            await self._send_json(
+                head.ws, {"type": "PIPELINE_ERROR", "error": f"Invalid security.mode '{sec_mode}'"}
+            )
+            return
+
+        sig_alg_str = str(sec_cfg.get("sig_alg", "ed448")).strip().lower()
+        if sec_mode == "strict":
+            try:
+                sig_alg_id = parse_sig_alg(sig_alg_str)
+                sig_alg_str = sig_alg_name(sig_alg_id)
+                if sig_alg_str == "ml-dsa-44":
+                    raise ValueError("ml-dsa-44 is reserved and not yet active")
+            except ValueError as exc:
+                await self._send_json(head.ws, {"type": "PIPELINE_ERROR", "error": str(exc)})
+                return
+            sec_cfg["sig_alg"] = sig_alg_str
+            session_cfg["security"] = sec_cfg
+
         # Wait briefly if user starts Head before Worker finishes booting
         deadline = time.monotonic() + wait_timeout
         eligible: List[ConnectedNode] = []
         while True:
             self._prune_stale_nodes()
             eligible = [
-                n for n in self._nodes.values()
-                if model_id in n.available_models and (n.node_id == head_id or n.state == "IDLE")
+                n
+                for n in self._nodes.values()
+                if model_id in n.available_models
+                and (n.node_id == head_id or n.state == "IDLE")
+                and (sec_mode != "strict" or sig_alg_str in n.pubkeys)
             ]
             if head in eligible and len(eligible) >= min_nodes:
                 break
@@ -225,10 +376,12 @@ class CoordinatorServer:
             await asyncio.sleep(0.25)
 
         if head not in eligible:
-            await self._send_json(
-                head.ws,
-                {"type": "PIPELINE_ERROR", "error": f"Head node {head_id} does not advertise model '{model_id}'"},
+            err_msg = (
+                f"Head node {head_id} lacks model '{model_id}' or valid '{sig_alg_str}' pubkey"
+                if sec_mode == "strict"
+                else f"Head node {head_id} does not advertise model '{model_id}'"
             )
+            await self._send_json(head.ws, {"type": "PIPELINE_ERROR", "error": err_msg})
             return
 
         if len(eligible) < min_nodes:
@@ -236,12 +389,12 @@ class CoordinatorServer:
                 head.ws,
                 {
                     "type": "PIPELINE_ERROR",
-                    "error": f"Only {len(eligible)} node(s) have '{model_id}', but min_nodes={min_nodes} requested",
+                    "error": f"Only {len(eligible)} eligible node(s) have '{model_id}', but min_nodes={min_nodes} requested",
                 },
             )
             return
 
-        # Inspect model header via Head (or any eligible node) — Coordinator holds zero GGUF files
+        # Inspect model header via Head — Coordinator holds zero GGUF files
         try:
             inspect_resp = await self._rpc(head, {"type": "INSPECT_MODEL", "model_id": model_id}, timeout=30.0)
         except Exception as exc:
@@ -256,6 +409,14 @@ class CoordinatorServer:
             return
 
         n_layers = int(inspect_resp["n_layers"])
+        d_model = int(inspect_resp.get("d_model", 0))
+        if sec_mode == "strict" and d_model <= 0:
+            await self._send_json(
+                head.ws,
+                {"type": "PIPELINE_ERROR", "error": "INSPECT_MODEL did not report valid d_model for strict mode"},
+            )
+            return
+
         layer_weights = [int(x) for x in inspect_resp.get("layer_weight_bytes", [])]
         kv_key = f"kv_bytes_per_tok_{kv_prec}"
         kv_per_tok = int(inspect_resp.get(kv_key, inspect_resp.get("kv_bytes_per_tok_f16", 0)))
@@ -270,10 +431,22 @@ class CoordinatorServer:
             requested_ctx_size=req_ctx,
         )
 
-        session_id = f"sess-{uuid.uuid4().hex[:12]}"
-        self._sessions[session_id] = stages
+        # Full 128-bit UUID4 session_id (Flaw #13)
+        session_id = f"sess-{uuid.uuid4().hex}"
+        session = ActiveSession(
+            session_id=session_id,
+            head_node_id=head_id,
+            model_id=model_id,
+            d_model=d_model,
+            n_layers=n_layers,
+            requested_ctx_size=req_ctx,
+            security_mode=sec_mode,
+            sig_alg=sig_alg_str,
+            stages=stages,
+        )
+        self._sessions[session_id] = session
 
-        # Phase A: Push Master's session_config so all nodes initialize the same transport & wire format
+        # Phase A: Push Master's session_config so all nodes initialize the same transport & security format
         async def prepare_one(st: PlannedStage) -> Dict[str, Any]:
             node = self._nodes[st.node_id]
             node.state = "ASSIGNED"
@@ -286,6 +459,7 @@ class CoordinatorServer:
             return await self._rpc(node, payload, timeout=45.0)
 
         def _release_session_nodes() -> None:
+            self._sessions.pop(session_id, None)
             for st in stages:
                 n = self._nodes.get(st.node_id)
                 if n and n.session_id == session_id:
@@ -313,16 +487,30 @@ class CoordinatorServer:
                 if node:
                     node.endpoint = ep
 
-        peer_dir = {st.node_id: st.endpoint for st in stages}
+        full_peer_dir = {st.node_id: st.endpoint for st in stages}
+        stages_roster = [
+            {
+                "node_id": st.node_id,
+                "pubkey": self._nodes[st.node_id].pubkeys.get(sig_alg_str, "") if st.node_id in self._nodes else "",
+                "layer_start": st.layer_start,
+                "layer_end": st.layer_end,
+                "is_head": st.is_head,
+                "is_tail": st.is_tail,
+            }
+            for st in stages
+        ]
 
         log.info(
-            "Matchmaking session=%s model=%s (L=%d, ctx=%d, kv=%s, transport=%s) across %d node(s):",
+            "Matchmaking session=%s model=%s (L=%d, d=%d, ctx=%d, kv=%s, transport=%s, security=%s/%s) across %d node(s):",
             session_id,
             model_id,
             n_layers,
+            d_model,
             req_ctx,
             kv_prec,
             (session_cfg.get("communicator") or {}).get("transport", "default"),
+            sec_mode,
+            sig_alg_str if sec_mode == "strict" else "none",
             len(stages),
         )
         for st in stages:
@@ -338,13 +526,20 @@ class CoordinatorServer:
                 st.endpoint,
             )
 
-        # Phase B: Assign stages in parallel and align effective_ctx_size = min(actual_ctx_size)
+        # Phase B: Assign stages in parallel with least-privilege peer_directory & full stages roster
         async def assign_one(st: PlannedStage) -> Dict[str, Any]:
             node = self._nodes[st.node_id]
+            adj_ids = {st.prev_node_id, st.next_node_id}
+            if st.is_tail:
+                adj_ids.add(st.head_node_id)
+            least_priv_dir = {nid: full_peer_dir[nid] for nid in adj_ids if nid in full_peer_dir}
             payload = {
                 "type": "ASSIGN_STAGE",
                 "session_id": session_id,
                 "model_id": model_id,
+                "d_model": d_model,
+                "n_layers": n_layers,
+                "sig_alg": sig_alg_str,
                 "layer_start": st.layer_start,
                 "layer_end": st.layer_end,
                 "apply_final_norm": st.apply_final_norm,
@@ -355,7 +550,8 @@ class CoordinatorServer:
                 "prev_node_id": st.prev_node_id,
                 "next_node_id": st.next_node_id,
                 "head_node_id": st.head_node_id,
-                "peer_directory": peer_dir,
+                "peer_directory": least_priv_dir,
+                "stages": stages_roster,
             }
             return await self._rpc(node, payload, timeout=180.0)
 
@@ -397,12 +593,38 @@ class CoordinatorServer:
             },
         )
 
-    async def _on_session_broadcast(self, msg: Dict[str, Any], action: str) -> None:
+    async def _on_session_broadcast(self, ws_node_id: str, msg: Dict[str, Any], action: str) -> None:
         session_id = str(msg.get("session_id", ""))
         req_id = msg.get("request_id", "")
-        stages = self._sessions.get(session_id, [])
-        if not stages:
+        session = self._sessions.get(session_id)
+        if not session:
             return
+        if ws_node_id != session.head_node_id:
+            log.warning(
+                "Rejected unauthorized %s for session=%s from ws='%s' (expected head='%s')",
+                action,
+                session_id,
+                ws_node_id,
+                session.head_node_id,
+            )
+            return
+
+        if action == "UNLOAD_STAGE":
+            session.aborted = True
+            head_node = self._nodes.get(session.head_node_id)
+            if head_node:
+                head_node.state = "IDLE"
+                head_node.session_id = ""
+
+        extra_fields: Dict[str, Any] = {}
+        if action == "RESET_SESSION" and "min_next_turn_id" in msg:
+            extra_fields["min_next_turn_id"] = int(msg["min_next_turn_id"])
+
+        target_stages = (
+            [st for st in session.stages if st.node_id != session.head_node_id]
+            if action == "UNLOAD_STAGE"
+            else list(session.stages)
+        )
 
         async def send_one(st: PlannedStage) -> Dict[str, Any]:
             node = self._nodes.get(st.node_id)
@@ -411,10 +633,11 @@ class CoordinatorServer:
             if action == "UNLOAD_STAGE":
                 node.state = "IDLE"
                 node.session_id = ""
-            return await self._rpc(node, {"type": action, "session_id": session_id}, timeout=30.0)
+            payload = {"type": action, "session_id": session_id, **extra_fields}
+            return await self._rpc(node, payload, timeout=30.0)
 
-        resps = await asyncio.gather(*(send_one(st) for st in stages), return_exceptions=True)
-        head = self._nodes.get(stages[0].head_node_id)
+        resps = await asyncio.gather(*(send_one(st) for st in target_stages), return_exceptions=True)
+        head = self._nodes.get(session.head_node_id)
         if head and req_id:
             ok = all(isinstance(r, dict) and r.get("ok", False) for r in resps)
             await self._send_json(

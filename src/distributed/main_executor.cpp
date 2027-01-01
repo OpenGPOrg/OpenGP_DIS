@@ -46,6 +46,11 @@ void print_usage(const char * prog) {
               << "  --host <ip>              HTTP bind IP (default: 0.0.0.0)\n"
               << "  --port <N>               HTTP listen port (default: 8080)\n"
               << "  --no-think               Disable thinking tags (<think>\\n\\n</think>) for Qwen3/3.5\n\n"
+              << "Security Options (OGPA v2 — Head session config):\n"
+              << "  --security <mode>        none | strict (default: none)\n"
+              << "  --sig-alg <alg>          ed448 | ecdsa-p384 | ed25519 (default: ed448)\n"
+              << "  --prefill-watchdog-ms <N> Head prefill watchdog in ms (default: 15000)\n"
+              << "  --decode-watchdog-ms <N>  Head decode watchdog in ms (default: 5000)\n\n"
               << "Experimental Attack Options (--role worker):\n"
               << "  --attack-mode <mode>     none | prefill_inflate | decode_inflate | kv_desync | omission_or_stall (default: none)\n"
               << "  --attack-extra-tokens <N> Extra synthetic tokens appended on inflate attacks (default: 0)\n"
@@ -109,6 +114,22 @@ int main(int argc, char ** argv) {
         else if (arg == "--host")           { popts.http_host = need("--host"); }
         else if (arg == "--port")           { popts.http_port = std::atoi(need("--port").c_str()); }
         else if (arg == "--no-think")       { popts.enable_thinking = false; }
+        else if (arg == "--security") {
+            cfg.security.mode = need("--security");
+            if (cfg.security.mode != "none" && cfg.security.mode != "strict") {
+                std::cerr << "[-] Invalid --security value '" << cfg.security.mode << "' (expected none or strict)\n";
+                return 1;
+            }
+        }
+        else if (arg == "--sig-alg") {
+            cfg.security.sig_alg = need("--sig-alg");
+        }
+        else if (arg == "--prefill-watchdog-ms") {
+            cfg.security.prefill_watchdog_ms = std::max(500, std::atoi(need("--prefill-watchdog-ms").c_str()));
+        }
+        else if (arg == "--decode-watchdog-ms") {
+            cfg.security.decode_watchdog_ms = std::max(500, std::atoi(need("--decode-watchdog-ms").c_str()));
+        }
         else if (arg == "--attack-mode") {
             cfg.attack.mode    = need("--attack-mode");
             cfg.attack.enabled = (!cfg.attack.mode.empty() && cfg.attack.mode != "none");

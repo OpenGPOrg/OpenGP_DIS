@@ -1,5 +1,6 @@
 #include "distributed/tcp_communicator.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -17,9 +18,7 @@ namespace distributed {
 
 namespace {
 
-constexpr uint32_t kHelloMagic   = 0x4850474FU; // "OGPH" little-endian
-constexpr uint32_t kFrameMagic   = 0x4150474FU; // "OGPA" little-endian
-constexpr uint8_t  kFrameVersion = 1;
+constexpr uint32_t kHelloMagic = 0x4850474FU; // "OGPH" little-endian
 
 bool parse_host_port(const std::string & endpoint, std::string & host, int & port) {
     size_t colon = endpoint.rfind(':');
@@ -29,10 +28,19 @@ bool parse_host_port(const std::string & endpoint, std::string & host, int & por
     return port > 0 && port <= 65535;
 }
 
-bool send_all(int fd, const void * data, size_t len) {
+bool send_all(int fd, const void * data, size_t len, const std::atomic<bool> * abort_flag = nullptr) {
     const uint8_t * p = static_cast<const uint8_t *>(data);
     size_t sent = 0;
     while (sent < len) {
+        if (abort_flag && abort_flag->load(std::memory_order_relaxed)) return false;
+        struct pollfd pfd { fd, POLLOUT, 0 };
+        int pr = ::poll(&pfd, 1, 200);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) continue;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
         ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -44,25 +52,36 @@ bool send_all(int fd, const void * data, size_t len) {
     return true;
 }
 
-// Returns: 1 = all len bytes read, 0 = clean timeout with got==0, -1 = EOF/error/mid-frame timeout
-int recv_all(int fd, void * data, size_t len, int timeout_ms) {
+// Returns: 1 = all len bytes read, 0 = clean timeout/interrupt with got==0, -1 = EOF/error/mid-frame timeout
+int recv_all(int                       fd,
+             void *                    data,
+             size_t                    len,
+             int                       timeout_ms,
+             const std::atomic<bool> * abort_flag     = nullptr,
+             const std::atomic<bool> * interrupt_flag = nullptr) {
     uint8_t * p = static_cast<uint8_t *>(data);
     size_t got = 0;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (got < len) {
+        if (abort_flag && abort_flag->load(std::memory_order_relaxed)) return -1;
+        if (interrupt_flag && interrupt_flag->load(std::memory_order_relaxed)) {
+            return (got == 0) ? 0 : -1;
+        }
+        int slice_ms = 200;
         if (timeout_ms >= 0) {
             auto now = std::chrono::steady_clock::now();
             if (now >= deadline) return (got == 0) ? 0 : -1;
             int rem_ms = static_cast<int>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-            struct pollfd pfd { fd, POLLIN, 0 };
-            int pr = ::poll(&pfd, 1, rem_ms);
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                return -1;
-            }
-            if (pr == 0) return (got == 0) ? 0 : -1;
+            slice_ms = std::min(slice_ms, rem_ms);
         }
+        struct pollfd pfd { fd, POLLIN, 0 };
+        int pr = ::poll(&pfd, 1, slice_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) continue;
         ssize_t n = ::recv(fd, p + got, len - got, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -76,11 +95,9 @@ int recv_all(int fd, void * data, size_t len, int timeout_ms) {
 
 void write_u16(uint8_t * dst, uint16_t v) { std::memcpy(dst, &v, 2); }
 void write_u32(uint8_t * dst, uint32_t v) { std::memcpy(dst, &v, 4); }
-void write_u64(uint8_t * dst, uint64_t v) { std::memcpy(dst, &v, 8); }
 
 uint16_t read_u16(const uint8_t * src) { uint16_t v; std::memcpy(&v, src, 2); return v; }
 uint32_t read_u32(const uint8_t * src) { uint32_t v; std::memcpy(&v, src, 4); return v; }
-uint64_t read_u64(const uint8_t * src) { uint64_t v; std::memcpy(&v, src, 8); return v; }
 
 void configure_socket(int fd, bool nodelay) {
     if (nodelay) {
@@ -118,7 +135,19 @@ bool Ipv4TcpCommunicator::init(const CommunicatorConfig & cfg, const std::string
     close_all();
     cfg_          = cfg;
     self_node_id_ = self_node_id;
+    io_aborted_.store(false, std::memory_order_relaxed);
+    recv_interrupted_.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        frame_limits_                   = FrameLimits{};
+        frame_limits_.max_payload_bytes = static_cast<size_t>(cfg.max_message_mb) * 1024ULL * 1024ULL;
+    }
     return ensure_listener();
+}
+
+void Ipv4TcpCommunicator::set_frame_limits(const FrameLimits & limits) {
+    std::lock_guard<std::mutex> lk(mu_);
+    frame_limits_ = limits;
 }
 
 bool Ipv4TcpCommunicator::ensure_listener() {
@@ -255,34 +284,28 @@ bool Ipv4TcpCommunicator::send_packet(const std::string & peer_node_id, const Wi
         return false;
     }
 
-    uint8_t hdr[40];
-    write_u32(hdr + 0,  kFrameMagic);
-    hdr[4] = kFrameVersion;
-    hdr[5] = static_cast<uint8_t>(msg.msg_type);
-    hdr[6] = static_cast<uint8_t>(msg.dtype);
-    hdr[7] = msg.final_norm_applied ? 1 : 0;
-    write_u64(hdr + 8,  msg.session_id);
-    write_u32(hdr + 16, msg.step_id);
-    write_u32(hdr + 20, msg.n_tokens);
-    write_u32(hdr + 24, msg.d_model);
-    write_u32(hdr + 28, msg.next_layer);
-    write_u32(hdr + 32, static_cast<uint32_t>(msg.pos_ids.size()));
-    write_u32(hdr + 36, static_cast<uint32_t>(msg.payload.size()));
+    std::vector<uint8_t> hdr;
+    if (!serialize_wire_header(msg, hdr)) {
+        std::fprintf(stderr, "[-] Ipv4TcpCommunicator: serialize_wire_header failed (ver=%u)\n",
+                     static_cast<unsigned>(msg.version));
+        return false;
+    }
 
     for (int retry = 0; retry < 2; ++retry) {
+        if (io_aborted_.load(std::memory_order_relaxed)) return false;
         int fd = get_or_connect_outbound(peer_node_id);
         if (fd < 0) return false;
 
-        bool ok = send_all(fd, hdr, sizeof(hdr));
+        bool ok = send_all(fd, hdr.data(), hdr.size(), &io_aborted_);
         if (ok && !msg.pos_ids.empty()) {
-            ok = send_all(fd, msg.pos_ids.data(), msg.pos_ids.size() * sizeof(int32_t));
+            ok = send_all(fd, msg.pos_ids.data(), msg.pos_ids.size() * sizeof(int32_t), &io_aborted_);
         }
         if (ok && !msg.payload.empty()) {
-            ok = send_all(fd, msg.payload.data(), msg.payload.size());
+            ok = send_all(fd, msg.payload.data(), msg.payload.size(), &io_aborted_);
         }
         if (ok) {
             const uint64_t total_frame =
-                sizeof(hdr) + msg.pos_ids.size() * sizeof(int32_t) + msg.payload.size();
+                hdr.size() + msg.pos_ids.size() * sizeof(int32_t) + msg.payload.size();
             tx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);
             tx_packets_.fetch_add(1, std::memory_order_relaxed);
             return true;
@@ -352,14 +375,34 @@ int Ipv4TcpCommunicator::accept_until_peer(const std::string & expected_peer_id,
 
 bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
                                       WireActivationMsg & out_msg,
-                                      int                 timeout_ms) {
+                                      int                 timeout_ms,
+                                      RecvStatus *        out_status) {
+    auto set_st = [&](RecvStatus st) {
+        if (out_status) *out_status = st;
+    };
+    recv_interrupted_.store(false, std::memory_order_relaxed);
+    if (io_aborted_.load(std::memory_order_relaxed)) {
+        set_st(RecvStatus::TRANSPORT_ERROR);
+        return false;
+    }
+
     const int eff_timeout = (timeout_ms >= 0) ? timeout_ms : cfg_.io_timeout_ms;
     int fd = accept_until_peer(expected_peer_id, eff_timeout);
-    if (fd < 0) return false;
+    if (fd < 0) {
+        set_st(io_aborted_.load(std::memory_order_relaxed) ? RecvStatus::TRANSPORT_ERROR : RecvStatus::TIMEOUT);
+        return false;
+    }
 
-    uint8_t hdr[40];
-    int hdr_rc = recv_all(fd, hdr, sizeof(hdr), eff_timeout);
+    FrameLimits limits;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        limits = frame_limits_;
+    }
+
+    uint8_t preamble[kOgpaV2PreambleSize];
+    int hdr_rc = recv_all(fd, preamble, kOgpaV1HeaderBytes, eff_timeout, &io_aborted_, &recv_interrupted_);
     if (hdr_rc == 0) {
+        set_st(RecvStatus::TIMEOUT);
         return false; // Clean poll timeout — keep live peer socket open!
     }
     auto drop_inbound = [&]() {
@@ -372,48 +415,90 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
     };
     if (hdr_rc < 0) {
         drop_inbound();
+        set_st(RecvStatus::TRANSPORT_ERROR);
         return false;
     }
 
-    if (read_u32(hdr + 0) != kFrameMagic || hdr[4] != kFrameVersion) {
+    if (read_u32(preamble + 0) != kOgpaFrameMagic || preamble[4] != limits.required_version) {
         drop_inbound();
+        set_st(RecvStatus::MALFORMED_FRAME);
         return false;
     }
 
-    out_msg.msg_type           = static_cast<WireMsgType>(hdr[5]);
-    out_msg.dtype              = static_cast<WireDtype>(hdr[6]);
-    out_msg.final_norm_applied = (hdr[7] & 1) != 0;
-    out_msg.session_id         = read_u64(hdr + 8);
-    out_msg.step_id            = read_u32(hdr + 16);
-    out_msg.n_tokens           = read_u32(hdr + 20);
-    out_msg.d_model            = read_u32(hdr + 24);
-    out_msg.next_layer         = read_u32(hdr + 28);
-    uint32_t n_pos             = read_u32(hdr + 32);
-    uint32_t payload_bytes     = read_u32(hdr + 36);
+    size_t preamble_len = kOgpaV1HeaderBytes;
+    if (limits.required_version == 2) {
+        const size_t rem_preamble = kOgpaV2PreambleSize - kOgpaV1HeaderBytes;
+        if (recv_all(fd, preamble + kOgpaV1HeaderBytes, rem_preamble, 2000, &io_aborted_, &recv_interrupted_) != 1) {
+            drop_inbound();
+            set_st(RecvStatus::TRANSPORT_ERROR);
+            return false;
+        }
+        preamble_len = kOgpaV2PreambleSize;
+    }
 
-    const size_t max_bytes = static_cast<size_t>(cfg_.max_message_mb) * 1024ULL * 1024ULL;
-    if (payload_bytes > max_bytes || n_pos > 1048576) {
+    size_t   sig_bytes     = 0;
+    uint32_t n_pos         = 0;
+    uint32_t payload_bytes = 0;
+    if (!parse_wire_header_preamble(preamble, preamble_len, limits, out_msg, sig_bytes, n_pos, payload_bytes)) {
         drop_inbound();
+        set_st(RecvStatus::MALFORMED_FRAME);
         return false;
     }
 
-    const int body_timeout = (cfg_.io_timeout_ms > 0) ? cfg_.io_timeout_ms : 120000;
+    const int body_timeout = (limits.required_version == 2)
+                                 ? ((payload_bytes <= 262144U) ? 2500 : 7500)
+                                 : ((cfg_.io_timeout_ms > 0) ? cfg_.io_timeout_ms : 120000);
+
+    if (out_msg.version == 2) {
+        out_msg.sig_head.resize(out_msg.sig_len);
+        out_msg.sig_sender.resize(out_msg.sig_len);
+        if (recv_all(fd, out_msg.sig_head.data(), out_msg.sig_len, 2000, &io_aborted_, &recv_interrupted_) != 1 ||
+            recv_all(fd, out_msg.sig_sender.data(), out_msg.sig_len, 2000, &io_aborted_, &recv_interrupted_) != 1) {
+            drop_inbound();
+            set_st(RecvStatus::TRANSPORT_ERROR);
+            return false;
+        }
+    }
+
     out_msg.pos_ids.resize(n_pos);
-    if (n_pos > 0 && recv_all(fd, out_msg.pos_ids.data(), n_pos * sizeof(int32_t), body_timeout) != 1) {
+    if (n_pos > 0 &&
+        recv_all(fd, out_msg.pos_ids.data(), n_pos * sizeof(int32_t), body_timeout, &io_aborted_, &recv_interrupted_) != 1) {
         drop_inbound();
+        set_st(RecvStatus::TRANSPORT_ERROR);
         return false;
     }
 
     out_msg.payload.resize(payload_bytes);
-    if (payload_bytes > 0 && recv_all(fd, out_msg.payload.data(), payload_bytes, body_timeout) != 1) {
+    if (payload_bytes > 0 &&
+        recv_all(fd, out_msg.payload.data(), payload_bytes, body_timeout, &io_aborted_, &recv_interrupted_) != 1) {
         drop_inbound();
+        set_st(RecvStatus::TRANSPORT_ERROR);
         return false;
     }
+
     const uint64_t total_frame =
-        40ULL + static_cast<uint64_t>(n_pos) * sizeof(int32_t) + static_cast<uint64_t>(payload_bytes);
+        static_cast<uint64_t>(preamble_len) + static_cast<uint64_t>(sig_bytes) +
+        static_cast<uint64_t>(n_pos) * sizeof(int32_t) + static_cast<uint64_t>(payload_bytes);
     rx_bytes_.fetch_add(total_frame, std::memory_order_relaxed);
     rx_packets_.fetch_add(1, std::memory_order_relaxed);
+    set_st(RecvStatus::OK);
     return true;
+}
+
+void Ipv4TcpCommunicator::interrupt_recv() {
+    recv_interrupted_.store(true, std::memory_order_relaxed);
+}
+
+void Ipv4TcpCommunicator::abort_active_io() {
+    io_aborted_.store(true, std::memory_order_relaxed);
+    recv_interrupted_.store(true, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto & kv : outbound_fds_) {
+        if (kv.second >= 0) ::shutdown(kv.second, SHUT_RDWR);
+    }
+    for (auto & kv : inbound_fds_) {
+        if (kv.second >= 0) ::shutdown(kv.second, SHUT_RDWR);
+    }
 }
 
 CommTrafficStats Ipv4TcpCommunicator::get_traffic_stats() const {

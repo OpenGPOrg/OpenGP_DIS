@@ -21,6 +21,7 @@ public:
     std::string advertised_endpoint() const override;
 
     bool init(const CommunicatorConfig & cfg, const std::string & self_node_id) override;
+    void set_frame_limits(const FrameLimits & limits) override;
     void update_peer_directory(const std::unordered_map<std::string, std::string> & id_to_endpoint) override;
     bool prepare_links(const std::string & prev_node_id,
                        const std::string & next_node_id,
@@ -28,7 +29,8 @@ public:
     bool send_packet(const std::string & peer_node_id, const WireActivationMsg & msg) override;
     bool recv_packet(const std::string & expected_peer_id,
                      WireActivationMsg & out_msg,
-                     int                 timeout_ms) override;
+                     int                 timeout_ms,
+                     RecvStatus *        out_status = nullptr) override;
     CommTrafficStats get_traffic_stats() const override;
     void reset_traffic_stats() override;
     void reset_links() override;
@@ -44,6 +46,7 @@ private:
     std::string        advertised_addrs_;
 
     std::mutex                                   mu_;
+    FrameLimits                                  frame_limits_;
     std::unordered_map<std::string, std::string> peer_addrs_;      // node_id -> multiaddrs CSV
     std::unordered_map<std::string, std::string> node_to_peer_id_; // node_id -> libp2p PeerID
 

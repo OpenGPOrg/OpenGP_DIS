@@ -60,11 +60,26 @@ struct AttackConfig {
     uint32_t    seed         = 42;        // PRNG seed for synthetic payloads (0 = random_device)
 };
 
+struct SecurityConfig {
+    std::string mode                   = "none";  // none | strict
+    std::string sig_alg                = "ed448"; // ed448 | ecdsa-p384 | ed25519
+    int         prefill_watchdog_ms    = 15000;
+    int         decode_watchdog_ms     = 5000;
+    int         challenge_deadline_ms  = 5000;
+    int         max_ws_witness_bytes   = 4 * 1024 * 1024;
+    int         max_edge_challenges    = 2;
+    int         edge_decay_clean_steps = 32;
+    int         max_session_recoveries = 3;
+
+    bool is_strict() const { return mode == "strict"; }
+};
+
 struct ExecutorConfig {
     CoordinatorConfig  coordinator;
     NodeConfig         node;
     CommunicatorConfig communicator;
     AttackConfig       attack;
+    SecurityConfig     security;
 
     static bool load_from_file(const std::string & path, ExecutorConfig & out, std::string & err);
 };
