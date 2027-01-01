@@ -560,7 +560,9 @@ void DistributedExecutor::handle_assign_stage(const JsonValue & msg) {
     const size_t max_msg_bytes = static_cast<size_t>(session_comm_cfg_.max_message_mb) * 1024ULL * 1024ULL;
     FrameLimits  frame_limits;
     frame_limits.required_version  = new_sec_ctx.strict ? 2 : 1;
-    frame_limits.max_n_pos         = new_sec_ctx.strict ? st.ctx_size : 1048576ULL;
+    frame_limits.max_n_pos         = new_sec_ctx.strict
+                                         ? std::min<size_t>(65536ULL, std::max<size_t>(4096ULL, st.ctx_size * 4ULL))
+                                         : 1048576ULL;
     frame_limits.max_payload_bytes = max_msg_bytes;
 
     if (new_sec_ctx.strict) {
@@ -625,14 +627,20 @@ void DistributedExecutor::handle_assign_stage(const JsonValue & msg) {
         frame_limits.required_sig_alg = static_cast<uint8_t>(alg);
         frame_limits.required_sig_len = new_sec_ctx.sig_len;
         if (new_sec_ctx.d_model > 0) {
-            const uint64_t ctx_bound = static_cast<uint64_t>(st.ctx_size) *
-                                       static_cast<uint64_t>(new_sec_ctx.d_model) * sizeof(float);
-            frame_limits.max_payload_bytes = static_cast<size_t>(std::min<uint64_t>(max_msg_bytes, ctx_bound));
+            // Tiered anti-OOM caps strictly above legitimate bounds so signed V6 (ctx_overflow)
+            // and bad-shape Tail V5 frames reach evaluate_v1_v7() for Path 1 fraud proofs.
             if (st.is_head && !st.is_tail) {
-                const WireDtype final_dt               = parse_wire_dtype(session_comm_cfg_.final_hidden_dtype);
-                frame_limits.enforce_exact_final_bytes = true;
-                frame_limits.exact_final_payload_bytes =
-                    static_cast<size_t>(new_sec_ctx.d_model) * wire_dtype_size(final_dt);
+                const WireDtype final_dt    = parse_wire_dtype(session_comm_cfg_.final_hidden_dtype);
+                const uint64_t  exact_final = static_cast<uint64_t>(new_sec_ctx.d_model) * wire_dtype_size(final_dt);
+                const uint64_t  head_cap    = std::max<uint64_t>(256ULL * 1024ULL, exact_final * 4ULL);
+                frame_limits.max_n_pos                 = 1024ULL;
+                frame_limits.max_payload_bytes         = static_cast<size_t>(std::min<uint64_t>(max_msg_bytes, head_cap));
+                frame_limits.enforce_exact_final_bytes = false;
+            } else {
+                const uint64_t ctx_bound = static_cast<uint64_t>(st.ctx_size) *
+                                           static_cast<uint64_t>(new_sec_ctx.d_model) * sizeof(float);
+                const uint64_t worker_cap = std::max<uint64_t>(16ULL * 1024ULL * 1024ULL, ctx_bound * 2ULL);
+                frame_limits.max_payload_bytes = static_cast<size_t>(std::min<uint64_t>(max_msg_bytes, worker_cap));
             }
         }
     }
@@ -767,10 +775,17 @@ void DistributedExecutor::handle_reset_session(const JsonValue & msg) {
             const int min_turn = jint(msg, "min_next_turn_id", -1);
             {
                 std::lock_guard<std::mutex> slk(step_state_mu_);
+                const uint32_t next_from_cur =
+                    (worker_min_accepted_turn_ < UINT32_MAX) ? (worker_min_accepted_turn_ + 1u) : UINT32_MAX;
+                const uint32_t next_from_last =
+                    worker_has_started_
+                        ? ((worker_last_turn_ < UINT32_MAX) ? (worker_last_turn_ + 1u) : UINT32_MAX)
+                        : 1u;
+                uint32_t new_floor = std::max(next_from_cur, next_from_last);
                 if (min_turn >= 0) {
-                    worker_min_accepted_turn_ =
-                        std::max(worker_min_accepted_turn_, static_cast<uint32_t>(min_turn));
+                    new_floor = std::max(new_floor, static_cast<uint32_t>(min_turn));
                 }
+                worker_min_accepted_turn_ = new_floor;
             }
         }
     }
@@ -1016,6 +1031,9 @@ void DistributedExecutor::worker_data_loop() {
               << (sec_ctx_.strict ? (std::string(" [OGPA v2 strict/") + sig_alg_name(sec_ctx_.sig_alg) + "]") : "")
               << "\n";
 
+    uint32_t consecutive_stale = 0;
+    auto     last_stale_log    = std::chrono::steady_clock::time_point::min();
+
     while (!data_stop_ && !stop_requested_) {
         const CommTrafficStats net_pre_rx = comm_->get_traffic_stats();
         WireActivationMsg in_msg;
@@ -1099,11 +1117,13 @@ void DistributedExecutor::worker_data_loop() {
             const std::vector<std::string> violations = evaluate_v1_v7(
                 sec_ctx_, in_msg.to_v2_header_view(), stage_.prev_node_id, self_node_id_, actual_pos_hash);
             if (!violations.empty()) {
+                consecutive_stale = 0;
                 std::fprintf(stderr,
                              "[Security] BLOCKED node=%s session=%s from=%s turn=%u step=%u rule=%s n_tok=%u cert_tok=%u\n",
                              self_node_id_.c_str(), stage_.session_id.c_str(), stage_.prev_node_id.c_str(),
                              in_msg.turn_id, in_msg.step_id, join_violations(violations).c_str(),
                              in_msg.n_tokens, in_msg.cert_n_tokens);
+                ::poll(nullptr, 0, 100);
                 continue;
             }
 
@@ -1126,17 +1146,28 @@ void DistributedExecutor::worker_data_loop() {
                 }
             }
             if (stale_drop) {
-                std::fprintf(stderr,
-                             "[Security] IGNORED_STALE node=%s session=%s from=%s turn=%u step=%u\n",
-                             self_node_id_.c_str(), stage_.session_id.c_str(), stage_.prev_node_id.c_str(),
-                             in_msg.turn_id, in_msg.step_id);
+                ++consecutive_stale;
+                const auto now_stale = std::chrono::steady_clock::now();
+                if (consecutive_stale <= 3 ||
+                    (now_stale - last_stale_log) >= std::chrono::seconds(1)) {
+                    last_stale_log = now_stale;
+                    std::fprintf(stderr,
+                                 "[Security] IGNORED_STALE node=%s session=%s from=%s turn=%u step=%u count=%u\n",
+                                 self_node_id_.c_str(), stage_.session_id.c_str(), stage_.prev_node_id.c_str(),
+                                 in_msg.turn_id, in_msg.step_id, consecutive_stale);
+                }
+                if (consecutive_stale > 16) {
+                    ::poll(nullptr, 0, 100);
+                }
                 continue;
             }
+            consecutive_stale = 0;
             if (!transition_valid) {
                 std::fprintf(stderr,
                              "[Security] BLOCKED node=%s session=%s from=%s turn=%u step=%u rule=STEP_TRANSITION\n",
                              self_node_id_.c_str(), stage_.session_id.c_str(), stage_.prev_node_id.c_str(),
                              in_msg.turn_id, in_msg.step_id);
+                ::poll(nullptr, 0, 100);
                 continue;
             }
 
@@ -1153,6 +1184,7 @@ void DistributedExecutor::worker_data_loop() {
                              "[Security] BLOCKED node=%s session=%s from=%s turn=%u step=%u rule=POS_CONTIGUITY\n",
                              self_node_id_.c_str(), stage_.session_id.c_str(), stage_.prev_node_id.c_str(),
                              in_msg.turn_id, in_msg.step_id);
+                ::poll(nullptr, 0, 100);
                 continue;
             }
         }
@@ -1170,6 +1202,7 @@ void DistributedExecutor::worker_data_loop() {
         bool   kv_anomaly   = false;
         size_t n_past_after = 0;
         bool   kv_blocked   = false;
+        bool   fwd_failed   = false;
         {
             std::lock_guard<std::mutex> lk(engine_mu_);
             if (!stage_loaded_ || in_msg.session_id != hash_session_id(stage_.session_id)) {
@@ -1194,32 +1227,38 @@ void DistributedExecutor::worker_data_loop() {
                     kv_blocked = true;
                 }
             }
-            if (kv_blocked) {
-                continue;
-            }
-
-            if (!pkt_in.pos_ids.empty()) {
-                const size_t target_past = static_cast<size_t>(std::max<int32_t>(0, pkt_in.pos_ids[0]));
-                if (in_msg.step_id >= 1 && (target_past == 0 || target_past != n_past_before)) {
-                    kv_anomaly = true;
+            if (!kv_blocked) {
+                if (!pkt_in.pos_ids.empty()) {
+                    const size_t target_past = static_cast<size_t>(std::max<int32_t>(0, pkt_in.pos_ids[0]));
+                    if (in_msg.step_id >= 1 && (target_past == 0 || target_past != n_past_before)) {
+                        kv_anomaly = true;
+                    }
+                    if (target_past == 0) {
+                        reasoning_.reset_kv_cache();
+                    } else if (target_past < n_past_before) {
+                        reasoning_.truncate_kv_cache(target_past);
+                    }
                 }
-                if (target_past == 0) {
-                    reasoning_.reset_kv_cache();
-                } else if (target_past < n_past_before) {
-                    reasoning_.truncate_kv_cache(target_past);
+                const auto t_fwd_start = std::chrono::steady_clock::now();
+                if (!reasoning_.forward_packet(pkt_in, pkt_out)) {
+                    std::fprintf(stderr, "[-] Worker: ReasoningEngine::forward_packet failed\n");
+                    fwd_failed = true;
+                } else {
+                    const auto t_fwd_end = std::chrono::steady_clock::now();
+                    fwd_ms = std::chrono::duration<double, std::milli>(t_fwd_end - t_fwd_start).count();
+                    n_past_after = reasoning_.get_kv_cache().get_n_past();
+                    if (in_msg.step_id == 0 && reasoning_.get_config().is_hybrid_ssm()) {
+                        reasoning_.save_recurrent_checkpoint();
+                    }
                 }
             }
-            const auto t_fwd_start = std::chrono::steady_clock::now();
-            if (!reasoning_.forward_packet(pkt_in, pkt_out)) {
-                std::fprintf(stderr, "[-] Worker: ReasoningEngine::forward_packet failed\n");
-                break;
-            }
-            const auto t_fwd_end = std::chrono::steady_clock::now();
-            fwd_ms = std::chrono::duration<double, std::milli>(t_fwd_end - t_fwd_start).count();
-            n_past_after = reasoning_.get_kv_cache().get_n_past();
-            if (in_msg.step_id == 0 && reasoning_.get_config().is_hybrid_ssm()) {
-                reasoning_.save_recurrent_checkpoint();
-            }
+        }
+        if (kv_blocked) {
+            ::poll(nullptr, 0, 100);
+            continue;
+        }
+        if (fwd_failed) {
+            break;
         }
 
         if (sec_ctx_.strict) {
@@ -1411,6 +1450,8 @@ bool DistributedExecutor::head_execute_distributed_step(const std::vector<float>
     const int watchdog_ms =
         (step_id == 0) ? session_sec_cfg_.prefill_watchdog_ms : session_sec_cfg_.decode_watchdog_ms;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(watchdog_ms);
+    uint32_t   consecutive_stale = 0;
+    auto       last_stale_log    = std::chrono::steady_clock::time_point::min();
 
     while (!stop_requested_.load()) {
         const auto now = std::chrono::steady_clock::now();
@@ -1498,12 +1539,22 @@ bool DistributedExecutor::head_execute_distributed_step(const std::vector<float>
         // Ignore stale replayed ACT_FINAL_HIDDEN without framing Tail (Flaw #16)
         if (final_msg.turn_id < turn_id ||
             (final_msg.turn_id == turn_id && final_msg.step_id < step_id)) {
-            std::fprintf(stderr,
-                         "[Security] IGNORED_STALE node=%s session=%s from=%s got_turn=%u got_step=%u exp_turn=%u exp_step=%u\n",
-                         self_node_id_.c_str(), stage_.session_id.c_str(), stage_.prev_node_id.c_str(),
-                         final_msg.turn_id, final_msg.step_id, turn_id, step_id);
+            ++consecutive_stale;
+            const auto now_stale = std::chrono::steady_clock::now();
+            if (consecutive_stale <= 3 ||
+                (now_stale - last_stale_log) >= std::chrono::seconds(1)) {
+                last_stale_log = now_stale;
+                std::fprintf(stderr,
+                             "[Security] IGNORED_STALE node=%s session=%s from=%s got_turn=%u got_step=%u exp_turn=%u exp_step=%u count=%u\n",
+                             self_node_id_.c_str(), stage_.session_id.c_str(), stage_.prev_node_id.c_str(),
+                             final_msg.turn_id, final_msg.step_id, turn_id, step_id, consecutive_stale);
+            }
+            if (consecutive_stale > 16) {
+                ::poll(nullptr, 0, 50);
+            }
             continue;
         }
+        consecutive_stale = 0;
 
         if (final_msg.turn_id != turn_id || final_msg.step_id != step_id ||
             final_msg.cert_n_tokens != cert_n_tokens ||
@@ -1866,54 +1917,24 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
     default_sampler.seed           = popts.seed;
     const size_t default_max = (popts.max_tokens > 0) ? popts.max_tokens : 512;
 
-    std::mutex              reset_mu;
-    std::condition_variable reset_cv;
-    std::string             pending_reset_id;
-    bool                    reset_done = false;
-    bool                    reset_ok   = false;
-    uint64_t                reset_seq  = 0;
-
     std::atomic<bool> hb_stop{false};
     std::thread hb_thread([&]() {
+        // Rev 4 §5.1 hb_thread isolation: NEVER call handle_control_message() or mutate
+        // comm_, stage_, reasoning_, or responding_ from hb_thread.
         auto last_hb = std::chrono::steady_clock::now();
         while (!hb_stop) {
             std::string raw;
             int r = ws_.recv_text(raw, 200);
             if (r < 0) {
-                {
-                    std::lock_guard<std::mutex> lk(reset_mu);
-                    if (!pending_reset_id.empty()) {
-                        reset_done = true;
-                        reset_ok   = false;
-                        pending_reset_id.clear();
-                    }
-                }
-                reset_cv.notify_all();
                 break;
             }
             if (r > 0) {
                 JsonValue msg;
                 std::string jerr;
                 if (JsonValue::parse(raw, msg, jerr)) {
-                    std::string mtype = jstr(msg, "type");
-                    if (mtype == "RESET_SESSION_ACK") {
-                        std::string rid = jstr(msg, "request_id");
-                        bool notify = false;
-                        {
-                            std::lock_guard<std::mutex> lk(reset_mu);
-                            if (!pending_reset_id.empty() && rid == pending_reset_id) {
-                                reset_done = true;
-                                reset_ok   = jbool(msg, "ok", false);
-                                pending_reset_id.clear();
-                                notify = true;
-                            }
-                        }
-                        if (notify) reset_cv.notify_all();
-                    } else {
-                        bool dummy_ready = false;
-                        size_t dummy_ctx = 0;
-                        std::string dummy_err;
-                        handle_control_message(msg, dummy_ready, dummy_ctx, dummy_err);
+                    const std::string mtype = jstr(msg, "type");
+                    if (mtype == "INSPECT_MODEL") {
+                        handle_inspect_model(msg);
                     }
                 }
             }
@@ -1927,38 +1948,6 @@ int DistributedExecutor::run_head_server(const ExecutorConfig & cfg, const HeadP
     });
 
     uint32_t next_turn_id = 0;
-
-    auto reset_all_stages = [&]() -> bool {
-        std::string rid = "srv-reset-" + std::to_string(++reset_seq);
-        {
-            std::lock_guard<std::mutex> lk(reset_mu);
-            pending_reset_id = rid;
-            reset_done       = false;
-            reset_ok         = false;
-        }
-        const uint32_t min_next_turn = ++next_turn_id;
-        JsonValue rmsg = JsonValue::object();
-        rmsg.set("type", JsonValue::from_string("RESET_SESSION"));
-        rmsg.set("request_id", JsonValue::from_string(rid));
-        rmsg.set("session_id", JsonValue::from_string(stage_.session_id));
-        rmsg.set("min_next_turn_id", JsonValue::from_int(static_cast<int64_t>(min_next_turn)));
-        if (!ws_.send_text(rmsg.dump())) {
-            std::lock_guard<std::mutex> lk(reset_mu);
-            pending_reset_id.clear();
-            return false;
-        }
-        std::unique_lock<std::mutex> lk(reset_mu);
-        bool finished = reset_cv.wait_for(lk, std::chrono::seconds(15), [&]() { return reset_done; });
-        if (!finished) {
-            pending_reset_id.clear();
-            return false;
-        }
-        bool ok = reset_ok;
-        lk.unlock();
-        responding_.reset();
-        if (comm_) comm_->reset_traffic_stats();
-        return ok;
-    };
 
     auto run_distributed_step = [&](const std::vector<float> &   h_in,
                                     const std::vector<int32_t> & pos_ids,

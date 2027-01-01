@@ -304,6 +304,61 @@ def test_coordinator_control_plane_auth() -> None:
         except ConnectionError:
             pass
 
+        # 8. HEARTBEAT(state="IDLE", session_id="") cannot overwrite ASSIGNED state
+        coord._nodes["node-02"].state = "ASSIGNED"
+        coord._nodes["node-02"].session_id = "sess-test"
+        await coord._on_heartbeat(
+            "node-02",
+            {"node_id": "node-02", "state": "IDLE", "session_id": "", "vram_used_bytes": 123456},
+        )
+        assert coord._nodes["node-02"].state == "ASSIGNED"
+        assert coord._nodes["node-02"].session_id == "sess-test"
+        assert coord._nodes["node-02"].vram_used_bytes == 123456
+        # Bad vram_used_bytes type is safely ignored
+        await coord._on_heartbeat("node-02", {"node_id": "node-02", "vram_used_bytes": "not-an-int"})
+        assert coord._nodes["node-02"].vram_used_bytes == 123456
+
+        # 9. Head RESET_SESSION broadcasts ONLY to workers, never back to Head
+        ws1_before = len(ws1.sent)
+        ws2_before = len(ws2.sent)
+        reset_task = asyncio.create_task(
+            coord._on_session_broadcast(
+                "node-01",
+                {"session_id": "sess-test", "request_id": "req-r1", "min_next_turn_id": 2},
+                "RESET_SESSION",
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert len(ws1.sent) == ws1_before, "RESET_SESSION must NOT be echoed back to Head"
+        assert len(ws2.sent) == ws2_before + 1 and ws2.sent[-1]["type"] == "RESET_SESSION"
+        assert ws2.sent[-1]["min_next_turn_id"] == 2
+        # Complete worker RPC cleanly
+        rid_w2 = ws2.sent[-1]["request_id"]
+        entry = coord._pending.get(rid_w2)
+        assert entry is not None and entry[0] == "node-02"
+        entry[1].set_result({"ok": True})
+        await reset_task
+        assert ws1.sent[-1]["type"] == "RESET_SESSION_ACK" and ws1.sent[-1]["ok"] is True
+
+        # 10. Malformed REGISTER fields (NaN / bad types) rejected cleanly with REGISTER_ERROR
+        for bad_reg in (
+            {"node_id": "node-bad1", "sig_alg": "ed448", "pubkey": pk1.hex(), "contribution_pct": float("nan")},
+            {"node_id": "node-bad2", "sig_alg": "ed448", "pubkey": pk1.hex(), "contribution_pct": "oops"},
+            {"node_id": "node-bad3", "sig_alg": "ed448", "pubkey": pk1.hex(), "hardware": [1, 2]},
+        ):
+            nid_err = await coord._on_register(ws_evil, bad_reg)
+            assert nid_err is None and ws_evil.sent[-1]["type"] == "REGISTER_ERROR"
+
+        # 11. Malformed INFERENCE_REQUEST field types return PIPELINE_ERROR cleanly
+        for bad_req in (
+            {"model_id": "m.gguf", "requested_ctx_size": "abc"},
+            {"model_id": "m.gguf", "session_config": [1, 2]},
+            {"model_id": "m.gguf", "wait_timeout_sec": float("nan")},
+            {"model_id": "m.gguf", "session_config": {"security": "strict"}},
+        ):
+            await coord._on_inference_request("node-01", bad_req)
+            assert ws1.sent[-1]["type"] == "PIPELINE_ERROR"
+
     asyncio.run(_run())
 
 

@@ -1,14 +1,22 @@
 #include "distributed/communicator.h"
 #include "distributed/pipeline_auth.h"
+#include "distributed/tcp_communicator.h"
 
 #include <openssl/bn.h>
 
+#include <algorithm>
+#include <arpa/inet.h>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace opengp::distributed;
@@ -315,11 +323,219 @@ void test_section_8_2_negative_vectors() {
     require(verify_digest(SigAlg::ED25519, ring.ed25519.pubkey, m_step, sig_25519), "verify Ed25519");
 }
 
+void test_tiered_frame_limits_and_single_deadline() {
+    // 1. Worker & Head tiered FrameLimits preserve OOM rejection while letting signed V6 / Tail V5 reach evaluate_v1_v7
+    NodeKeypair kp_head, kp_w1, kp_tail;
+    require(generate_keypair(SigAlg::ED448, kp_head), "keygen head");
+    require(generate_keypair(SigAlg::ED448, kp_w1), "keygen w1");
+    require(generate_keypair(SigAlg::ED448, kp_tail), "keygen tail");
+
+    SessionSecurityContext ctx;
+    ctx.strict             = true;
+    ctx.sig_alg            = SigAlg::ED448;
+    ctx.sig_len            = 114;
+    ctx.session_id         = "sess-tier-test";
+    ctx.model_id           = "m.gguf";
+    ctx.d_model            = 896;
+    ctx.n_layers           = 24;
+    ctx.requested_ctx_size = 512;
+    ctx.inter_dtype        = 1; // FP16
+    ctx.final_dtype        = 0; // FP32
+    ctx.stages = {
+        StageRosterEntry{"node-00", kp_head.pubkey, 0, 8, true, false},
+        StageRosterEntry{"node-01", kp_w1.pubkey, 8, 16, false, false},
+        StageRosterEntry{"node-02", kp_tail.pubkey, 16, 24, false, true},
+    };
+    ctx.session_ctx_hash = compute_session_ctx_hash(
+        ctx.sig_alg, ctx.session_id, ctx.model_id, ctx.d_model, ctx.n_layers,
+        ctx.requested_ctx_size, ctx.inter_dtype, ctx.final_dtype, ctx.stages);
+
+    const std::vector<int32_t> honest_pos = {0, 1, 2};
+    const Sha384Digest         cert_pos   = compute_pos_ids_hash(honest_pos);
+    const Sha384Digest         m_step     = compute_m_step(ctx.session_ctx_hash, 0, 0, 3, ctx.d_model, cert_pos);
+    std::vector<uint8_t>       sig_head;
+    require(sign_digest(kp_head, m_step, sig_head), "sign head cert");
+
+    // 1a. Signed ctx_overflow (n_tokens = 621 > ctx_size = 512) passes worker tiered FrameLimits -> triggers V1, V6
+    WireActivationMsg ovf;
+    ovf.version            = 2;
+    ovf.msg_type           = WireMsgType::ACT_INTERMEDIATE;
+    ovf.dtype              = WireDtype::FP16;
+    ovf.flags              = 0;
+    ovf.final_norm_applied = false;
+    ovf.session_id         = hash_session_id(ctx.session_id);
+    ovf.step_id            = 0;
+    ovf.turn_id            = 0;
+    ovf.n_tokens           = 621;
+    ovf.d_model            = ctx.d_model;
+    ovf.next_layer         = 16;
+    ovf.cert_n_tokens      = 3;
+    ovf.sig_alg            = static_cast<uint8_t>(SigAlg::ED448);
+    ovf.sig_len            = 114;
+    ovf.cert_pos_ids_hash  = cert_pos;
+    ovf.sig_head           = sig_head;
+    ovf.pos_ids.resize(621);
+    for (int i = 0; i < 621; ++i) ovf.pos_ids[static_cast<size_t>(i)] = i;
+    ovf.payload.assign(static_cast<size_t>(621) * ctx.d_model * 2U, 0x11);
+    const Sha384Digest ovf_pos_h = compute_pos_ids_hash(ovf.pos_ids);
+    const Sha384Digest ovf_pay_h = compute_payload_hash(ovf.payload);
+    const Sha384Digest ovf_mhop  = compute_m_hop(
+        ctx.session_ctx_hash, "node-01", "node-02", 1, 1, 0, SigAlg::ED448, 0, 0, 621, ctx.d_model, 16,
+        621, static_cast<uint32_t>(ovf.payload.size()), 3, ovf_pos_h, ovf_pay_h, cert_pos, sig_head);
+    require(sign_digest(kp_w1, ovf_mhop, ovf.sig_sender), "sign ovf m_hop");
+
+    std::vector<uint8_t> ovf_wire;
+    require(serialize_wire_msg(ovf, 64ULL * 1024ULL * 1024ULL, ovf_wire), "serialize ovf");
+
+    FrameLimits w_lim;
+    w_lim.required_version  = 2;
+    w_lim.required_sig_alg  = static_cast<uint8_t>(SigAlg::ED448);
+    w_lim.required_sig_len  = 114;
+    w_lim.max_n_pos         = std::min<size_t>(65536ULL, std::max<size_t>(4096ULL, 512ULL * 4ULL));
+    w_lim.max_payload_bytes = 16ULL * 1024ULL * 1024ULL;
+
+    WireActivationMsg ovf_out;
+    require(deserialize_wire_msg(ovf_wire.data(), ovf_wire.size(), w_lim, ovf_out),
+            "signed ctx_overflow within worker tiered FrameLimits must deserialize");
+    require(verify_digest(SigAlg::ED448, kp_w1.pubkey, ovf_mhop, ovf_out.sig_sender),
+            "signed ctx_overflow sig_sender must verify for Path 1 fraud proof");
+    const auto ovf_v = evaluate_v1_v7(ctx, ovf_out.to_v2_header_view(), "node-01", "node-02", ovf_pos_h);
+    require(std::find(ovf_v.begin(), ovf_v.end(), "V1") != ovf_v.end(), "ovf must trigger V1");
+    require(std::find(ovf_v.begin(), ovf_v.end(), "V6") != ovf_v.end(), "ovf must trigger V6");
+
+    // 1b. Huge unauthenticated OOM header is still rejected pre-allocation
+    std::vector<uint8_t> oom_hdr(ovf_wire.begin(), ovf_wire.begin() + kOgpaV2PreambleSize);
+    uint32_t huge_pay = 100U * 1024U * 1024U;
+    std::memcpy(oom_hdr.data() + 36, &huge_pay, 4);
+    WireActivationMsg tmp_msg;
+    size_t sig_b = 0; uint32_t np = 0, pb = 0;
+    require(!parse_wire_header_preamble(oom_hdr.data(), oom_hdr.size(), w_lim, tmp_msg, sig_b, np, pb),
+            "100 MiB OOM preamble must still be rejected pre-allocation");
+
+    // 1c. Bad-shape Tail ACT_FINAL_HIDDEN passes Head tiered cap (256 KiB) -> triggers V5
+    WireActivationMsg bad_tail;
+    bad_tail.version            = 2;
+    bad_tail.msg_type           = WireMsgType::ACT_FINAL_HIDDEN;
+    bad_tail.dtype              = WireDtype::FP32;
+    bad_tail.flags              = 1;
+    bad_tail.final_norm_applied = true;
+    bad_tail.session_id         = hash_session_id(ctx.session_id);
+    bad_tail.step_id            = 0;
+    bad_tail.turn_id            = 0;
+    bad_tail.n_tokens           = 1;
+    bad_tail.d_model            = ctx.d_model;
+    bad_tail.next_layer         = 24;
+    bad_tail.cert_n_tokens      = 3;
+    bad_tail.sig_alg            = static_cast<uint8_t>(SigAlg::ED448);
+    bad_tail.sig_len            = 114;
+    bad_tail.cert_pos_ids_hash  = cert_pos;
+    bad_tail.sig_head           = sig_head;
+    bad_tail.payload.assign(static_cast<size_t>(ctx.d_model) * 4U + 4U, 0x22); // +4 bytes wrong shape
+    const Sha384Digest tail_pay_h = compute_payload_hash(bad_tail.payload);
+    const Sha384Digest tail_mhop  = compute_m_hop(
+        ctx.session_ctx_hash, "node-02", "node-00", 2, 0, 1, SigAlg::ED448, 0, 0, 1, ctx.d_model, 24,
+        0, static_cast<uint32_t>(bad_tail.payload.size()), 3, sha384_empty(), tail_pay_h, cert_pos, sig_head);
+    require(sign_digest(kp_tail, tail_mhop, bad_tail.sig_sender), "sign bad_tail");
+
+    std::vector<uint8_t> tail_wire;
+    require(serialize_wire_msg(bad_tail, 64ULL * 1024ULL * 1024ULL, tail_wire), "serialize bad_tail");
+    FrameLimits h_lim;
+    h_lim.required_version          = 2;
+    h_lim.required_sig_alg          = static_cast<uint8_t>(SigAlg::ED448);
+    h_lim.required_sig_len          = 114;
+    h_lim.max_n_pos                 = 1024;
+    h_lim.max_payload_bytes         = 256ULL * 1024ULL;
+    h_lim.enforce_exact_final_bytes = false;
+
+    WireActivationMsg tail_out;
+    require(deserialize_wire_msg(tail_wire.data(), tail_wire.size(), h_lim, tail_out),
+            "bad-shape Tail frame within 256 KiB Head cap must deserialize");
+    require(verify_digest(SigAlg::ED448, kp_tail.pubkey, tail_mhop, tail_out.sig_sender),
+            "bad-shape Tail sig_sender must verify for Path 1 fraud proof");
+    const auto tail_v = evaluate_v1_v7(ctx, tail_out.to_v2_header_view(), "node-02", "node-00", sha384_empty());
+    require(std::find(tail_v.begin(), tail_v.end(), "V5") != tail_v.end(), "bad_tail must trigger V5");
+
+    std::vector<uint8_t> oom_tail_hdr(tail_wire.begin(), tail_wire.begin() + kOgpaV2PreambleSize);
+    uint32_t mb1 = 1024U * 1024U;
+    std::memcpy(oom_tail_hdr.data() + 36, &mb1, 4);
+    require(!parse_wire_header_preamble(oom_tail_hdr.data(), oom_tail_hdr.size(), h_lim, tmp_msg, sig_b, np, pb),
+            "1 MiB Tail preamble must be rejected pre-allocation by Head 256 KiB cap");
+
+    // 2. Single cumulative frame_deadline test over loopback TCP (must reject multi-stage slowloris in ~2.5 s, not 11.2 s)
+    Ipv4TcpCommunicator srv;
+    CommunicatorConfig  ccfg;
+    ccfg.listen_host    = "127.0.0.1";
+    ccfg.listen_port    = 19876;
+    ccfg.advertise_host = "127.0.0.1";
+    require(srv.init(ccfg, "node-02"), "tcp comm init");
+    srv.set_frame_limits(w_lim);
+
+    std::thread slowloris([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return;
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_port   = htons(19876);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0) {
+            // Send OGPH v1 hello for "node-01"
+            const std::string peer = "node-01";
+            uint8_t hello[6];
+            uint32_t hmagic = 0x4850474FU;
+            uint16_t plen   = static_cast<uint16_t>(peer.size());
+            std::memcpy(hello, &hmagic, 4);
+            std::memcpy(hello + 4, &plen, 2);
+            (void)::send(fd, hello, sizeof(hello), 0);
+            (void)::send(fd, peer.data(), peer.size(), 0);
+
+            // Build a small-payload (64 B) OGPA v2 preamble + trickle across fields:
+            // 40 B initial -> sleep 1200 ms -> 64 B rem_preamble -> sleep 1200 ms -> 114 B sig_head -> stall!
+            std::vector<uint8_t> hdr(kOgpaV2PreambleSize, 0);
+            uint32_t magic = kOgpaFrameMagic;
+            uint32_t pay   = 64;
+            uint16_t slen  = 114;
+            std::memcpy(hdr.data() + 0, &magic, 4);
+            hdr[4]  = 2;
+            hdr[5]  = 1;
+            hdr[6]  = 1;
+            hdr[7]  = 0;
+            std::memcpy(hdr.data() + 36, &pay, 4);
+            hdr[48] = static_cast<uint8_t>(SigAlg::ED448);
+            std::memcpy(hdr.data() + 50, &slen, 2);
+
+            (void)::send(fd, hdr.data(), kOgpaV1HeaderBytes, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+            (void)::send(fd, hdr.data() + kOgpaV1HeaderBytes, kOgpaV2PreambleSize - kOgpaV1HeaderBytes, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+            std::vector<uint8_t> zeros(114, 0);
+            (void)::send(fd, zeros.data(), zeros.size(), 0);
+            // Now stall for 2 s — single 2.5 s cumulative deadline must kill this right away (~100 ms later)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        }
+        ::close(fd);
+    });
+
+    const auto t0 = std::chrono::steady_clock::now();
+    WireActivationMsg recv_msg;
+    RecvStatus        st = RecvStatus::OK;
+    const bool        ok = srv.recv_packet("node-01", recv_msg, 1000, &st);
+    const auto        elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    slowloris.join();
+    srv.close_all();
+
+    require(!ok && st == RecvStatus::TRANSPORT_ERROR, "slowloris must fail with TRANSPORT_ERROR");
+    require(elapsed_ms >= 2300 && elapsed_ms <= 3600,
+            "single cumulative 2.5 s frame_deadline must fire around ~2.5 s (not stacked 11.2 s)");
+}
+
 } // namespace
 
 int main() {
     test_section_8_1_positive_golden_vectors();
     test_section_8_2_negative_vectors();
-    std::cout << "[PASS] opengp_ogpa_test: all OGPA v2 Rev 4 positive, negative, framing & V1-V7 checks passed!\n";
+    test_tiered_frame_limits_and_single_deadline();
+    std::cout << "[PASS] opengp_ogpa_test: all OGPA v2 Rev 4 positive, negative, framing, deadline & V1-V7 checks passed!\n";
     return 0;
 }

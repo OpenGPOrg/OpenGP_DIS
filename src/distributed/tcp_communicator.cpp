@@ -425,10 +425,27 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
         return false;
     }
 
+    // Single cumulative per-frame deadline shared across rem_preamble, signatures, pos_ids, and payload
+    const uint32_t raw_payload_bytes = read_u32(preamble + 36);
+    const int total_frame_budget_ms  = (limits.required_version == 2)
+                                           ? ((raw_payload_bytes <= 262144U) ? 2500 : 7500)
+                                           : ((cfg_.io_timeout_ms > 0) ? cfg_.io_timeout_ms : 120000);
+    const auto frame_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(total_frame_budget_ms);
+    auto recv_within_deadline = [&](void * dst, size_t nbytes) -> bool {
+        if (nbytes == 0) return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= frame_deadline) return false;
+        const int rem_ms = std::max<int>(
+            1,
+            static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(frame_deadline - now).count()));
+        return recv_all(fd, dst, nbytes, rem_ms, &io_aborted_, &recv_interrupted_) == 1;
+    };
+
     size_t preamble_len = kOgpaV1HeaderBytes;
     if (limits.required_version == 2) {
         const size_t rem_preamble = kOgpaV2PreambleSize - kOgpaV1HeaderBytes;
-        if (recv_all(fd, preamble + kOgpaV1HeaderBytes, rem_preamble, 2000, &io_aborted_, &recv_interrupted_) != 1) {
+        if (!recv_within_deadline(preamble + kOgpaV1HeaderBytes, rem_preamble)) {
             drop_inbound();
             set_st(RecvStatus::TRANSPORT_ERROR);
             return false;
@@ -445,15 +462,11 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
         return false;
     }
 
-    const int body_timeout = (limits.required_version == 2)
-                                 ? ((payload_bytes <= 262144U) ? 2500 : 7500)
-                                 : ((cfg_.io_timeout_ms > 0) ? cfg_.io_timeout_ms : 120000);
-
     if (out_msg.version == 2) {
         out_msg.sig_head.resize(out_msg.sig_len);
         out_msg.sig_sender.resize(out_msg.sig_len);
-        if (recv_all(fd, out_msg.sig_head.data(), out_msg.sig_len, 2000, &io_aborted_, &recv_interrupted_) != 1 ||
-            recv_all(fd, out_msg.sig_sender.data(), out_msg.sig_len, 2000, &io_aborted_, &recv_interrupted_) != 1) {
+        if (!recv_within_deadline(out_msg.sig_head.data(), out_msg.sig_len) ||
+            !recv_within_deadline(out_msg.sig_sender.data(), out_msg.sig_len)) {
             drop_inbound();
             set_st(RecvStatus::TRANSPORT_ERROR);
             return false;
@@ -461,16 +474,14 @@ bool Ipv4TcpCommunicator::recv_packet(const std::string & expected_peer_id,
     }
 
     out_msg.pos_ids.resize(n_pos);
-    if (n_pos > 0 &&
-        recv_all(fd, out_msg.pos_ids.data(), n_pos * sizeof(int32_t), body_timeout, &io_aborted_, &recv_interrupted_) != 1) {
+    if (n_pos > 0 && !recv_within_deadline(out_msg.pos_ids.data(), n_pos * sizeof(int32_t))) {
         drop_inbound();
         set_st(RecvStatus::TRANSPORT_ERROR);
         return false;
     }
 
     out_msg.payload.resize(payload_bytes);
-    if (payload_bytes > 0 &&
-        recv_all(fd, out_msg.payload.data(), payload_bytes, body_timeout, &io_aborted_, &recv_interrupted_) != 1) {
+    if (payload_bytes > 0 && !recv_within_deadline(out_msg.payload.data(), payload_bytes)) {
         drop_inbound();
         set_st(RecvStatus::TRANSPORT_ERROR);
         return false;

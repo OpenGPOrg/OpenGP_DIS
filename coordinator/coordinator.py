@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -262,9 +263,25 @@ class CoordinatorServer:
             return None
 
         endpoint = str(msg.get("listen_endpoint", ""))
-        hw = dict(msg.get("hardware", {}))
-        models = list(msg.get("available_models", []))
-        pct = float(msg.get("contribution_pct", 0.85))
+        raw_hw = msg.get("hardware", {})
+        raw_models = msg.get("available_models", [])
+        if not isinstance(raw_hw, dict) or not isinstance(raw_models, list):
+            err = "Malformed 'hardware' or 'available_models' field in REGISTER"
+            log.warning("Rejected REGISTER for %s: %s", node_id, err)
+            await self._send_json(ws, {"type": "REGISTER_ERROR", "error": err})
+            return None
+        try:
+            pct = float(msg.get("contribution_pct", 0.85))
+            if not math.isfinite(pct):
+                raise ValueError("non-finite contribution_pct")
+        except (TypeError, ValueError):
+            err = "Invalid 'contribution_pct' in REGISTER (must be a finite number)"
+            log.warning("Rejected REGISTER for %s: %s", node_id, err)
+            await self._send_json(ws, {"type": "REGISTER_ERROR", "error": err})
+            return None
+
+        hw = dict(raw_hw)
+        models = [str(m) for m in raw_models if isinstance(m, str)]
 
         node = ConnectedNode(
             node_id=node_id,
@@ -277,8 +294,14 @@ class CoordinatorServer:
         )
         self._nodes[node_id] = node
 
-        vram_mb = hw.get("free_vram_bytes", 0) / (1024.0 * 1024.0)
-        ram_mb = hw.get("free_ram_bytes", 0) / (1024.0 * 1024.0)
+        try:
+            vram_mb = float(hw.get("free_vram_bytes", 0) or 0) / (1024.0 * 1024.0)
+        except (TypeError, ValueError):
+            vram_mb = 0.0
+        try:
+            ram_mb = float(hw.get("free_ram_bytes", 0) or 0) / (1024.0 * 1024.0)
+        except (TypeError, ValueError):
+            ram_mb = 0.0
         log.info(
             "Registered %s (%s | %s | free_vram=%.1f MB | free_ram=%.1f MB | endpoint=%s | models=%s | sig_algs=%s)",
             node_id,
@@ -310,11 +333,28 @@ class CoordinatorServer:
         if not node:
             return
         node.last_seen = time.monotonic()
-        node.state = str(msg.get("state", node.state))
-        node.session_id = str(msg.get("session_id", node.session_id))
-        node.vram_used_bytes = int(msg.get("vram_used_bytes", node.vram_used_bytes))
+        # Coordinator is authoritative over node.state and node.session_id; never allow
+        # client-reported HEARTBEATs to clear ASSIGNED state mid-session.
+        if "vram_used_bytes" in msg:
+            try:
+                vram_used = int(msg["vram_used_bytes"])
+                if vram_used >= 0:
+                    node.vram_used_bytes = vram_used
+            except (TypeError, ValueError):
+                pass
 
     async def _on_inference_request(self, ws_node_id: str, msg: Dict[str, Any]) -> None:
+        try:
+            await self._handle_inference_request(ws_node_id, msg)
+        except Exception as exc:
+            log.exception("Unhandled error in INFERENCE_REQUEST from %s: %s", ws_node_id, exc)
+            head = self._nodes.get(ws_node_id)
+            if head:
+                await self._send_json(
+                    head.ws, {"type": "PIPELINE_ERROR", "error": f"Invalid INFERENCE_REQUEST: {exc}"}
+                )
+
+    async def _handle_inference_request(self, ws_node_id: str, msg: Dict[str, Any]) -> None:
         claimed_head = str(msg.get("node_id", "")).strip()
         if claimed_head and claimed_head != ws_node_id:
             log.warning(
@@ -325,18 +365,39 @@ class CoordinatorServer:
             return
 
         head_id = ws_node_id
-        model_id = str(msg.get("model_id", ""))
-        req_ctx = int(msg.get("requested_ctx_size", 512))
-        session_cfg = dict(msg.get("session_config") or {})
-        kv_prec = str(session_cfg.get("kv_precision") or msg.get("kv_precision", "f16"))
-        min_nodes = int(msg.get("min_nodes", 1))
-        wait_timeout = float(msg.get("wait_timeout_sec", 30.0))
-
         head = self._nodes.get(head_id)
         if not head:
             return
 
-        sec_cfg = dict(session_cfg.get("security") or {})
+        model_id = str(msg.get("model_id", ""))
+        raw_scfg = msg.get("session_config")
+        if raw_scfg is not None and not isinstance(raw_scfg, dict):
+            await self._send_json(head.ws, {"type": "PIPELINE_ERROR", "error": "'session_config' must be an object"})
+            return
+        session_cfg = dict(raw_scfg or {})
+        try:
+            req_ctx = int(msg.get("requested_ctx_size", 512))
+            min_nodes = int(msg.get("min_nodes", 1))
+            wait_timeout = float(msg.get("wait_timeout_sec", 30.0))
+        except (TypeError, ValueError) as exc:
+            await self._send_json(
+                head.ws, {"type": "PIPELINE_ERROR", "error": f"Invalid numeric field in INFERENCE_REQUEST: {exc}"}
+            )
+            return
+        if req_ctx <= 0 or min_nodes < 1 or not math.isfinite(wait_timeout) or wait_timeout < 0.0:
+            await self._send_json(
+                head.ws,
+                {"type": "PIPELINE_ERROR", "error": "Out-of-range requested_ctx_size, min_nodes, or wait_timeout_sec"},
+            )
+            return
+
+        kv_prec = str(session_cfg.get("kv_precision") or msg.get("kv_precision", "f16"))
+
+        raw_sec = session_cfg.get("security")
+        if raw_sec is not None and not isinstance(raw_sec, dict):
+            await self._send_json(head.ws, {"type": "PIPELINE_ERROR", "error": "'security' must be an object"})
+            return
+        sec_cfg = dict(raw_sec or {})
         sec_mode = str(sec_cfg.get("mode", "none")).strip().lower()
         if sec_mode not in ("none", "strict"):
             await self._send_json(
@@ -618,11 +679,18 @@ class CoordinatorServer:
 
         extra_fields: Dict[str, Any] = {}
         if action == "RESET_SESSION" and "min_next_turn_id" in msg:
-            extra_fields["min_next_turn_id"] = int(msg["min_next_turn_id"])
+            try:
+                min_turn = int(msg["min_next_turn_id"])
+                if min_turn >= 0:
+                    extra_fields["min_next_turn_id"] = min_turn
+            except (TypeError, ValueError):
+                pass
 
+        # Exclude Head for both UNLOAD_STAGE and RESET_SESSION: Head owns its own local
+        # reset/teardown on its main thread and hb_thread must never mutate reasoning_/responding_.
         target_stages = (
             [st for st in session.stages if st.node_id != session.head_node_id]
-            if action == "UNLOAD_STAGE"
+            if action in ("UNLOAD_STAGE", "RESET_SESSION")
             else list(session.stages)
         )
 
